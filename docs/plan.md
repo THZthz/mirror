@@ -7,7 +7,7 @@ It is purpose-built for **coding and office workflows** in restricted remote env
 
 ## 2. Core Principles
 - **macOS-native, zero bloat**: Call Apple's native frameworks (`ScreenCaptureKit`, `VideoToolbox`, `CoreGraphics`) directly via Rust FFI—no FFmpeg, no Qt, no external runtime dependencies.
-- **Text-first clarity**: Optimize for sharp native-resolution rendering (native 2x HiDPI 4:2:0 @ 60 fps baseline tuned for ~24 Mbps tunnels, negotiated HEVC / 4:4:4 upgrade, plus static-frame quality convergence) and reliable keyboard/mouse control over game-streaming extras.
+- **Text-first clarity**: Optimize for sharp native-resolution rendering (native 2x HiDPI 4:2:0 @ 60 fps baseline tuned for ~24 Mbps tunnels, negotiated HEVC / 4:2:2 10-bit upgrade, plus static-frame quality convergence) and reliable keyboard/mouse control over game-streaming extras.
 - **Tunnel-friendly by default**: Serve the static web UI, auth, control messages, and video stream over a **single HTTPS/WSS port**, engineered to avoid TCP/tunnel bufferbloat.
 - **Clean boundaries**: Isolate capture, encoding, input, and transport behind small Rust traits so WebRTC (`str0m`) or audio (Opus) can be added later without rewriting the core pipeline.
 
@@ -26,7 +26,7 @@ It is purpose-built for **coding and office workflows** in restricted remote env
 | :--- | :--- | :--- |
 | **Target Client** | Desktop Chrome / Edge | Full `WebCodecs` (`VideoDecoder`), `Keyboard Lock` (in fullscreen), and `Clipboard API` support without cross-browser hacks. |
 | **Capture** | Native `ScreenCaptureKit` (Rust FFI) + `IOPMAssertion` | Lowest-latency zero-copy `CVPixelBuffer` capture on Apple Silicon. Phase 1 targets the main display (`CGMainDisplayID()`) at native 2x HiDPI. Power assertions wake the display on connect and prevent display sleep during active sessions; a short debounce triggers a high-quality refresh after motion stops so scrolled text does not stay blurry. |
-| **Encoding** | Native `VideoToolbox` (`VTCompressionSession`) | Hardware H.264 (Phase 1) & capability-negotiated HEVC / 4:4:4 (Phase 2) via client `VideoDecoder.isConfigSupported()` probing, with native 2x HiDPI 4:2:0 as the universal high-clarity baseline. Tuned for a **~24 Mbps tunnel**: default **9 Mbps** average bitrate (8–10 Mbps) and **17 Mbps** peak `DataRateLimits` (16–18 Mbps) leaving ~25–30% headroom, with UI Low/Medium/High presets. Real-time mode, B-frames disabled, on-demand IDR, zero external dylibs; allows software fallback in virtualized CI tests. |
+| **Encoding** | Native `VideoToolbox` (`VTCompressionSession`) | Hardware H.264 (Phase 1) & capability-negotiated HEVC / HEVC 4:2:2 10-bit (Phase 2) via client `VideoDecoder.isConfigSupported()` probing, with native 2x HiDPI 4:2:0 as the universal high-clarity baseline. Tuned for a **~24 Mbps tunnel**: default **9 Mbps** average bitrate (8–10 Mbps) and **17 Mbps** peak `DataRateLimits` (16–18 Mbps) leaving ~25–30% headroom, with UI Low/Medium/High presets. Real-time mode, B-frames disabled, on-demand IDR, zero external dylibs; allows software fallback in virtualized CI tests. |
 | **Transport** | Single-port HTTPS + Binary WSS (`Transport` trait) | Works out of the box over a single SakuraFrp TCP tunnel; avoids ICE/STUN/TURN/UDP issues in v1 while keeping WebRTC (`str0m`) pluggable. Uses `TCP_NODELAY`, bounded socket buffers, client decode-ACK timestamps, heartbeat timeouts, and strict drop-until-IDR congestion control. |
 | **TLS & Auth** | Persisted self-signed TLS (`rcgen` + `rustls`) + password/token auth (+ loopback `--no-tls`) | Auto-generated cert/key persisted to disk with configurable SANs (LAN IP, `localhost`, tunnel domain) to satisfy HTTPS Secure Context without repeated browser warnings. Optional `--no-tls` restricted to `127.0.0.1` supports Tailscale Serve / local reverse proxies. Enforces strong password/high-entropy token for public tunnels, rate limiting, and WebSocket `Origin` validation. |
 | **Input** | `CoreGraphics` (`CGEvent`) | Native mouse move/click/scroll and keyboard injection on macOS. Uses normalized `[0.0, 1.0]` coordinates mapped to target `CGDisplayBounds` (HiDPI & negative multi-monitor safe), modifier auto-release on blur/disconnect, and `compositionend` Unicode injection for IME compatibility. |
@@ -55,31 +55,40 @@ It is purpose-built for **coding and office workflows** in restricted remote env
 
 ### Key Rust Crates
 - **Async & HTTP/WS**: `tokio`, `axum` (with `ws`), `axum-server` (`tls-rustls`), `rcgen`, `rust-embed`
-- **macOS Native FFI (unified `objc2` ecosystem)**: `objc2`, `objc2-foundation`, `objc2-screen-capture-kit`, `objc2-core-foundation`, `objc2-core-graphics`, `objc2-core-media`, `objc2-core-video`, `objc2-video-toolbox`, `objc2-io-kit` (for `IOPMAssertion`)—avoids mixing incompatible legacy Servo `core-*` crates and reduces manual `CFRetain`/`CFRelease` boilerplate
+- **macOS Native FFI (unified `objc2` ecosystem)**: `objc2`, `objc2-foundation`, `objc2-screen-capture-kit`, `objc2-core-foundation`, `objc2-core-graphics`, `objc2-core-media`, `objc2-core-video`, `objc2-video-toolbox`, `objc2-io-kit` (for `IOPMAssertion`), `objc2-app-kit` (`NSPasteboard`), `objc2-audio-toolbox` & `objc2-core-audio-types` (native Opus audio)—avoids mixing incompatible legacy Servo `core-*` crates and reduces manual `CFRetain`/`CFRelease` boilerplate
 - **CLI, Auth & Config**: `clap`, `dotenvy`, `serde`, `argon2` (or HMAC token for session cookie), `tracing`
 
 ### Repository Layout
 ```text
 mirror/
+├── .github/workflows/ci.yml
 ├── Cargo.toml
 ├── justfile
 ├── .gitignore
 ├── docs/
 │   └── plan.md
+├── scripts/
+│   └── mirror-dev.py # uv-managed dev, deploy, LaunchAgent, and SakuraFrp ops CLI
 ├── src/
 │   ├── lib.rs
 │   ├── main.rs
 │   ├── config.rs
+│   ├── audio/        # AudioEncoder trait + native AudioToolbox Opus encoder
 │   ├── capture/      # CaptureSource trait + ScreenCaptureKit / IOPMAssertion / SyntheticFrameSource
-│   ├── encode/       # VideoToolbox VTCompressionSession wrapper (HW default, SW fallback for CI)
+│   ├── clipboard/    # ClipboardProvider trait + macOS NSPasteboard / InMemoryClipboard
+│   ├── encode/       # VideoToolbox VTCompressionSession wrapper (H.264 / HEVC / HEVC 4:2:2 10-bit)
 │   ├── input/        # InputInjector trait + CGEvent (normalized coords, IME) / RecordingInputSink
-│   ├── protocol.rs   # Binary WSS wire format (video + decode-ACK + input + control)
-│   ├── transport/    # Transport trait + WSS implementation (drop-until-IDR, heartbeat)
+│   ├── protocol.rs   # Binary WSS wire format (video + audio + decode-ACK + input + control)
+│   ├── transport/    # Transport trait + WSS pipeline (drop-until-IDR, AIMD ABR, heartbeat)
 │   └── server/       # Axum router, persisted TLS cert gen, auth, Origin check, single-session manager
+├── tests/
+│   ├── e2e_stream.rs # Synthetic WSS pipeline & Phase 2 negotiation integration tests
+│   └── host_smoke.rs # Local macOS TCC hardware capture/encode & IOPMAssertion smoke tests
 └── web/              # Vite + React 19 + TS + Tailwind v4 + Zustand + Radix UI
+    ├── e2e/          # Playwright Chrome WebCodecs + input round-trip browser E2E tests
     └── src/
-        ├── engine/   # Hot path: WSS client, codec probing, WebCodecs decoder, canvas renderer, input/IME capture
-        ├── store/    # Zustand state (connection status, bitrate presets, throttled stats, overlayOpen)
+        ├── engine/   # Hot path: WSS client, codec probing, WebCodecs video/audio decoder, canvas, input/IME
+        ├── store/    # Zustand state (connection status, presets, codec/display/audio, throttled stats)
         └── ui/       # Login, fullscreen floating toolbar, settings dialogs (Radix UI)
 ```
 
