@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, watch};
 use tracing::{info, warn};
 
 use crate::capture::{CaptureError, CaptureSource, SyntheticFrameSource};
+use crate::clipboard::{ClipboardProvider, InMemoryClipboard};
 use crate::config::Config;
 use crate::input::{InputInjector, RecordingInputSink};
 use crate::transport::{SessionParams, run_wss_session};
@@ -35,11 +36,13 @@ struct WebAssets;
 pub trait SessionBackend: Send + Sync {
     fn create_capture(&self, config: &Config) -> Result<Box<dyn CaptureSource>, CaptureError>;
     fn input_injector(&self) -> Arc<dyn InputInjector>;
+    fn clipboard(&self) -> Arc<dyn ClipboardProvider>;
     fn allow_software_encoder_fallback(&self) -> bool;
 }
 
 pub struct LiveSessionBackend {
     injector: Arc<dyn InputInjector>,
+    clipboard: Arc<dyn ClipboardProvider>,
 }
 
 impl Default for LiveSessionBackend {
@@ -56,7 +59,16 @@ impl LiveSessionBackend {
         #[cfg(not(target_os = "macos"))]
         let injector: Arc<dyn InputInjector> = Arc::new(RecordingInputSink::default());
 
-        Self { injector }
+        #[cfg(target_os = "macos")]
+        let clipboard: Arc<dyn ClipboardProvider> =
+            Arc::new(crate::clipboard::MacOsClipboard::new());
+        #[cfg(not(target_os = "macos"))]
+        let clipboard: Arc<dyn ClipboardProvider> = Arc::new(InMemoryClipboard::new());
+
+        Self {
+            injector,
+            clipboard,
+        }
     }
 }
 
@@ -79,6 +91,10 @@ impl SessionBackend for LiveSessionBackend {
         Arc::clone(&self.injector)
     }
 
+    fn clipboard(&self) -> Arc<dyn ClipboardProvider> {
+        Arc::clone(&self.clipboard)
+    }
+
     fn allow_software_encoder_fallback(&self) -> bool {
         false
     }
@@ -89,6 +105,7 @@ pub struct SyntheticSessionBackend {
     width: u32,
     height: u32,
     pub input_sink: Arc<RecordingInputSink>,
+    pub clipboard: Arc<InMemoryClipboard>,
 }
 
 impl SyntheticSessionBackend {
@@ -97,6 +114,7 @@ impl SyntheticSessionBackend {
             width,
             height,
             input_sink: Arc::new(RecordingInputSink::default()),
+            clipboard: Arc::new(InMemoryClipboard::new()),
         }
     }
 }
@@ -111,6 +129,10 @@ impl SessionBackend for SyntheticSessionBackend {
 
     fn input_injector(&self) -> Arc<dyn InputInjector> {
         Arc::clone(&self.input_sink) as Arc<dyn InputInjector>
+    }
+
+    fn clipboard(&self) -> Arc<dyn ClipboardProvider> {
+        Arc::clone(&self.clipboard) as Arc<dyn ClipboardProvider>
     }
 
     fn allow_software_encoder_fallback(&self) -> bool {
@@ -333,6 +355,7 @@ async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Respons
         };
 
         let input = state_for_session.backend.input_injector();
+        let clipboard = state_for_session.backend.clipboard();
         let params = SessionParams {
             fps: state_for_session.config.fps,
             bitrate_kbps: state_for_session.config.bitrate_kbps,
@@ -342,7 +365,7 @@ async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Respons
                 .allow_software_encoder_fallback(),
         };
 
-        run_wss_session(socket, capture, input, params, cancel_rx).await;
+        run_wss_session(socket, capture, input, clipboard, params, cancel_rx).await;
         let _ = done_tx.send(true);
     })
 }

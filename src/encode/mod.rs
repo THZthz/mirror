@@ -20,7 +20,70 @@ pub enum EncodeError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoCodec {
     H264,
-    Hevc,
+    Hevc420,
+    Hevc422,
+}
+
+impl VideoCodec {
+    pub fn to_wire(self) -> u8 {
+        match self {
+            Self::H264 => 0,
+            Self::Hevc420 => 1,
+            Self::Hevc422 => 2,
+        }
+    }
+
+    pub fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::H264),
+            1 => Some(Self::Hevc420),
+            2 => Some(Self::Hevc422),
+            _ => None,
+        }
+    }
+
+    pub fn is_hevc(self) -> bool {
+        matches!(self, Self::Hevc420 | Self::Hevc422)
+    }
+
+    /// Returns an ordered fallback chain ending in `H264`.
+    pub fn fallback_chain(self) -> Vec<Self> {
+        match self {
+            Self::Hevc422 => vec![Self::Hevc422, Self::Hevc420, Self::H264],
+            Self::Hevc420 => vec![Self::Hevc420, Self::H264],
+            Self::H264 => vec![Self::H264],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CodecPreference {
+    #[default]
+    Auto,
+    H264,
+    Hevc420,
+    Hevc422,
+}
+
+impl CodecPreference {
+    pub fn to_wire(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::H264 => 1,
+            Self::Hevc420 => 2,
+            Self::Hevc422 => 3,
+        }
+    }
+
+    pub fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Auto),
+            1 => Some(Self::H264),
+            2 => Some(Self::Hevc420),
+            3 => Some(Self::Hevc422),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +125,27 @@ pub trait VideoEncoder: Send {
     fn flush(&mut self) -> Result<Vec<EncodedFrame>, EncodeError>;
     fn request_keyframe(&mut self);
     fn update_bitrate(&mut self, avg_kbps: u32, max_kbps: u32) -> Result<(), EncodeError>;
+    fn codec(&self) -> VideoCodec;
     fn codec_string(&self) -> String;
+}
+
+/// Creates a platform encoder, falling back from HEVC 4:2:2 -> HEVC 4:2:0 -> H.264 if a profile
+/// is unavailable on the host hardware.
+pub fn create_platform_encoder_with_fallback(
+    mut config: EncoderConfig,
+) -> Result<Box<dyn VideoEncoder>, EncodeError> {
+    let mut last_err = EncodeError::UnsupportedPlatform;
+    for codec in config.codec.fallback_chain() {
+        config.codec = codec;
+        match create_platform_encoder(config) {
+            Ok(encoder) => return Ok(encoder),
+            Err(err) => {
+                tracing::warn!(?codec, error = %err, "encoder profile unavailable; trying fallback");
+                last_err = err;
+            }
+        }
+    }
+    Err(last_err)
 }
 
 pub fn create_platform_encoder(config: EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError> {

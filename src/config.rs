@@ -60,6 +60,40 @@ impl QualityPreset {
     }
 }
 
+/// Resolution scale factor relative to the display's native capture resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ResolutionScale {
+    #[default]
+    Native100,
+    Scale75,
+    Scale50,
+}
+
+impl ResolutionScale {
+    pub fn percent(self) -> u8 {
+        match self {
+            Self::Native100 => 100,
+            Self::Scale75 => 75,
+            Self::Scale50 => 50,
+        }
+    }
+
+    pub fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            100 => Some(Self::Native100),
+            75 => Some(Self::Scale75),
+            50 => Some(Self::Scale50),
+            _ => None,
+        }
+    }
+
+    /// Scales a dimension and rounds down to an even integer `>= 2` for YUV video encoders.
+    pub fn scale_even(self, dim: u32) -> u32 {
+        let scaled = (u64::from(dim) * u64::from(self.percent()) / 100) as u32;
+        (scaled & !1).max(2)
+    }
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "mirror",

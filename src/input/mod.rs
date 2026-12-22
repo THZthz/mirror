@@ -61,17 +61,24 @@ pub enum InputEvent {
 
 pub trait InputInjector: Send + Sync {
     fn inject(&self, event: InputEvent) -> Result<(), InputError>;
+    fn set_display(&self, _display_id: u32) {}
 }
 
 /// Test double used in unit and browser E2E tests without requiring macOS Accessibility TCC.
 #[derive(Default)]
 pub struct RecordingInputSink {
     events: std::sync::Mutex<Vec<InputEvent>>,
+    selected_display: std::sync::atomic::AtomicU32,
 }
 
 impl RecordingInputSink {
     pub fn snapshot(&self) -> Vec<InputEvent> {
         self.events.lock().expect("poisoned lock").clone()
+    }
+
+    pub fn selected_display(&self) -> u32 {
+        self.selected_display
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -79,6 +86,11 @@ impl InputInjector for RecordingInputSink {
     fn inject(&self, event: InputEvent) -> Result<(), InputError> {
         self.events.lock().expect("poisoned lock").push(event);
         Ok(())
+    }
+
+    fn set_display(&self, display_id: u32) {
+        self.selected_display
+            .store(display_id, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

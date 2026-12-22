@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -6,12 +8,19 @@ use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+use objc2_core_audio_types::{AudioBuffer, AudioBufferList};
 use objc2_core_foundation::CFRetained;
-use objc2_core_graphics::{CGDisplayBounds, CGDisplayCopyDisplayMode, CGMainDisplayID};
-use objc2_core_media::{CMSampleBuffer, CMTime};
+use objc2_core_graphics::{
+    CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsMain, CGGetActiveDisplayList,
+    CGMainDisplayID,
+};
+use objc2_core_media::{
+    CMBlockBuffer, CMSampleBuffer, CMTime, kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
 };
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
@@ -21,10 +30,17 @@ use objc2_screen_capture_kit::{
 use tracing::{debug, info, warn};
 
 use super::power::DisplayWakeGuard;
-use super::{CaptureError, CaptureSource, CapturedFrame, DisplayGeometry, FrameBuffer};
+use super::{
+    CaptureError, CaptureReconfigure, CaptureSource, CapturedAudioPcm, CapturedFrame,
+    DisplayGeometry, DisplayInfo, FrameBuffer,
+};
+use crate::config::ResolutionScale;
 
 /// Debounce after the last live screen update before emitting a still-frame quality refresh.
 const STILL_REFRESH_DELAY: Duration = Duration::from_millis(250);
+const AUDIO_SAMPLE_RATE: u32 = 48_000;
+const AUDIO_CHANNELS: u8 = 2;
+const MAX_PENDING_AUDIO_CHUNKS: usize = 32;
 
 /// Thread-safe wrapper around a retained read-only CoreVideo pixel buffer.
 #[derive(Clone)]
@@ -46,8 +62,10 @@ impl std::fmt::Debug for SendPixelBuffer {
 
 struct SharedCaptureState {
     latest: Option<PendingFrame>,
+    audio_chunks: VecDeque<CapturedAudioPcm>,
     stopped_error: Option<String>,
     closed: bool,
+    started_at: Instant,
 }
 
 struct PendingFrame {
@@ -76,28 +94,44 @@ define_class!(
             sample_buffer: &CMSampleBuffer,
             output_type: SCStreamOutputType,
         ) {
-            if output_type != SCStreamOutputType::Screen {
-                return;
-            }
-            let Some(image_buf) = (unsafe { sample_buffer.image_buffer() }) else {
-                return;
-            };
-            let width = CVPixelBufferGetWidth(&image_buf) as u32;
-            let height = CVPixelBufferGetHeight(&image_buf) as u32;
-            if width == 0 || height == 0 {
-                return;
-            }
+            if output_type == SCStreamOutputType::Screen {
+                let Some(image_buf) = (unsafe { sample_buffer.image_buffer() }) else {
+                    return;
+                };
+                let width = CVPixelBufferGetWidth(&image_buf) as u32;
+                let height = CVPixelBufferGetHeight(&image_buf) as u32;
+                if width == 0 || height == 0 {
+                    return;
+                }
 
-            let ivars = self.ivars();
-            let (lock, cv) = &*ivars.state;
-            let mut guard = lock.lock().expect("capture state lock poisoned");
-            guard.latest = Some(PendingFrame {
-                pixel_buffer: SendPixelBuffer(image_buf),
-                width,
-                height,
-                captured_at: Instant::now(),
-            });
-            cv.notify_one();
+                let ivars = self.ivars();
+                let (lock, cv) = &*ivars.state;
+                let mut guard = lock.lock().expect("capture state lock poisoned");
+                guard.latest = Some(PendingFrame {
+                    pixel_buffer: SendPixelBuffer(image_buf),
+                    width,
+                    height,
+                    captured_at: Instant::now(),
+                });
+                cv.notify_one();
+            } else if output_type == SCStreamOutputType::Audio
+                && let Some(samples) = extract_interleaved_stereo_f32(sample_buffer)
+                && !samples.is_empty()
+            {
+                let ivars = self.ivars();
+                let (lock, _cv) = &*ivars.state;
+                let mut guard = lock.lock().expect("capture state lock poisoned");
+                let timestamp_us = guard.started_at.elapsed().as_micros() as u64;
+                if guard.audio_chunks.len() >= MAX_PENDING_AUDIO_CHUNKS {
+                    guard.audio_chunks.pop_front();
+                }
+                guard.audio_chunks.push_back(CapturedAudioPcm {
+                    timestamp_us,
+                    sample_rate: AUDIO_SAMPLE_RATE,
+                    channels: AUDIO_CHANNELS,
+                    samples,
+                });
+            }
         }
     }
 
@@ -121,9 +155,106 @@ impl CaptureDelegate {
     }
 }
 
-/// Queries logical and native pixel geometry for `CGMainDisplayID()`.
-pub fn query_main_display_geometry(hidpi: bool) -> DisplayGeometry {
-    let display_id = CGMainDisplayID();
+/// Extracts interleaved 2-channel f32 PCM from a ScreenCaptureKit audio `CMSampleBuffer`.
+fn extract_interleaved_stereo_f32(sample_buffer: &CMSampleBuffer) -> Option<Vec<f32>> {
+    let mut needed_size: usize = 0;
+    let probe_rc = unsafe {
+        sample_buffer.audio_buffer_list_with_retained_block_buffer(
+            &mut needed_size,
+            std::ptr::null_mut(),
+            0,
+            None,
+            None,
+            kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            std::ptr::null_mut(),
+        )
+    };
+    if probe_rc != 0 || needed_size < std::mem::size_of::<AudioBufferList>() {
+        return None;
+    }
+
+    // Allocate 16-byte aligned backing storage for the variable-length AudioBufferList.
+    let u128_count = needed_size.div_ceil(std::mem::size_of::<u128>());
+    let mut storage = vec![0u128; u128_count];
+    let abl_ptr = storage.as_mut_ptr().cast::<AudioBufferList>();
+    let mut raw_block_buf: *mut CMBlockBuffer = std::ptr::null_mut();
+
+    let rc = unsafe {
+        sample_buffer.audio_buffer_list_with_retained_block_buffer(
+            std::ptr::null_mut(),
+            abl_ptr,
+            u128_count * std::mem::size_of::<u128>(),
+            None,
+            None,
+            kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            &mut raw_block_buf,
+        )
+    };
+
+    // Retain ownership of the returned CMBlockBuffer so it is released when this function exits.
+    let _retained_block = NonNull::new(raw_block_buf)
+        .map(|ptr| unsafe { CFRetained::from_raw(ptr) });
+
+    if rc != 0 {
+        return None;
+    }
+
+    let num_buffers = unsafe { (*abl_ptr).mNumberBuffers } as usize;
+    if num_buffers == 0 {
+        return None;
+    }
+
+    let first_buf_ptr = unsafe { std::ptr::addr_of!((*abl_ptr).mBuffers).cast::<AudioBuffer>() };
+    let buffers = unsafe { std::slice::from_raw_parts(first_buf_ptr, num_buffers) };
+
+    if num_buffers == 1 {
+        let b0 = &buffers[0];
+        if b0.mData.is_null() || b0.mDataByteSize == 0 {
+            return None;
+        }
+        let sample_count = (b0.mDataByteSize as usize) / std::mem::size_of::<f32>();
+        let raw = unsafe { std::slice::from_raw_parts(b0.mData.cast::<f32>(), sample_count) };
+        if b0.mNumberChannels >= 2 {
+            return Some(raw.to_vec());
+        }
+        // Duplicate mono channel into stereo.
+        let mut stereo = Vec::with_capacity(raw.len() * 2);
+        for &s in raw {
+            stereo.push(s);
+            stereo.push(s);
+        }
+        return Some(stereo);
+    }
+
+    // Non-interleaved (planar) audio buffers: interleave channel 0 and channel 1.
+    let left_buf = &buffers[0];
+    let right_buf = &buffers[1];
+    if left_buf.mData.is_null() || right_buf.mData.is_null() {
+        return None;
+    }
+    let left_len = (left_buf.mDataByteSize as usize) / std::mem::size_of::<f32>();
+    let right_len = (right_buf.mDataByteSize as usize) / std::mem::size_of::<f32>();
+    let frames = left_len.min(right_len);
+    if frames == 0 {
+        return None;
+    }
+    let left = unsafe { std::slice::from_raw_parts(left_buf.mData.cast::<f32>(), frames) };
+    let right = unsafe { std::slice::from_raw_parts(right_buf.mData.cast::<f32>(), frames) };
+
+    let mut interleaved = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        interleaved.push(left[i]);
+        interleaved.push(right[i]);
+    }
+    Some(interleaved)
+}
+
+/// Queries logical and scaled pixel geometry for the given `CGDirectDisplayID`.
+pub fn query_display_geometry(
+    display_id: u32,
+    hidpi: bool,
+    scale: ResolutionScale,
+) -> DisplayGeometry {
     let bounds = CGDisplayBounds(display_id);
     let logical_width = bounds.size.width.round().max(1.0) as u32;
     let logical_height = bounds.size.height.round().max(1.0) as u32;
@@ -140,30 +271,109 @@ pub fn query_main_display_geometry(hidpi: bool) -> DisplayGeometry {
         .round()
         .max(1.0) as u32;
 
-    // Even dimensions are required by H.264 4:2:0 encoders.
-    let (pixel_width, pixel_height, scale_factor) = if hidpi {
+    let (base_px_w, base_px_h, scale_factor) = if hidpi {
         (native_px_w & !1, native_px_h & !1, raw_scale)
     } else {
         (logical_width & !1, logical_height & !1, 1)
     };
 
     DisplayGeometry {
-        pixel_width: pixel_width.max(2),
-        pixel_height: pixel_height.max(2),
+        display_id,
+        pixel_width: scale.scale_even(base_px_w),
+        pixel_height: scale.scale_even(base_px_h),
         logical_width,
         logical_height,
         scale_factor,
     }
 }
 
-/// Native macOS main-display ScreenCaptureKit capture source with zero-copy `CVPixelBuffer` output.
-pub struct ScreenCaptureKitSource {
-    geometry: DisplayGeometry,
+/// Queries logical and native pixel geometry for `CGMainDisplayID()`.
+pub fn query_main_display_geometry(hidpi: bool) -> DisplayGeometry {
+    query_display_geometry(CGMainDisplayID(), hidpi, ResolutionScale::Native100)
+}
+
+/// Enumerates all active CoreGraphics displays sorted with the main display first.
+pub fn list_active_displays(hidpi: bool) -> Vec<DisplayInfo> {
+    let mut ids = [0u32; 16];
+    let mut count: u32 = 0;
+    let rc = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    let slice = if rc.0 == 0 && count > 0 {
+        &ids[..count.min(ids.len() as u32) as usize]
+    } else {
+        let main = CGMainDisplayID();
+        return vec![display_info_for_id(main, 1, hidpi)];
+    };
+
+    let mut displays: Vec<DisplayInfo> = slice
+        .iter()
+        .enumerate()
+        .map(|(idx, &id)| display_info_for_id(id, idx + 1, hidpi))
+        .collect();
+    displays.sort_by_key(|d| !d.is_main);
+    displays
+}
+
+fn display_info_for_id(display_id: u32, index: usize, hidpi: bool) -> DisplayInfo {
+    let geom = query_display_geometry(display_id, hidpi, ResolutionScale::Native100);
+    let is_main = CGDisplayIsMain(display_id);
+    let name = if is_main {
+        format!("Main Display ({}x{})", geom.logical_width, geom.logical_height)
+    } else {
+        format!(
+            "Display {index} ({}x{})",
+            geom.logical_width, geom.logical_height
+        )
+    };
+    DisplayInfo {
+        id: display_id,
+        name,
+        pixel_width: geom.pixel_width,
+        pixel_height: geom.pixel_height,
+        logical_width: geom.logical_width,
+        logical_height: geom.logical_height,
+        scale_factor: geom.scale_factor,
+        is_main,
+    }
+}
+
+struct ActiveStream {
     stream: Retained<SCStream>,
     _delegate: Retained<CaptureDelegate>,
-    _queue: DispatchRetained<DispatchQueue>,
-    _wake_guard: DisplayWakeGuard,
+    _video_queue: DispatchRetained<DispatchQueue>,
+    _audio_queue: Option<DispatchRetained<DispatchQueue>>,
     state: Arc<(Mutex<SharedCaptureState>, Condvar)>,
+}
+
+impl ActiveStream {
+    fn stop(&self) {
+        let (lock, cv) = &*self.state;
+        {
+            let mut guard = lock.lock().expect("capture state lock poisoned");
+            guard.closed = true;
+            cv.notify_all();
+        }
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let stop_block = RcBlock::new(move |_err: *mut NSError| {
+            let _ = tx.send(());
+        });
+        unsafe {
+            self.stream
+                .stopCaptureWithCompletionHandler(Some(&stop_block));
+        }
+        let _ = rx.recv_timeout(Duration::from_secs(2));
+    }
+}
+
+/// Native macOS ScreenCaptureKit capture source supporting multi-display, scaling, and system audio.
+pub struct ScreenCaptureKitSource {
+    fps: u32,
+    hidpi: bool,
+    scale: ResolutionScale,
+    high_chroma_10bit: bool,
+    capture_audio: bool,
+    geometry: DisplayGeometry,
+    active: ActiveStream,
+    _wake_guard: DisplayWakeGuard,
     started_at: Instant,
     seq: u64,
     last_sent_buffer: Option<SendPixelBuffer>,
@@ -178,150 +388,31 @@ unsafe impl Send for ScreenCaptureKitSource {}
 impl ScreenCaptureKitSource {
     pub fn start(fps: u32, hidpi: bool) -> Result<Self, CaptureError> {
         let wake_guard = DisplayWakeGuard::acquire("Mirror remote desktop streaming session");
-        let geometry = query_main_display_geometry(hidpi);
-        let main_display_id = CGMainDisplayID();
+        let started_at = Instant::now();
+        let display_id = CGMainDisplayID();
+        let scale = ResolutionScale::Native100;
+        let geometry = query_display_geometry(display_id, hidpi, scale);
 
-        let (tx, rx) = mpsc::sync_channel::<Result<Retained<SCDisplay>, String>>(1);
-        let completion = RcBlock::new(
-            move |content: *mut SCShareableContent, err: *mut NSError| {
-                if !err.is_null() {
-                    let msg = unsafe { &*err }.localizedDescription().to_string();
-                    let _ = tx.send(Err(msg));
-                    return;
-                }
-                if content.is_null() {
-                    let _ = tx.send(Err("SCShareableContent returned null".to_owned()));
-                    return;
-                }
-                let content = unsafe { &*content };
-                let displays = unsafe { content.displays() };
-                let chosen = displays
-                    .iter()
-                    .find(|d| unsafe { d.displayID() } == main_display_id)
-                    .or_else(|| displays.iter().next());
-                match chosen {
-                    Some(display) => {
-                        let _ = tx.send(Ok(display));
-                    }
-                    None => {
-                        let _ = tx.send(Err("no active displays returned by ScreenCaptureKit".into()));
-                    }
-                }
-            },
-        );
-
-        unsafe {
-            SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-                false,
-                true,
-                &completion,
-            );
-        }
-
-        let display = rx
-            .recv_timeout(Duration::from_secs(10))
-            .map_err(|_| CaptureError::StreamFailed("timed out querying SCShareableContent".into()))?
-            .map_err(CaptureError::PermissionDenied)?;
-
-        let excluded_windows = NSArray::new();
-        let filter = unsafe {
-            SCContentFilter::initWithDisplay_excludingWindows(
-                SCContentFilter::alloc(),
-                &display,
-                &excluded_windows,
-            )
-        };
-
-        let config = unsafe { SCStreamConfiguration::new() };
-        unsafe {
-            config.setWidth(geometry.pixel_width as usize);
-            config.setHeight(geometry.pixel_height as usize);
-            config.setMinimumFrameInterval(CMTime {
-                value: 1,
-                timescale: fps.max(1) as i32,
-                flags: objc2_core_media::CMTimeFlags(1),
-                epoch: 0,
-            });
-            config.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-            config.setShowsCursor(true);
-            config.setCapturesAudio(false);
-            config.setQueueDepth(3);
-            config.setCaptureResolution(if hidpi {
-                SCCaptureResolutionType::Best
-            } else {
-                SCCaptureResolutionType::Nominal
-            });
-        }
-
-        let state = Arc::new((
-            Mutex::new(SharedCaptureState {
-                latest: None,
-                stopped_error: None,
-                closed: false,
-            }),
-            Condvar::new(),
-        ));
-        let delegate = CaptureDelegate::new(Arc::clone(&state));
-        let stream_delegate = ProtocolObject::from_ref(&*delegate);
-        let stream_output = ProtocolObject::from_ref(&*delegate);
-
-        let stream = unsafe {
-            SCStream::initWithFilter_configuration_delegate(
-                SCStream::alloc(),
-                &filter,
-                &config,
-                Some(stream_delegate),
-            )
-        };
-
-        let queue = DispatchQueue::new("dev.mirror.screencapture", DispatchQueueAttr::SERIAL);
-
-        unsafe {
-            stream
-                .addStreamOutput_type_sampleHandlerQueue_error(
-                    stream_output,
-                    SCStreamOutputType::Screen,
-                    Some(&queue),
-                )
-                .map_err(|err| CaptureError::StreamFailed(err.localizedDescription().to_string()))?;
-        }
-
-        let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-        let start_block = RcBlock::new(move |err: *mut NSError| {
-            if err.is_null() {
-                let _ = start_tx.send(Ok(()));
-            } else {
-                let msg = unsafe { &*err }.localizedDescription().to_string();
-                let _ = start_tx.send(Err(msg));
-            }
-        });
-        unsafe {
-            stream.startCaptureWithCompletionHandler(Some(&start_block));
-        }
-
-        start_rx
-            .recv_timeout(Duration::from_secs(10))
-            .map_err(|_| CaptureError::StreamFailed("timed out starting SCStream".into()))?
-            .map_err(CaptureError::PermissionDenied)?;
-
-        info!(
-            pixel_width = geometry.pixel_width,
-            pixel_height = geometry.pixel_height,
-            logical_width = geometry.logical_width,
-            logical_height = geometry.logical_height,
-            scale_factor = geometry.scale_factor,
+        let active = start_sc_stream(
+            display_id,
+            geometry,
             fps,
-            "ScreenCaptureKit main-display capture started"
-        );
+            hidpi,
+            false,
+            false,
+            started_at,
+        )?;
 
         Ok(Self {
+            fps,
+            hidpi,
+            scale,
+            high_chroma_10bit: false,
+            capture_audio: false,
             geometry,
-            stream,
-            _delegate: delegate,
-            _queue: queue,
+            active,
             _wake_guard: wake_guard,
-            state,
-            started_at: Instant::now(),
+            started_at,
             seq: 0,
             last_sent_buffer: None,
             last_motion_at: None,
@@ -330,13 +421,261 @@ impl ScreenCaptureKitSource {
     }
 }
 
+fn start_sc_stream(
+    target_display_id: u32,
+    geometry: DisplayGeometry,
+    fps: u32,
+    hidpi: bool,
+    high_chroma_10bit: bool,
+    capture_audio: bool,
+    started_at: Instant,
+) -> Result<ActiveStream, CaptureError> {
+    let (tx, rx) = mpsc::sync_channel::<Result<Retained<SCDisplay>, String>>(1);
+    let completion = RcBlock::new(
+        move |content: *mut SCShareableContent, err: *mut NSError| {
+            if !err.is_null() {
+                let msg = unsafe { &*err }.localizedDescription().to_string();
+                let _ = tx.send(Err(msg));
+                return;
+            }
+            if content.is_null() {
+                let _ = tx.send(Err("SCShareableContent returned null".to_owned()));
+                return;
+            }
+            let content = unsafe { &*content };
+            let displays = unsafe { content.displays() };
+            let chosen = displays
+                .iter()
+                .find(|d| unsafe { d.displayID() } == target_display_id)
+                .or_else(|| displays.iter().next());
+            match chosen {
+                Some(display) => {
+                    let _ = tx.send(Ok(display));
+                }
+                None => {
+                    let _ = tx.send(Err(
+                        "no active displays returned by ScreenCaptureKit".into(),
+                    ));
+                }
+            }
+        },
+    );
+
+    unsafe {
+        SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
+            false,
+            true,
+            &completion,
+        );
+    }
+
+    let display = rx
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|_| CaptureError::StreamFailed("timed out querying SCShareableContent".into()))?
+        .map_err(CaptureError::PermissionDenied)?;
+
+    let excluded_windows = NSArray::new();
+    let filter = unsafe {
+        SCContentFilter::initWithDisplay_excludingWindows(
+            SCContentFilter::alloc(),
+            &display,
+            &excluded_windows,
+        )
+    };
+
+    let config = unsafe { SCStreamConfiguration::new() };
+    let pixel_format = if high_chroma_10bit {
+        kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+    } else {
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    };
+    unsafe {
+        config.setWidth(geometry.pixel_width as usize);
+        config.setHeight(geometry.pixel_height as usize);
+        config.setMinimumFrameInterval(CMTime {
+            value: 1,
+            timescale: fps.max(1) as i32,
+            flags: objc2_core_media::CMTimeFlags(1),
+            epoch: 0,
+        });
+        config.setPixelFormat(pixel_format);
+        config.setShowsCursor(true);
+        config.setCapturesAudio(capture_audio);
+        if capture_audio {
+            config.setSampleRate(AUDIO_SAMPLE_RATE as isize);
+            config.setChannelCount(AUDIO_CHANNELS as isize);
+            config.setExcludesCurrentProcessAudio(true);
+        }
+        config.setQueueDepth(3);
+        config.setCaptureResolution(if hidpi {
+            SCCaptureResolutionType::Best
+        } else {
+            SCCaptureResolutionType::Nominal
+        });
+    }
+
+    let state = Arc::new((
+        Mutex::new(SharedCaptureState {
+            latest: None,
+            audio_chunks: VecDeque::new(),
+            stopped_error: None,
+            closed: false,
+            started_at,
+        }),
+        Condvar::new(),
+    ));
+    let delegate = CaptureDelegate::new(Arc::clone(&state));
+    let stream_delegate = ProtocolObject::from_ref(&*delegate);
+    let stream_output = ProtocolObject::from_ref(&*delegate);
+
+    let stream = unsafe {
+        SCStream::initWithFilter_configuration_delegate(
+            SCStream::alloc(),
+            &filter,
+            &config,
+            Some(stream_delegate),
+        )
+    };
+
+    let video_queue = DispatchQueue::new("dev.mirror.screencapture", DispatchQueueAttr::SERIAL);
+    unsafe {
+        stream
+            .addStreamOutput_type_sampleHandlerQueue_error(
+                stream_output,
+                SCStreamOutputType::Screen,
+                Some(&video_queue),
+            )
+            .map_err(|err| CaptureError::StreamFailed(err.localizedDescription().to_string()))?;
+    }
+
+    let audio_queue = if capture_audio {
+        let q = DispatchQueue::new("dev.mirror.screencapture.audio", DispatchQueueAttr::SERIAL);
+        unsafe {
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    stream_output,
+                    SCStreamOutputType::Audio,
+                    Some(&q),
+                )
+                .map_err(|err| {
+                    CaptureError::StreamFailed(err.localizedDescription().to_string())
+                })?;
+        }
+        Some(q)
+    } else {
+        None
+    };
+
+    let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    let start_block = RcBlock::new(move |err: *mut NSError| {
+        if err.is_null() {
+            let _ = start_tx.send(Ok(()));
+        } else {
+            let msg = unsafe { &*err }.localizedDescription().to_string();
+            let _ = start_tx.send(Err(msg));
+        }
+    });
+    unsafe {
+        stream.startCaptureWithCompletionHandler(Some(&start_block));
+    }
+
+    start_rx
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|_| CaptureError::StreamFailed("timed out starting SCStream".into()))?
+        .map_err(CaptureError::PermissionDenied)?;
+
+    info!(
+        display_id = target_display_id,
+        pixel_width = geometry.pixel_width,
+        pixel_height = geometry.pixel_height,
+        logical_width = geometry.logical_width,
+        logical_height = geometry.logical_height,
+        scale_factor = geometry.scale_factor,
+        high_chroma_10bit,
+        capture_audio,
+        fps,
+        "ScreenCaptureKit capture started"
+    );
+
+    Ok(ActiveStream {
+        stream,
+        _delegate: delegate,
+        _video_queue: video_queue,
+        _audio_queue: audio_queue,
+        state,
+    })
+}
+
 impl CaptureSource for ScreenCaptureKitSource {
     fn geometry(&self) -> DisplayGeometry {
         self.geometry
     }
 
+    fn list_displays(&self) -> Vec<DisplayInfo> {
+        list_active_displays(self.hidpi)
+    }
+
+    fn drain_audio(&mut self) -> Vec<CapturedAudioPcm> {
+        let (lock, _cv) = &*self.active.state;
+        let mut guard = lock.lock().expect("capture state lock poisoned");
+        guard.audio_chunks.drain(..).collect()
+    }
+
+    fn reconfigure(&mut self, req: CaptureReconfigure) -> Result<DisplayGeometry, CaptureError> {
+        let next_display = req.display_id.unwrap_or(self.geometry.display_id);
+        let next_geometry = query_display_geometry(next_display, self.hidpi, req.scale);
+        if next_geometry == self.geometry
+            && req.scale == self.scale
+            && req.high_chroma_10bit == self.high_chroma_10bit
+            && req.capture_audio == self.capture_audio
+        {
+            return Ok(self.geometry);
+        }
+
+        // Fall back to 8-bit 4:2:0 capture if 10-bit 4:2:2 stream creation is rejected.
+        let mut effective_high_chroma = req.high_chroma_10bit;
+        self.active.stop();
+        let next_stream = match start_sc_stream(
+            next_display,
+            next_geometry,
+            self.fps,
+            self.hidpi,
+            effective_high_chroma,
+            req.capture_audio,
+            self.started_at,
+        ) {
+            Ok(s) => s,
+            Err(err) if effective_high_chroma => {
+                warn!(
+                    error = %err,
+                    "10-bit 4:2:2 capture unsupported on this display; falling back to 8-bit 4:2:0"
+                );
+                effective_high_chroma = false;
+                start_sc_stream(
+                    next_display,
+                    next_geometry,
+                    self.fps,
+                    self.hidpi,
+                    false,
+                    req.capture_audio,
+                    self.started_at,
+                )?
+            }
+            Err(err) => return Err(err),
+        };
+
+        self.active = next_stream;
+        self.geometry = next_geometry;
+        self.scale = req.scale;
+        self.high_chroma_10bit = effective_high_chroma;
+        self.capture_audio = req.capture_audio;
+        self.last_sent_buffer = None;
+        self.still_refresh_pending = false;
+        Ok(self.geometry)
+    }
+
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, CaptureError> {
-        let (lock, cv) = &*self.state;
+        let (lock, cv) = &*self.active.state;
         let mut guard = lock.lock().expect("capture state lock poisoned");
 
         let wait_duration = if self.still_refresh_pending {
@@ -413,20 +752,7 @@ impl CaptureSource for ScreenCaptureKitSource {
 
 impl Drop for ScreenCaptureKitSource {
     fn drop(&mut self) {
-        let (lock, cv) = &*self.state;
-        {
-            let mut guard = lock.lock().expect("capture state lock poisoned");
-            guard.closed = true;
-            cv.notify_all();
-        }
-        let (tx, rx) = mpsc::sync_channel::<()>(1);
-        let stop_block = RcBlock::new(move |_err: *mut NSError| {
-            let _ = tx.send(());
-        });
-        unsafe {
-            self.stream.stopCaptureWithCompletionHandler(Some(&stop_block));
-        }
-        let _ = rx.recv_timeout(Duration::from_secs(2));
+        self.active.stop();
         info!("ScreenCaptureKit capture stopped");
     }
 }

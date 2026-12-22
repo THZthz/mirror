@@ -1,8 +1,9 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use thiserror::Error;
 
-use crate::config::QualityPreset;
-use crate::encode::VideoCodec;
+use crate::capture::DisplayInfo;
+use crate::config::{QualityPreset, ResolutionScale};
+use crate::encode::{CodecPreference, VideoCodec};
 use crate::input::InputEvent;
 
 pub const PROTOCOL_VERSION: u8 = 1;
@@ -14,18 +15,32 @@ pub const COMMON_HEADER_LEN: usize = 4;
 /// version (1) + msg_type (1) + flags (1) + reserved (1) + seq (4) + timestamp_us (8) = 16 bytes
 pub const VIDEO_FRAME_HEADER_LEN: usize = 16;
 
+/// Fixed header size for binary audio frames:
+/// version (1) + msg_type (1) + channels (1) + sample_rate_khz (1) + seq (4) + timestamp_us (8) = 16 bytes
+pub const AUDIO_FRAME_HEADER_LEN: usize = 16;
+
 /// Fixed length for DecodeAck packets: common header (4) + seq (4) + timestamp_us (8) = 16 bytes.
 pub const DECODE_ACK_LEN: usize = 16;
 
 /// Fixed length for HeartbeatPing / HeartbeatPong packets: common header (4) + timestamp_ms (8) = 12 bytes.
 pub const HEARTBEAT_LEN: usize = 12;
 
+/// Fixed length for SelectDisplay packets: common header (4) + display_id (4) = 8 bytes.
+pub const SELECT_DISPLAY_LEN: usize = 8;
+
 /// Fixed header size for StreamInfo packets before the UTF-8 codec string:
 /// common header (4) + width (4) + height (4) + fps (4) + bitrate_kbps (4) + max_bitrate_kbps (4) = 24 bytes.
 pub const STREAM_INFO_HEADER_LEN: usize = 24;
 
+/// Upper bound on clipboard text payload size (1 MiB) to guard session memory.
+pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+
 pub const FLAG_KEYFRAME: u8 = 0x01;
 pub const FLAG_CODEC_CONFIG: u8 = 0x02;
+
+pub const CAP_FLAG_HEVC_420: u8 = 0x01;
+pub const CAP_FLAG_HEVC_422: u8 = 0x02;
+pub const CAP_FLAG_OPUS_AUDIO: u8 = 0x04;
 
 const INPUT_SUBTYPE_MOUSE_MOVE: u8 = 0x01;
 const INPUT_SUBTYPE_MOUSE_BUTTON: u8 = 0x02;
@@ -44,6 +59,13 @@ pub enum MessageType {
     KeyFrameRequest = 0x03,
     StreamInfo = 0x04,
     SetQualityPreset = 0x05,
+    ClientCapabilities = 0x06,
+    SetResolutionScale = 0x07,
+    DisplayList = 0x08,
+    SelectDisplay = 0x09,
+    SetAudioEnabled = 0x0A,
+    AudioFrame = 0x0B,
+    ClipboardText = 0x0C,
     InputEvent = 0x10,
     HeartbeatPing = 0x20,
     HeartbeatPong = 0x21,
@@ -59,6 +81,13 @@ impl TryFrom<u8> for MessageType {
             0x03 => Ok(Self::KeyFrameRequest),
             0x04 => Ok(Self::StreamInfo),
             0x05 => Ok(Self::SetQualityPreset),
+            0x06 => Ok(Self::ClientCapabilities),
+            0x07 => Ok(Self::SetResolutionScale),
+            0x08 => Ok(Self::DisplayList),
+            0x09 => Ok(Self::SelectDisplay),
+            0x0A => Ok(Self::SetAudioEnabled),
+            0x0B => Ok(Self::AudioFrame),
+            0x0C => Ok(Self::ClipboardText),
             0x10 => Ok(Self::InputEvent),
             0x20 => Ok(Self::HeartbeatPing),
             0x21 => Ok(Self::HeartbeatPong),
@@ -79,10 +108,18 @@ pub enum ProtocolError {
     UnknownInputSubtype(u8),
     #[error("invalid quality preset: {0}")]
     InvalidQualityPreset(u8),
+    #[error("invalid resolution scale: {0}")]
+    InvalidResolutionScale(u8),
     #[error("invalid codec identifier: {0}")]
     InvalidCodec(u8),
+    #[error("invalid codec preference: {0}")]
+    InvalidCodecPreference(u8),
     #[error("invalid UTF-8 payload")]
     InvalidUtf8,
+    #[error("invalid JSON payload")]
+    InvalidJson,
+    #[error("payload exceeds maximum size: {actual} > {max}")]
+    PayloadTooLarge { max: usize, actual: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +182,57 @@ impl VideoFramePacket {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFramePacket {
+    pub seq: u32,
+    pub timestamp_us: u64,
+    pub channels: u8,
+    pub sample_rate_khz: u8,
+    pub payload: Bytes,
+}
+
+impl AudioFramePacket {
+    pub fn encode(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(AUDIO_FRAME_HEADER_LEN + self.payload.len());
+        buf.put_u8(PROTOCOL_VERSION);
+        buf.put_u8(MessageType::AudioFrame as u8);
+        buf.put_u8(self.channels);
+        buf.put_u8(self.sample_rate_khz);
+        buf.put_u32(self.seq);
+        buf.put_u64(self.timestamp_us);
+        buf.put_slice(&self.payload);
+        buf.freeze()
+    }
+
+    pub fn decode(mut data: Bytes) -> Result<Self, ProtocolError> {
+        if data.len() < AUDIO_FRAME_HEADER_LEN {
+            return Err(ProtocolError::Truncated {
+                expected: AUDIO_FRAME_HEADER_LEN,
+                actual: data.len(),
+            });
+        }
+        let version = data.get_u8();
+        if version != PROTOCOL_VERSION {
+            return Err(ProtocolError::UnsupportedVersion(version));
+        }
+        let msg_type = MessageType::try_from(data.get_u8())?;
+        if msg_type != MessageType::AudioFrame {
+            return Err(ProtocolError::UnknownMessageType(msg_type as u8));
+        }
+        let channels = data.get_u8();
+        let sample_rate_khz = data.get_u8();
+        let seq = data.get_u32();
+        let timestamp_us = data.get_u64();
+        Ok(Self {
+            seq,
+            timestamp_us,
+            channels,
+            sample_rate_khz,
+            payload: data,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeAckPacket {
     pub seq: u32,
     pub timestamp_us: u64,
@@ -162,6 +250,54 @@ pub struct StreamInfoPacket {
     pub codec_string: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClientCapabilitiesPacket {
+    pub hevc_420: bool,
+    pub hevc_422: bool,
+    pub opus_audio: bool,
+    pub preferred_codec: CodecPreference,
+}
+
+impl ClientCapabilitiesPacket {
+    /// Selects the highest-quality video codec supported by the client honoring its preference.
+    pub fn negotiate_video_codec(&self) -> VideoCodec {
+        match self.preferred_codec {
+            CodecPreference::H264 => VideoCodec::H264,
+            CodecPreference::Hevc420 => {
+                if self.hevc_420 {
+                    VideoCodec::Hevc420
+                } else {
+                    VideoCodec::H264
+                }
+            }
+            CodecPreference::Hevc422 => {
+                if self.hevc_422 {
+                    VideoCodec::Hevc422
+                } else if self.hevc_420 {
+                    VideoCodec::Hevc420
+                } else {
+                    VideoCodec::H264
+                }
+            }
+            CodecPreference::Auto => {
+                if self.hevc_422 {
+                    VideoCodec::Hevc422
+                } else if self.hevc_420 {
+                    VideoCodec::Hevc420
+                } else {
+                    VideoCodec::H264
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayListPacket {
+    pub active_index: u8,
+    pub displays: Vec<DisplayInfo>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum WireMessage {
     VideoFrame(VideoFramePacket),
@@ -169,6 +305,13 @@ pub enum WireMessage {
     KeyFrameRequest,
     StreamInfo(StreamInfoPacket),
     SetQualityPreset(QualityPreset),
+    ClientCapabilities(ClientCapabilitiesPacket),
+    SetResolutionScale(ResolutionScale),
+    DisplayList(DisplayListPacket),
+    SelectDisplay { display_id: u32 },
+    SetAudioEnabled(bool),
+    AudioFrame(AudioFramePacket),
+    ClipboardText(String),
     InputEvent(InputEvent),
     HeartbeatPing { timestamp_ms: u64 },
     HeartbeatPong { timestamp_ms: u64 },
@@ -178,6 +321,7 @@ impl WireMessage {
     pub fn encode(&self) -> Bytes {
         match self {
             Self::VideoFrame(pkt) => pkt.encode(),
+            Self::AudioFrame(pkt) => pkt.encode(),
             Self::DecodeAck(ack) => {
                 let mut buf = BytesMut::with_capacity(DECODE_ACK_LEN);
                 buf.put_u8(PROTOCOL_VERSION);
@@ -201,10 +345,7 @@ impl WireMessage {
                 let mut buf = BytesMut::with_capacity(STREAM_INFO_HEADER_LEN + codec_bytes.len());
                 buf.put_u8(PROTOCOL_VERSION);
                 buf.put_u8(MessageType::StreamInfo as u8);
-                buf.put_u8(match info.codec {
-                    VideoCodec::H264 => 0,
-                    VideoCodec::Hevc => 1,
-                });
+                buf.put_u8(info.codec.to_wire());
                 buf.put_u8(info.scale_factor);
                 buf.put_u32(info.width);
                 buf.put_u32(info.height);
@@ -220,6 +361,70 @@ impl WireMessage {
                 buf.put_u8(MessageType::SetQualityPreset as u8);
                 buf.put_u8(preset.to_wire());
                 buf.put_u8(0);
+                buf.freeze()
+            }
+            Self::ClientCapabilities(caps) => {
+                let mut flags = 0u8;
+                if caps.hevc_420 {
+                    flags |= CAP_FLAG_HEVC_420;
+                }
+                if caps.hevc_422 {
+                    flags |= CAP_FLAG_HEVC_422;
+                }
+                if caps.opus_audio {
+                    flags |= CAP_FLAG_OPUS_AUDIO;
+                }
+                let mut buf = BytesMut::with_capacity(COMMON_HEADER_LEN);
+                buf.put_u8(PROTOCOL_VERSION);
+                buf.put_u8(MessageType::ClientCapabilities as u8);
+                buf.put_u8(flags);
+                buf.put_u8(caps.preferred_codec.to_wire());
+                buf.freeze()
+            }
+            Self::SetResolutionScale(scale) => {
+                let mut buf = BytesMut::with_capacity(COMMON_HEADER_LEN);
+                buf.put_u8(PROTOCOL_VERSION);
+                buf.put_u8(MessageType::SetResolutionScale as u8);
+                buf.put_u8(scale.percent());
+                buf.put_u8(0);
+                buf.freeze()
+            }
+            Self::DisplayList(list) => {
+                let json = serde_json::to_vec(&list.displays).unwrap_or_default();
+                let mut buf = BytesMut::with_capacity(COMMON_HEADER_LEN + json.len());
+                buf.put_u8(PROTOCOL_VERSION);
+                buf.put_u8(MessageType::DisplayList as u8);
+                buf.put_u8(list.active_index);
+                buf.put_u8(list.displays.len().min(u8::MAX as usize) as u8);
+                buf.put_slice(&json);
+                buf.freeze()
+            }
+            Self::SelectDisplay { display_id } => {
+                let mut buf = BytesMut::with_capacity(SELECT_DISPLAY_LEN);
+                buf.put_u8(PROTOCOL_VERSION);
+                buf.put_u8(MessageType::SelectDisplay as u8);
+                buf.put_u8(0);
+                buf.put_u8(0);
+                buf.put_u32(*display_id);
+                buf.freeze()
+            }
+            Self::SetAudioEnabled(enabled) => {
+                let mut buf = BytesMut::with_capacity(COMMON_HEADER_LEN);
+                buf.put_u8(PROTOCOL_VERSION);
+                buf.put_u8(MessageType::SetAudioEnabled as u8);
+                buf.put_u8(u8::from(*enabled));
+                buf.put_u8(0);
+                buf.freeze()
+            }
+            Self::ClipboardText(text) => {
+                let bytes = text.as_bytes();
+                let capped = &bytes[..bytes.len().min(MAX_CLIPBOARD_BYTES)];
+                let mut buf = BytesMut::with_capacity(COMMON_HEADER_LEN + capped.len());
+                buf.put_u8(PROTOCOL_VERSION);
+                buf.put_u8(MessageType::ClipboardText as u8);
+                buf.put_u8(0);
+                buf.put_u8(0);
+                buf.put_slice(capped);
                 buf.freeze()
             }
             Self::InputEvent(event) => encode_input_event(event),
@@ -247,6 +452,7 @@ impl WireMessage {
 
         match msg_type {
             MessageType::VideoFrame => Ok(Self::VideoFrame(VideoFramePacket::decode(data)?)),
+            MessageType::AudioFrame => Ok(Self::AudioFrame(AudioFramePacket::decode(data)?)),
             MessageType::DecodeAck => {
                 if data.len() < DECODE_ACK_LEN {
                     return Err(ProtocolError::Truncated {
@@ -269,11 +475,8 @@ impl WireMessage {
                 }
                 data.advance(2);
                 let codec_id = data.get_u8();
-                let codec = match codec_id {
-                    0 => VideoCodec::H264,
-                    1 => VideoCodec::Hevc,
-                    other => return Err(ProtocolError::InvalidCodec(other)),
-                };
+                let codec = VideoCodec::from_wire(codec_id)
+                    .ok_or(ProtocolError::InvalidCodec(codec_id))?;
                 let scale_factor = data.get_u8();
                 let width = data.get_u32();
                 let height = data.get_u32();
@@ -298,6 +501,59 @@ impl WireMessage {
                 let preset = QualityPreset::from_wire(raw_preset)
                     .ok_or(ProtocolError::InvalidQualityPreset(raw_preset))?;
                 Ok(Self::SetQualityPreset(preset))
+            }
+            MessageType::ClientCapabilities => {
+                let flags = data[2];
+                let raw_pref = data[3];
+                let preferred_codec = CodecPreference::from_wire(raw_pref)
+                    .ok_or(ProtocolError::InvalidCodecPreference(raw_pref))?;
+                Ok(Self::ClientCapabilities(ClientCapabilitiesPacket {
+                    hevc_420: (flags & CAP_FLAG_HEVC_420) != 0,
+                    hevc_422: (flags & CAP_FLAG_HEVC_422) != 0,
+                    opus_audio: (flags & CAP_FLAG_OPUS_AUDIO) != 0,
+                    preferred_codec,
+                }))
+            }
+            MessageType::SetResolutionScale => {
+                let raw_scale = data[2];
+                let scale = ResolutionScale::from_wire(raw_scale)
+                    .ok_or(ProtocolError::InvalidResolutionScale(raw_scale))?;
+                Ok(Self::SetResolutionScale(scale))
+            }
+            MessageType::DisplayList => {
+                let active_index = data[2];
+                data.advance(COMMON_HEADER_LEN);
+                let displays: Vec<DisplayInfo> =
+                    serde_json::from_slice(&data).map_err(|_| ProtocolError::InvalidJson)?;
+                Ok(Self::DisplayList(DisplayListPacket {
+                    active_index,
+                    displays,
+                }))
+            }
+            MessageType::SelectDisplay => {
+                if data.len() < SELECT_DISPLAY_LEN {
+                    return Err(ProtocolError::Truncated {
+                        expected: SELECT_DISPLAY_LEN,
+                        actual: data.len(),
+                    });
+                }
+                data.advance(COMMON_HEADER_LEN);
+                let display_id = data.get_u32();
+                Ok(Self::SelectDisplay { display_id })
+            }
+            MessageType::SetAudioEnabled => Ok(Self::SetAudioEnabled(data[2] != 0)),
+            MessageType::ClipboardText => {
+                data.advance(COMMON_HEADER_LEN);
+                if data.len() > MAX_CLIPBOARD_BYTES {
+                    return Err(ProtocolError::PayloadTooLarge {
+                        max: MAX_CLIPBOARD_BYTES,
+                        actual: data.len(),
+                    });
+                }
+                let text = std::str::from_utf8(&data)
+                    .map_err(|_| ProtocolError::InvalidUtf8)?
+                    .to_owned();
+                Ok(Self::ClipboardText(text))
             }
             MessageType::InputEvent => decode_input_event(data).map(Self::InputEvent),
             MessageType::HeartbeatPing => {
@@ -494,9 +750,29 @@ mod tests {
         }
 
         #[test]
-        fn malformed_packets_never_panic(raw in proptest::collection::vec(any::<u8>(), 0..96)) {
+        fn audio_frame_roundtrip(
+            seq in any::<u32>(),
+            timestamp_us in any::<u64>(),
+            channels in 1u8..=2u8,
+            sample_rate_khz in 16u8..=48u8,
+            payload in proptest::collection::vec(any::<u8>(), 0..256),
+        ) {
+            let pkt = AudioFramePacket {
+                seq,
+                timestamp_us,
+                channels,
+                sample_rate_khz,
+                payload: Bytes::from(payload),
+            };
+            let decoded = WireMessage::decode(WireMessage::AudioFrame(pkt.clone()).encode()).unwrap();
+            prop_assert_eq!(decoded, WireMessage::AudioFrame(pkt));
+        }
+
+        #[test]
+        fn malformed_packets_never_panic(raw in proptest::collection::vec(any::<u8>(), 0..128)) {
             let bytes = Bytes::from(raw);
             let _ = VideoFramePacket::decode(bytes.clone());
+            let _ = AudioFramePacket::decode(bytes.clone());
             let _ = WireMessage::decode(bytes);
         }
 
@@ -524,15 +800,51 @@ mod tests {
             WireMessage::SetQualityPreset(QualityPreset::Low),
             WireMessage::SetQualityPreset(QualityPreset::Medium),
             WireMessage::SetQualityPreset(QualityPreset::High),
+            WireMessage::ClientCapabilities(ClientCapabilitiesPacket {
+                hevc_420: true,
+                hevc_422: true,
+                opus_audio: true,
+                preferred_codec: CodecPreference::Auto,
+            }),
+            WireMessage::SetResolutionScale(ResolutionScale::Scale75),
+            WireMessage::DisplayList(DisplayListPacket {
+                active_index: 1,
+                displays: vec![
+                    DisplayInfo {
+                        id: 1,
+                        name: "Built-in Retina Display".into(),
+                        pixel_width: 3024,
+                        pixel_height: 1964,
+                        logical_width: 1512,
+                        logical_height: 982,
+                        scale_factor: 2,
+                        is_main: true,
+                    },
+                    DisplayInfo {
+                        id: 2,
+                        name: "Studio Display".into(),
+                        pixel_width: 5120,
+                        pixel_height: 2880,
+                        logical_width: 2560,
+                        logical_height: 1440,
+                        scale_factor: 2,
+                        is_main: false,
+                    },
+                ],
+            }),
+            WireMessage::SelectDisplay { display_id: 2 },
+            WireMessage::SetAudioEnabled(true),
+            WireMessage::SetAudioEnabled(false),
+            WireMessage::ClipboardText("fn main() { println!(\"你好\"); }".into()),
             WireMessage::StreamInfo(StreamInfoPacket {
-                codec: VideoCodec::H264,
+                codec: VideoCodec::Hevc422,
                 scale_factor: 2,
                 width: 3024,
                 height: 1964,
                 fps: 60,
                 bitrate_kbps: 9_000,
                 max_bitrate_kbps: 17_000,
-                codec_string: "avc1.640033".into(),
+                codec_string: "hvc1.4.10.L120.90".into(),
             }),
             WireMessage::InputEvent(InputEvent::MouseMove { x: 0.25, y: 0.75 }),
             WireMessage::InputEvent(InputEvent::MouseButton {
@@ -556,5 +868,32 @@ mod tests {
             let decoded = WireMessage::decode(msg.encode()).expect("roundtrip decode");
             assert_eq!(decoded, msg);
         }
+    }
+
+    #[test]
+    fn negotiates_best_supported_codec() {
+        let full = ClientCapabilitiesPacket {
+            hevc_420: true,
+            hevc_422: true,
+            opus_audio: true,
+            preferred_codec: CodecPreference::Auto,
+        };
+        assert_eq!(full.negotiate_video_codec(), VideoCodec::Hevc422);
+
+        let hevc_only = ClientCapabilitiesPacket {
+            hevc_420: true,
+            hevc_422: false,
+            opus_audio: true,
+            preferred_codec: CodecPreference::Hevc422,
+        };
+        assert_eq!(hevc_only.negotiate_video_codec(), VideoCodec::Hevc420);
+
+        let h264_only = ClientCapabilitiesPacket {
+            hevc_420: false,
+            hevc_422: false,
+            opus_audio: false,
+            preferred_codec: CodecPreference::Auto,
+        };
+        assert_eq!(h264_only.negotiate_video_codec(), VideoCodec::H264);
     }
 }

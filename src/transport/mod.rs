@@ -11,16 +11,34 @@ use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
-use crate::capture::{CaptureSource, DisplayGeometry};
-use crate::encode::{EncoderConfig, VideoCodec, VideoEncoder, create_platform_encoder};
+use crate::audio::{AudioEncoder, create_platform_opus_encoder};
+use crate::capture::{CaptureReconfigure, CaptureSource, DisplayGeometry};
+use crate::clipboard::ClipboardProvider;
+use crate::config::ResolutionScale;
+use crate::encode::{
+    EncoderConfig, VideoCodec, VideoEncoder, create_platform_encoder_with_fallback,
+};
 use crate::input::{InputEvent, InputInjector};
-use crate::protocol::{StreamInfoPacket, VideoFramePacket, WireMessage};
+use crate::protocol::{
+    AudioFramePacket, ClientCapabilitiesPacket, DisplayListPacket, StreamInfoPacket,
+    VideoFramePacket, WireMessage,
+};
+
+pub mod abr;
+
+use abr::{AdaptiveBitrateController, IdrRecoveryLimiter};
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Polling interval for host-to-client clipboard sync.
+const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(400);
+
 /// Bounded video frame queue between the encoder thread and the WSS writer task.
 const VIDEO_QUEUE_CAPACITY: usize = 4;
+
+/// Bounded audio packet queue between the pipeline thread and the WSS writer task.
+const AUDIO_QUEUE_CAPACITY: usize = 16;
 
 /// Maximum unacknowledged in-flight frames before backpressure triggers drop-until-IDR.
 const MAX_INFLIGHT_UNACKED_FRAMES: u32 = 8;
@@ -37,7 +55,8 @@ pub type TransportFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Pluggable transport abstraction so WSS can be complemented by WebRTC without changing the pipeline.
 pub trait Transport: Send {
-    fn send_message<'a>(&'a mut self, msg: WireMessage) -> TransportFuture<'a, Result<(), TransportError>>;
+    fn send_message<'a>(&'a mut self, msg: WireMessage)
+    -> TransportFuture<'a, Result<(), TransportError>>;
 
     fn recv_message<'a>(
         &'a mut self,
@@ -70,6 +89,10 @@ impl DropUntilIdrController {
 
     pub fn is_waiting_for_idr(&self) -> bool {
         self.waiting_for_idr
+    }
+
+    pub fn reset(&mut self) {
+        self.waiting_for_idr = false;
     }
 
     pub fn evaluate(&mut self, is_keyframe: bool, congested: bool) -> FrameDecision {
@@ -122,6 +145,10 @@ impl HeartbeatTracker {
 enum PipelineCommand {
     RequestKeyframe,
     UpdateBitrate { avg_kbps: u32, max_kbps: u32 },
+    UpdateCapabilities(ClientCapabilitiesPacket),
+    SetResolutionScale(ResolutionScale),
+    SelectDisplay(u32),
+    SetAudioEnabled(bool),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -132,18 +159,64 @@ pub struct SessionParams {
     pub allow_software_fallback: bool,
 }
 
+struct ClipboardSyncState {
+    provider: Arc<dyn ClipboardProvider>,
+    last_change_count: i64,
+    last_synced_text: Option<String>,
+}
+
+impl ClipboardSyncState {
+    fn new(provider: Arc<dyn ClipboardProvider>) -> Self {
+        let initial_count = provider.change_count();
+        let initial_text = provider.read_text();
+        Self {
+            provider,
+            last_change_count: initial_count,
+            last_synced_text: initial_text,
+        }
+    }
+
+    fn poll_host_change(&mut self) -> Option<String> {
+        let count = self.provider.change_count();
+        if count == self.last_change_count {
+            return None;
+        }
+        self.last_change_count = count;
+        let text = self.provider.read_text()?;
+        if self.last_synced_text.as_deref() == Some(text.as_str()) {
+            return None;
+        }
+        self.last_synced_text = Some(text.clone());
+        Some(text)
+    }
+
+    fn apply_from_client(&mut self, text: String) {
+        if self.last_synced_text.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        if self.provider.write_text(&text) {
+            self.last_synced_text = Some(text);
+            self.last_change_count = self.provider.change_count();
+        }
+    }
+}
+
 /// Runs a complete live streaming session over an upgraded Axum WebSocket.
 ///
-/// Owns capture, encoding, drop-until-IDR backpressure, decode-ACK tracking, heartbeats,
-/// input injection, and guaranteed modifier release on exit or preemption.
+/// Owns capture, encoding, adaptive bitrate control, drop-until-IDR backpressure, decode-ACK
+/// tracking, heartbeats, clipboard sync, optional Opus audio streaming, input injection, and
+/// guaranteed modifier release on exit or preemption.
 pub async fn run_wss_session(
     socket: WebSocket,
     capture: Box<dyn CaptureSource>,
     input: Arc<dyn InputInjector>,
+    clipboard: Arc<dyn ClipboardProvider>,
     params: SessionParams,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let geometry = capture.geometry();
+    input.set_display(geometry.display_id);
+
     let encoder_config = EncoderConfig {
         width: geometry.pixel_width,
         height: geometry.pixel_height,
@@ -154,7 +227,7 @@ pub async fn run_wss_session(
         allow_software_fallback: params.allow_software_fallback,
     };
 
-    let encoder = match create_platform_encoder(encoder_config) {
+    let encoder = match create_platform_encoder_with_fallback(encoder_config) {
         Ok(enc) => enc,
         Err(err) => {
             warn!(error = %err, "failed to initialize video encoder for session");
@@ -164,40 +237,44 @@ pub async fn run_wss_session(
         }
     };
 
-    let initial_info = StreamInfoPacket {
-        codec: VideoCodec::H264,
-        scale_factor: geometry.scale_factor.min(u8::MAX as u32) as u8,
-        width: geometry.pixel_width,
-        height: geometry.pixel_height,
-        fps: params.fps,
-        bitrate_kbps: params.bitrate_kbps,
-        max_bitrate_kbps: params.max_bitrate_kbps,
-        codec_string: encoder.codec_string(),
-    };
+    let initial_info = build_stream_info(
+        encoder.codec(),
+        geometry,
+        params.fps,
+        params.bitrate_kbps,
+        params.max_bitrate_kbps,
+        encoder.codec_string(),
+    );
+    let initial_displays = build_display_list(capture.as_ref(), geometry.display_id);
 
     let (video_tx, mut video_rx) = mpsc::channel::<VideoFramePacket>(VIDEO_QUEUE_CAPACITY);
-    let (control_tx, mut control_rx) = mpsc::channel::<WireMessage>(32);
+    let (audio_tx, mut audio_rx) = mpsc::channel::<AudioFramePacket>(AUDIO_QUEUE_CAPACITY);
+    let (control_tx, mut control_rx) = mpsc::channel::<WireMessage>(64);
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<PipelineCommand>();
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let last_acked_seq = Arc::new(AtomicU32::new(0));
     let has_ack = Arc::new(AtomicBool::new(false));
 
+    let _ = control_tx.try_send(WireMessage::DisplayList(initial_displays));
     let _ = control_tx.try_send(WireMessage::StreamInfo(initial_info));
 
     let pipeline_stop = Arc::clone(&stop_flag);
     let pipeline_acked = Arc::clone(&last_acked_seq);
     let pipeline_has_ack = Arc::clone(&has_ack);
     let pipeline_control_tx = control_tx.clone();
+    let pipeline_input = Arc::clone(&input);
     let pipeline_handle = std::thread::Builder::new()
         .name("mirror-pipeline".to_owned())
         .spawn(move || {
             run_capture_encode_loop(
                 capture,
                 encoder,
+                pipeline_input,
                 geometry,
                 params,
                 video_tx,
+                audio_tx,
                 pipeline_control_tx,
                 cmd_rx,
                 pipeline_stop,
@@ -209,12 +286,18 @@ pub async fn run_wss_session(
 
     let (mut ws_sink, mut ws_stream) = socket.split();
     let mut heartbeat = HeartbeatTracker::new(HEARTBEAT_TIMEOUT);
+    let mut clipboard_sync = ClipboardSyncState::new(clipboard);
+
     let mut ping_interval = tokio::time::interval(HEARTBEAT_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Skip immediate initial tick so the first ping fires after HEARTBEAT_INTERVAL.
     ping_interval.tick().await;
 
+    let mut clipboard_interval = tokio::time::interval(CLIPBOARD_POLL_INTERVAL);
+    clipboard_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    clipboard_interval.tick().await;
+
     info!(
+        display_id = geometry.display_id,
         width = geometry.pixel_width,
         height = geometry.pixel_height,
         fps = params.fps,
@@ -252,6 +335,15 @@ pub async fn run_wss_session(
                 }
             }
 
+            _ = clipboard_interval.tick() => {
+                if let Some(text) = clipboard_sync.poll_host_change() {
+                    let msg = WireMessage::ClipboardText(text);
+                    if ws_sink.send(Message::Binary(msg.encode())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+
             incoming = ws_stream.next() => {
                 match incoming {
                     Some(Ok(Message::Binary(payload))) => {
@@ -259,6 +351,7 @@ pub async fn run_wss_session(
                         handle_client_binary(
                             payload,
                             &input,
+                            &mut clipboard_sync,
                             &cmd_tx,
                             &control_tx,
                             &last_acked_seq,
@@ -288,6 +381,12 @@ pub async fn run_wss_session(
                 }
             }
 
+            Some(audio_pkt) = audio_rx.recv() => {
+                if ws_sink.send(Message::Binary(audio_pkt.encode())).await.is_err() {
+                    break;
+                }
+            }
+
             Some(video_pkt) = video_rx.recv() => {
                 if ws_sink.send(Message::Binary(video_pkt.encode())).await.is_err() {
                     break;
@@ -308,6 +407,7 @@ pub async fn run_wss_session(
 fn handle_client_binary(
     payload: Bytes,
     input: &Arc<dyn InputInjector>,
+    clipboard_sync: &mut ClipboardSyncState,
     cmd_tx: &std::sync::mpsc::Sender<PipelineCommand>,
     control_tx: &mpsc::Sender<WireMessage>,
     last_acked_seq: &AtomicU32,
@@ -339,11 +439,67 @@ fn handle_client_binary(
             info!(?preset, avg_kbps, max_kbps, "updating stream quality preset");
             let _ = cmd_tx.send(PipelineCommand::UpdateBitrate { avg_kbps, max_kbps });
         }
+        WireMessage::ClientCapabilities(caps) => {
+            info!(?caps, "received client media capabilities");
+            let _ = cmd_tx.send(PipelineCommand::UpdateCapabilities(caps));
+        }
+        WireMessage::SetResolutionScale(scale) => {
+            info!(?scale, "updating resolution scale");
+            let _ = cmd_tx.send(PipelineCommand::SetResolutionScale(scale));
+        }
+        WireMessage::SelectDisplay { display_id } => {
+            info!(display_id, "switching active display");
+            let _ = cmd_tx.send(PipelineCommand::SelectDisplay(display_id));
+        }
+        WireMessage::SetAudioEnabled(enabled) => {
+            info!(enabled, "toggling system audio stream");
+            let _ = cmd_tx.send(PipelineCommand::SetAudioEnabled(enabled));
+        }
+        WireMessage::ClipboardText(text) => {
+            debug!(bytes = text.len(), "applying clipboard text from client");
+            clipboard_sync.apply_from_client(text);
+        }
         WireMessage::HeartbeatPing { timestamp_ms } => {
             let _ = control_tx.try_send(WireMessage::HeartbeatPong { timestamp_ms });
         }
         WireMessage::HeartbeatPong { .. } => {}
-        WireMessage::VideoFrame(_) | WireMessage::StreamInfo(_) => {}
+        WireMessage::VideoFrame(_)
+        | WireMessage::AudioFrame(_)
+        | WireMessage::StreamInfo(_)
+        | WireMessage::DisplayList(_) => {}
+    }
+}
+
+fn build_stream_info(
+    codec: VideoCodec,
+    geometry: DisplayGeometry,
+    fps: u32,
+    bitrate_kbps: u32,
+    max_bitrate_kbps: u32,
+    codec_string: String,
+) -> StreamInfoPacket {
+    StreamInfoPacket {
+        codec,
+        scale_factor: geometry.scale_factor.min(u8::MAX as u32) as u8,
+        width: geometry.pixel_width,
+        height: geometry.pixel_height,
+        fps,
+        bitrate_kbps,
+        max_bitrate_kbps,
+        codec_string,
+    }
+}
+
+fn build_display_list(capture: &dyn CaptureSource, active_display_id: u32) -> DisplayListPacket {
+    let displays = capture.list_displays();
+    let active_index = displays
+        .iter()
+        .position(|d| d.id == active_display_id)
+        .unwrap_or(0)
+        .min(u8::MAX as usize) as u8;
+    DisplayListPacket {
+        active_index,
+        displays,
     }
 }
 
@@ -351,9 +507,11 @@ fn handle_client_binary(
 fn run_capture_encode_loop(
     mut capture: Box<dyn CaptureSource>,
     mut encoder: Box<dyn VideoEncoder>,
-    geometry: DisplayGeometry,
-    mut params: SessionParams,
+    input: Arc<dyn InputInjector>,
+    mut geometry: DisplayGeometry,
+    params: SessionParams,
     video_tx: mpsc::Sender<VideoFramePacket>,
+    audio_tx: mpsc::Sender<AudioFramePacket>,
     control_tx: mpsc::Sender<WireMessage>,
     cmd_rx: std::sync::mpsc::Receiver<PipelineCommand>,
     stop_flag: Arc<AtomicBool>,
@@ -361,31 +519,195 @@ fn run_capture_encode_loop(
     has_ack: Arc<AtomicBool>,
 ) {
     let mut congestion = DropUntilIdrController::new();
+    let mut abr = AdaptiveBitrateController::new(params.bitrate_kbps, params.max_bitrate_kbps);
+    let mut idr_limiter = IdrRecoveryLimiter::default();
+
     let mut next_seq: u32 = 1;
+    let mut next_audio_seq: u32 = 1;
     let mut announced_codec = encoder.codec_string();
+    let mut desired_codec = encoder.codec();
+    let mut resolution_scale = ResolutionScale::Native100;
+    let mut selected_display_id = geometry.display_id;
+    let mut audio_enabled = false;
+    let mut audio_encoder: Option<Box<dyn AudioEncoder>> = None;
+    let mut client_supports_opus = true;
+
     let poll_timeout = Duration::from_millis(50);
 
     while !stop_flag.load(Ordering::Relaxed) {
+        let mut needs_pipeline_reconfigure = false;
+        let mut display_changed = false;
+
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                PipelineCommand::RequestKeyframe => encoder.request_keyframe(),
+                PipelineCommand::RequestKeyframe => {
+                    let now = Instant::now();
+                    if idr_limiter.allow_auto_idr(now) {
+                        encoder.request_keyframe();
+                    }
+                }
                 PipelineCommand::UpdateBitrate { avg_kbps, max_kbps } => {
-                    if let Err(err) = encoder.update_bitrate(avg_kbps, max_kbps) {
+                    let (cur_avg, cur_max) = abr.set_target(avg_kbps, max_kbps);
+                    if let Err(err) = encoder.update_bitrate(cur_avg, cur_max) {
                         warn!(error = %err, "failed to update encoder bitrate");
                     } else {
-                        params.bitrate_kbps = avg_kbps;
-                        params.max_bitrate_kbps = max_kbps;
+                        idr_limiter.record_forced_idr(Instant::now());
                         encoder.request_keyframe();
-                        let _ = control_tx.try_send(WireMessage::StreamInfo(StreamInfoPacket {
-                            codec: VideoCodec::H264,
-                            scale_factor: geometry.scale_factor.min(u8::MAX as u32) as u8,
-                            width: geometry.pixel_width,
-                            height: geometry.pixel_height,
-                            fps: params.fps,
-                            bitrate_kbps: avg_kbps,
-                            max_bitrate_kbps: max_kbps,
-                            codec_string: encoder.codec_string(),
-                        }));
+                        let _ = control_tx.try_send(WireMessage::StreamInfo(build_stream_info(
+                            encoder.codec(),
+                            geometry,
+                            params.fps,
+                            cur_avg,
+                            cur_max,
+                            encoder.codec_string(),
+                        )));
+                    }
+                }
+                PipelineCommand::UpdateCapabilities(caps) => {
+                    client_supports_opus = caps.opus_audio;
+                    let negotiated = caps.negotiate_video_codec();
+                    if negotiated != desired_codec || negotiated != encoder.codec() {
+                        desired_codec = negotiated;
+                        needs_pipeline_reconfigure = true;
+                    }
+                    if audio_enabled && !client_supports_opus {
+                        audio_enabled = false;
+                        audio_encoder = None;
+                        needs_pipeline_reconfigure = true;
+                    }
+                }
+                PipelineCommand::SetResolutionScale(scale) => {
+                    if scale != resolution_scale {
+                        resolution_scale = scale;
+                        needs_pipeline_reconfigure = true;
+                    }
+                }
+                PipelineCommand::SelectDisplay(display_id) => {
+                    if display_id != selected_display_id {
+                        selected_display_id = display_id;
+                        display_changed = true;
+                        needs_pipeline_reconfigure = true;
+                    }
+                }
+                PipelineCommand::SetAudioEnabled(enabled) => {
+                    let next_enabled = enabled && client_supports_opus;
+                    if next_enabled != audio_enabled {
+                        audio_enabled = next_enabled;
+                        if audio_enabled {
+                            match create_platform_opus_encoder() {
+                                Ok(enc) => audio_encoder = Some(enc),
+                                Err(err) => {
+                                    warn!(error = %err, "failed to initialize Opus encoder");
+                                    audio_enabled = false;
+                                    audio_encoder = None;
+                                }
+                            }
+                        } else {
+                            audio_encoder = None;
+                        }
+                        needs_pipeline_reconfigure = true;
+                    }
+                }
+            }
+        }
+
+        if needs_pipeline_reconfigure {
+            let reconf = CaptureReconfigure {
+                display_id: Some(selected_display_id),
+                scale: resolution_scale,
+                high_chroma_10bit: desired_codec == VideoCodec::Hevc422,
+                capture_audio: audio_enabled,
+            };
+            match capture.reconfigure(reconf) {
+                Ok(next_geom) => {
+                    geometry = next_geom;
+                    selected_display_id = geometry.display_id;
+                    input.set_display(geometry.display_id);
+                }
+                Err(err) => {
+                    warn!(error = %err, "capture reconfigure failed; keeping current stream");
+                }
+            }
+
+            let (cur_avg, cur_max) = abr.current_bitrates();
+            let enc_cfg = EncoderConfig {
+                width: geometry.pixel_width,
+                height: geometry.pixel_height,
+                fps: params.fps,
+                bitrate_kbps: cur_avg,
+                max_bitrate_kbps: cur_max,
+                codec: desired_codec,
+                allow_software_fallback: params.allow_software_fallback,
+            };
+
+            match create_platform_encoder_with_fallback(enc_cfg) {
+                Ok(next_encoder) => {
+                    let actual_codec = next_encoder.codec();
+                    if desired_codec == VideoCodec::Hevc422 && actual_codec != VideoCodec::Hevc422 {
+                        // Avoid keeping 10-bit 4:2:2 capture if VideoToolbox fell back to 8-bit 4:2:0.
+                        let _ = capture.reconfigure(CaptureReconfigure {
+                            display_id: Some(selected_display_id),
+                            scale: resolution_scale,
+                            high_chroma_10bit: false,
+                            capture_audio: audio_enabled,
+                        });
+                    }
+                    encoder = next_encoder;
+                    announced_codec = encoder.codec_string();
+                    congestion.reset();
+                    idr_limiter.record_forced_idr(Instant::now());
+                    info!(
+                        codec = ?actual_codec,
+                        codec_string = %announced_codec,
+                        width = geometry.pixel_width,
+                        height = geometry.pixel_height,
+                        display_id = geometry.display_id,
+                        audio_enabled,
+                        "reconfigured capture/encode pipeline"
+                    );
+                    if display_changed {
+                        let _ = control_tx.try_send(WireMessage::DisplayList(build_display_list(
+                            capture.as_ref(),
+                            geometry.display_id,
+                        )));
+                    }
+                    let _ = control_tx.try_send(WireMessage::StreamInfo(build_stream_info(
+                        actual_codec,
+                        geometry,
+                        params.fps,
+                        cur_avg,
+                        cur_max,
+                        announced_codec.clone(),
+                    )));
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to recreate video encoder after reconfigure");
+                }
+            }
+        }
+
+        // Drain and encode any captured system audio chunks before waiting on video.
+        if audio_enabled
+            && let Some(ref mut aenc) = audio_encoder
+        {
+            for pcm in capture.drain_audio() {
+                match aenc.encode_interleaved_f32(&pcm.samples, pcm.timestamp_us) {
+                    Ok(frames) => {
+                        for frame in frames {
+                            let seq = next_audio_seq;
+                            next_audio_seq = next_audio_seq.wrapping_add(1).max(1);
+                            let pkt = AudioFramePacket {
+                                seq,
+                                timestamp_us: frame.timestamp_us,
+                                channels: frame.channels,
+                                sample_rate_khz: frame.sample_rate_khz,
+                                payload: frame.data,
+                            };
+                            let _ = audio_tx.try_send(pkt);
+                        }
+                    }
+                    Err(err) => {
+                        debug!(error = %err, "Opus audio encode error");
                     }
                 }
             }
@@ -411,18 +733,18 @@ fn run_capture_encode_loop(
         let current_codec = encoder.codec_string();
         if current_codec != announced_codec {
             announced_codec = current_codec.clone();
-            let _ = control_tx.try_send(WireMessage::StreamInfo(StreamInfoPacket {
-                codec: VideoCodec::H264,
-                scale_factor: geometry.scale_factor.min(u8::MAX as u32) as u8,
-                width: geometry.pixel_width,
-                height: geometry.pixel_height,
-                fps: params.fps,
-                bitrate_kbps: params.bitrate_kbps,
-                max_bitrate_kbps: params.max_bitrate_kbps,
-                codec_string: current_codec,
-            }));
+            let (cur_avg, cur_max) = abr.current_bitrates();
+            let _ = control_tx.try_send(WireMessage::StreamInfo(build_stream_info(
+                encoder.codec(),
+                geometry,
+                params.fps,
+                cur_avg,
+                cur_max,
+                current_codec,
+            )));
         }
 
+        let now = Instant::now();
         for frame in encoded_frames {
             let queue_full = video_tx.capacity() == 0;
             let inflight_lag = if has_ack.load(Ordering::Relaxed) {
@@ -445,10 +767,35 @@ fn run_capture_encode_loop(
                         payload: frame.data,
                     };
                     match video_tx.try_send(pkt) {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            if !congested
+                                && let Some((next_avg, next_max)) = abr.on_healthy_tick(now)
+                                && encoder.update_bitrate(next_avg, next_max).is_ok()
+                            {
+                                debug!(next_avg, next_max, "ABR recovered bitrate upward");
+                                let _ = control_tx.try_send(WireMessage::StreamInfo(
+                                    build_stream_info(
+                                        encoder.codec(),
+                                        geometry,
+                                        params.fps,
+                                        next_avg,
+                                        next_max,
+                                        encoder.codec_string(),
+                                    ),
+                                ));
+                            }
+                        }
                         Err(mpsc::error::TrySendError::Full(_)) => {
                             congestion.mark_dropped_frame();
-                            encoder.request_keyframe();
+                            apply_congestion_response(
+                                now,
+                                &mut abr,
+                                &mut idr_limiter,
+                                encoder.as_mut(),
+                                geometry,
+                                params.fps,
+                                &control_tx,
+                            );
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
                             return;
@@ -457,13 +804,48 @@ fn run_capture_encode_loop(
                 }
                 FrameDecision::DropAndRequestIdr => {
                     debug!("dropping P-frame under backpressure and requesting IDR");
-                    encoder.request_keyframe();
+                    apply_congestion_response(
+                        now,
+                        &mut abr,
+                        &mut idr_limiter,
+                        encoder.as_mut(),
+                        geometry,
+                        params.fps,
+                        &control_tx,
+                    );
                 }
                 FrameDecision::DropWaitingForIdr => {
                     debug!("dropping P-frame while awaiting IDR");
                 }
             }
         }
+    }
+}
+
+fn apply_congestion_response(
+    now: Instant,
+    abr: &mut AdaptiveBitrateController,
+    idr_limiter: &mut IdrRecoveryLimiter,
+    encoder: &mut dyn VideoEncoder,
+    geometry: DisplayGeometry,
+    fps: u32,
+    control_tx: &mpsc::Sender<WireMessage>,
+) {
+    if let Some((next_avg, next_max)) = abr.on_congestion(now)
+        && encoder.update_bitrate(next_avg, next_max).is_ok()
+    {
+        debug!(next_avg, next_max, "ABR reduced bitrate under congestion");
+        let _ = control_tx.try_send(WireMessage::StreamInfo(build_stream_info(
+            encoder.codec(),
+            geometry,
+            fps,
+            next_avg,
+            next_max,
+            encoder.codec_string(),
+        )));
+    }
+    if idr_limiter.allow_auto_idr(now) {
+        encoder.request_keyframe();
     }
 }
 

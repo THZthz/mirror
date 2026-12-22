@@ -1,4 +1,5 @@
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use objc2_core_foundation::CGPoint;
@@ -31,9 +32,10 @@ struct InjectorState {
     pointer: PointerState,
 }
 
-/// CoreGraphics (`CGEvent`) input injector targeting `CGMainDisplayID()`.
+/// CoreGraphics (`CGEvent`) input injector targeting the currently selected display.
 pub struct CoreGraphicsInputInjector {
     state: Mutex<InjectorState>,
+    target_display_id: AtomicU32,
 }
 
 impl Default for CoreGraphicsInputInjector {
@@ -49,11 +51,19 @@ impl CoreGraphicsInputInjector {
                 modifiers: ModifierState::default(),
                 pointer: PointerState::default(),
             }),
+            target_display_id: AtomicU32::new(CGMainDisplayID()),
         }
     }
 
-    fn main_display_bounds() -> DisplayBounds {
-        let rect = CGDisplayBounds(CGMainDisplayID());
+    fn target_display_bounds(&self) -> DisplayBounds {
+        let id = self.target_display_id.load(Ordering::Relaxed);
+        let display_id = if id != 0 { id } else { CGMainDisplayID() };
+        let rect = CGDisplayBounds(display_id);
+        let rect = if rect.size.width > 0.0 && rect.size.height > 0.0 {
+            rect
+        } else {
+            CGDisplayBounds(CGMainDisplayID())
+        };
         DisplayBounds {
             origin_x: rect.origin.x,
             origin_y: rect.origin.y,
@@ -121,9 +131,18 @@ impl CoreGraphicsInputInjector {
 }
 
 impl InputInjector for CoreGraphicsInputInjector {
+    fn set_display(&self, display_id: u32) {
+        let target = if display_id != 0 {
+            display_id
+        } else {
+            CGMainDisplayID()
+        };
+        self.target_display_id.store(target, Ordering::Relaxed);
+    }
+
     fn inject(&self, event: InputEvent) -> Result<(), InputError> {
         let mut state = self.state.lock().expect("input state lock poisoned");
-        let bounds = Self::main_display_bounds();
+        let bounds = self.target_display_bounds();
 
         match event {
             InputEvent::MouseMove { x, y } => {
