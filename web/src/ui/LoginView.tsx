@@ -3,19 +3,54 @@ import { useMirrorStore } from "../store/useMirrorStore";
 
 export function LoginView() {
   const [password, setPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const lastError = useMirrorStore((s) => s.lastError);
   const setStatus = useMirrorStore((s) => s.setStatus);
+  const setLastError = useMirrorStore((s) => s.setLastError);
 
-  function handleSubmit(e: FormEvent) {
+  async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!password.trim()) return;
-    // Phase 1 TODO: POST /api/login and upgrade to binary WSS session
-    setStatus("connected");
+    if (!password.trim() || submitting) return;
+
+    setSubmitting(true);
+    setLastError(null);
+    setStatus("authenticating");
+
+    try {
+      const resp = await fetch("/api/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ password }),
+      });
+
+      if (!resp.ok) {
+        let message = "Authentication failed";
+        try {
+          const body = (await resp.json()) as { error?: string };
+          if (body.error) message = body.error;
+        } catch {
+          // Use fallback message if body is not JSON.
+        }
+        setLastError(message);
+        setStatus("disconnected");
+        return;
+      }
+
+      setPassword("");
+      setStatus("connecting");
+    } catch {
+      setLastError("Unable to reach Mirror host");
+      setStatus("disconnected");
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   return (
     <main className="flex min-h-screen items-center justify-center p-6">
       <form
-        onSubmit={handleSubmit}
+        onSubmit={(e) => void handleSubmit(e)}
         className="w-full max-w-sm space-y-5 rounded-2xl border border-neutral-800 bg-neutral-900/90 p-6 shadow-2xl"
       >
         <div className="space-y-1">
@@ -35,15 +70,23 @@ export function LoginView() {
             onChange={(e) => setPassword(e.target.value)}
             placeholder="Enter host password"
             autoFocus
-            className="w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-white outline-none focus:border-sky-500"
+            disabled={submitting}
+            className="w-full rounded-lg border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-white outline-none focus:border-sky-500 disabled:opacity-60"
           />
         </label>
 
+        {lastError && (
+          <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+            {lastError}
+          </p>
+        )}
+
         <button
           type="submit"
-          className="w-full rounded-lg bg-sky-500 px-4 py-2 text-sm font-medium text-neutral-950 transition hover:bg-sky-400"
+          disabled={submitting}
+          className="w-full rounded-lg bg-sky-500 px-4 py-2 text-sm font-medium text-neutral-950 transition hover:bg-sky-400 disabled:opacity-60"
         >
-          Connect
+          {submitting ? "Connecting..." : "Connect"}
         </button>
       </form>
     </main>
