@@ -3,11 +3,11 @@
 ## 1. Vision
 **Mirror** is a lightweight, single-binary Rust remote desktop server for **Apple Silicon macOS** that streams the desktop directly to **desktop Chrome / Edge** with low latency and crisp text clarity.
 
-It is purpose-built for **coding and office workflows** in restricted remote environments where only a web browser is available and public access runs over a **single-port TCP tunnel** (e.g., SakuraFrp, reverse proxy, or Tailscale).
+It is purpose-built for **coding and office workflows** in restricted remote environments where only a web browser is available and public access runs over a **single-port TCP tunnel** (e.g., SakuraFrp at ~24 Mbps, reverse proxy, or Tailscale).
 
 ## 2. Core Principles
 - **macOS-native, zero bloat**: Call Apple's native frameworks (`ScreenCaptureKit`, `VideoToolbox`, `CoreGraphics`) directly via Rust FFI—no FFmpeg, no Qt, no external runtime dependencies.
-- **Text-first clarity**: Optimize for sharp native-resolution rendering (60 fps, predictable bitrate, native 2x HiDPI 4:2:0 baseline with negotiated HEVC / 4:4:4 upgrade, plus static-frame quality convergence) and reliable keyboard/mouse control over game-streaming extras.
+- **Text-first clarity**: Optimize for sharp native-resolution rendering (native 2x HiDPI 4:2:0 @ 60 fps baseline tuned for ~24 Mbps tunnels, negotiated HEVC / 4:4:4 upgrade, plus static-frame quality convergence) and reliable keyboard/mouse control over game-streaming extras.
 - **Tunnel-friendly by default**: Serve the static web UI, auth, control messages, and video stream over a **single HTTPS/WSS port**, engineered to avoid TCP/tunnel bufferbloat.
 - **Clean boundaries**: Isolate capture, encoding, input, and transport behind small Rust traits so WebRTC (`str0m`) or audio (Opus) can be added later without rewriting the core pipeline.
 
@@ -17,7 +17,7 @@ It is purpose-built for **coding and office workflows** in restricted remote env
 - Virtual gamepad, steering wheel, or WebHID passthrough
 - Safari / Firefox / mobile browser workarounds
 - System audio streaming (deferred to Phase 2)
-- Virtual display / clamshell headless hacks (assumes an active, unlocked display—an Aqua `LaunchAgent` cannot capture or unlock the macOS lock screen / FileVault loginwindow)
+- Virtual display / clamshell headless hacks (assumes an active, unlocked single main display—an Aqua `LaunchAgent` cannot capture or unlock the macOS lock screen / FileVault loginwindow; prefer macOS display sleep over physically powering off an external monitor so EDID stays connected and `IOPMAssertion` can wake it)
 - Multi-user session sharing or custom DNS/rendezvous infrastructure (single active session; new authenticated clients preempt stale sessions)
 
 ## 4. Locked Technical Decisions (v1)
@@ -25,26 +25,26 @@ It is purpose-built for **coding and office workflows** in restricted remote env
 | Area | Decision | Rationale |
 | :--- | :--- | :--- |
 | **Target Client** | Desktop Chrome / Edge | Full `WebCodecs` (`VideoDecoder`), `Keyboard Lock` (in fullscreen), and `Clipboard API` support without cross-browser hacks. |
-| **Capture** | Native `ScreenCaptureKit` (Rust FFI) + `IOPMAssertion` | Lowest-latency zero-copy `CVPixelBuffer` capture on Apple Silicon. Power assertions wake the display on connect and prevent display sleep during active sessions; a short debounce triggers a high-quality refresh after motion stops so scrolled text does not stay blurry. |
-| **Encoding** | Native `VideoToolbox` (`VTCompressionSession`) | Hardware H.264 (Phase 1) & capability-negotiated HEVC / 4:4:4 (Phase 2) via client `VideoDecoder.isConfigSupported()` probing, with native 2x HiDPI 4:2:0 as the universal high-clarity baseline. Real-time mode, B-frames disabled, on-demand IDR, zero external dylibs; allows software fallback in virtualized CI tests. |
+| **Capture** | Native `ScreenCaptureKit` (Rust FFI) + `IOPMAssertion` | Lowest-latency zero-copy `CVPixelBuffer` capture on Apple Silicon. Phase 1 targets the main display (`CGMainDisplayID()`) at native 2x HiDPI. Power assertions wake the display on connect and prevent display sleep during active sessions; a short debounce triggers a high-quality refresh after motion stops so scrolled text does not stay blurry. |
+| **Encoding** | Native `VideoToolbox` (`VTCompressionSession`) | Hardware H.264 (Phase 1) & capability-negotiated HEVC / 4:4:4 (Phase 2) via client `VideoDecoder.isConfigSupported()` probing, with native 2x HiDPI 4:2:0 as the universal high-clarity baseline. Tuned for a **~24 Mbps tunnel**: default **9 Mbps** average bitrate (8–10 Mbps) and **17 Mbps** peak `DataRateLimits` (16–18 Mbps) leaving ~25–30% headroom, with UI Low/Medium/High presets. Real-time mode, B-frames disabled, on-demand IDR, zero external dylibs; allows software fallback in virtualized CI tests. |
 | **Transport** | Single-port HTTPS + Binary WSS (`Transport` trait) | Works out of the box over a single SakuraFrp TCP tunnel; avoids ICE/STUN/TURN/UDP issues in v1 while keeping WebRTC (`str0m`) pluggable. Uses `TCP_NODELAY`, bounded socket buffers, client decode-ACK timestamps, heartbeat timeouts, and strict drop-until-IDR congestion control. |
 | **TLS & Auth** | Persisted self-signed TLS (`rcgen` + `rustls`) + password/token auth (+ loopback `--no-tls`) | Auto-generated cert/key persisted to disk with configurable SANs (LAN IP, `localhost`, tunnel domain) to satisfy HTTPS Secure Context without repeated browser warnings. Optional `--no-tls` restricted to `127.0.0.1` supports Tailscale Serve / local reverse proxies. Enforces strong password/high-entropy token for public tunnels, rate limiting, and WebSocket `Origin` validation. |
 | **Input** | `CoreGraphics` (`CGEvent`) | Native mouse move/click/scroll and keyboard injection on macOS. Uses normalized `[0.0, 1.0]` coordinates mapped to target `CGDisplayBounds` (HiDPI & negative multi-monitor safe), modifier auto-release on blur/disconnect, and `compositionend` Unicode injection for IME compatibility. |
-| **Host Operation** | Headless CLI packaged in a windowless `.app` bundle + `.env` / env vars + user `LaunchAgent` | No native macOS GUI or menu-bar app (`LSUIElement = true`); all runtime tuning happens in the browser UI. Packaging as a signed windowless `.app` with a fixed `CFBundleIdentifier` is the default so macOS 14/15 TCC permissions persist reliably across rebuilds. |
+| **Host Operation** | Local dev via `cargo run`; deployed as signed windowless `Mirror.app` + user `LaunchAgent` | No native macOS GUI or menu-bar app (`LSUIElement = true`); all runtime tuning happens in the browser UI. During local development, `cargo run` inherits Terminal/IDE TCC permissions directly without re-signing every build. For `LaunchAgent` deployment (reading config from `~/.config/mirror/.env`), `just package` / `just install-agent` builds and signs a windowless `Mirror.app` bundle with a fixed `CFBundleIdentifier` so macOS 14/15 TCC permissions persist reliably. |
 | **Frontend UI** | React 19 + TypeScript + Tailwind CSS v4 + Zustand + Radix UI (Vite, embedded via `rust-embed`) | Fast, clean UI development for auth/HUD/settings (centered on 1-click fullscreen for `Keyboard Lock`), while keeping the 60 fps media/input hot path in a framework-free TypeScript engine (`web/src/engine/`) with strict `VideoFrame.close()` lifecycle management. |
 
 ## 5. Target Architecture
 
 ```text
-[Apple Silicon macOS Host — single Rust binary inside windowless Mirror.app]
-  ├── capture/   : CaptureSource trait (v1: ScreenCaptureKit -> CVPixelBuffer @ 60 fps + IOPMAssertion)
-  ├── encode/    : VideoToolbox VTCompressionSession -> Annex-B / AVCC NALUs (H.264 / negotiated HEVC)
+[Apple Silicon macOS Host — single Rust binary (dev: cargo run; deploy: windowless Mirror.app)]
+  ├── capture/   : CaptureSource trait (v1: main display ScreenCaptureKit -> CVPixelBuffer @ 60 fps + IOPMAssertion)
+  ├── encode/    : VideoToolbox VTCompressionSession -> Annex-B / AVCC NALUs (H.264 9/17 Mbps default; negotiated HEVC)
   ├── input/     : InputInjector trait (v1: CoreGraphics CGEvent, normalized coords, IME) + Clipboard
   ├── transport/ : Transport trait (v1: Binary WSS w/ TCP_NODELAY, decode-ACK, drop-until-IDR; v3: str0m WebRTC)
   └── server/    : Axum + rustls (persisted TLS / loopback --no-tls, auth, Origin check, session preemption, UI)
                           │
                     Single HTTPS/WSS port
-                   (LAN / SakuraFrp TCP)
+                   (LAN / SakuraFrp ~24 Mbps TCP)
                           │
 [Desktop Chrome / Edge Client]
   ├── engine/    : Framework-free hot path (Binary WSS, codec probe, WebCodecs VideoDecoder + close(), <canvas>, raw input)
@@ -55,7 +55,7 @@ It is purpose-built for **coding and office workflows** in restricted remote env
 
 ### Key Rust Crates
 - **Async & HTTP/WS**: `tokio`, `axum` (with `ws`), `axum-server` (`tls-rustls`), `rcgen`, `rust-embed`
-- **macOS Native FFI (unified `objc2` ecosystem)**: `objc2`, `objc2-foundation`, `objc2-screen-capture-kit`, `objc2-core-foundation`, `objc2-core-graphics`, `objc2-core-media`, `objc2-core-video`, `objc2-video-toolbox` (plus minimal `IOKit` FFI for `IOPMAssertion`)—avoids mixing incompatible legacy Servo `core-*` crates and reduces manual `CFRetain`/`CFRelease` boilerplate
+- **macOS Native FFI (unified `objc2` ecosystem)**: `objc2`, `objc2-foundation`, `objc2-screen-capture-kit`, `objc2-core-foundation`, `objc2-core-graphics`, `objc2-core-media`, `objc2-core-video`, `objc2-video-toolbox`, `objc2-io-kit` (for `IOPMAssertion`)—avoids mixing incompatible legacy Servo `core-*` crates and reduces manual `CFRetain`/`CFRelease` boilerplate
 - **CLI, Auth & Config**: `clap`, `dotenvy`, `serde`, `argon2` (or HMAC token for session cookie), `tracing`
 
 ### Repository Layout
@@ -63,9 +63,11 @@ It is purpose-built for **coding and office workflows** in restricted remote env
 mirror/
 ├── Cargo.toml
 ├── justfile
+├── .gitignore
 ├── docs/
 │   └── plan.md
 ├── src/
+│   ├── lib.rs
 │   ├── main.rs
 │   ├── config.rs
 │   ├── capture/      # CaptureSource trait + ScreenCaptureKit / IOPMAssertion / SyntheticFrameSource
@@ -77,15 +79,15 @@ mirror/
 └── web/              # Vite + React 19 + TS + Tailwind v4 + Zustand + Radix UI
     └── src/
         ├── engine/   # Hot path: WSS client, codec probing, WebCodecs decoder, canvas renderer, input/IME capture
-        ├── store/    # Zustand state (connection status, settings, throttled stats, overlayOpen)
+        ├── store/    # Zustand state (connection status, bitrate presets, throttled stats, overlayOpen)
         └── ui/       # Login, fullscreen floating toolbar, settings dialogs (Radix UI)
 ```
 
 ## 7. Build, Code Signing & Automated Testing
 
-### Build & Local Code Signing
-- **Unified build (`justfile`)**: Build `web/` (`npm --prefix web run build` -> `web/dist/`) then compile Rust (`cargo build --release`) with `rust-embed` bundling static assets into the single binary, and assemble the minimal windowless `Mirror.app` bundle (`Info.plist` with `LSUIElement = true` and stable `CFBundleIdentifier`). During UI work, run Vite dev server proxied to the Rust backend.
-- **Stable local `codesign`**: Create a one-time self-signed code-signing certificate (e.g., `Mirror Dev`) in Keychain and run `codesign -s "Mirror Dev" -f --deep build/Mirror.app` after builds so macOS **Screen Recording** and **Accessibility** TCC permissions persist reliably across rebuilds.
+### Build, Local Dev & Deployment Code Signing
+- **Local development (`cargo run` + Vite)**: Run the Rust backend directly with `cargo run` (inheriting the host Terminal/IDE's **Screen Recording** and **Accessibility** permissions without re-signing on every rebuild) alongside the Vite dev server (`npm --prefix web run dev`) proxied to the Rust backend.
+- **Unified release build & deployment packaging (`justfile`)**: `just build` compiles `web/` (`npm --prefix web run build` -> `web/dist/`) then compiles Rust (`cargo build --release`) with `rust-embed` bundling static assets into the single binary. For `LaunchAgent` deployment, `just package` / `just install-agent` assembles the minimal windowless `build/Mirror.app` bundle (`Info.plist` with `LSUIElement = true` and stable `CFBundleIdentifier`) and signs it (`codesign -s "Mirror Dev" -f --deep build/Mirror.app`) using a one-time self-signed certificate in Keychain so macOS **Screen Recording** and **Accessibility** TCC permissions persist reliably across updates.
 - **CI**: GitHub Actions on `macos-15` (Apple Silicon) with Rust + Node.js + system Chrome (`channel: 'chrome'` for Playwright).
 
 ### 3-Tier Testing Strategy
@@ -107,18 +109,18 @@ Hardware/TCC-dependent modules are abstracted behind `CaptureSource` and `InputI
 
 ### Phase 1 — Minimal Viable Stream (MVP)
 - [ ] Persisted self-signed TLS cert (`rcgen` + `rustls`) with configurable SANs, loopback `--no-tls` option, password/token login, `Origin` check, and single-session preemption
-- [ ] Windowless `Mirror.app` packaging + local `codesign` workflow (`justfile`) for stable Screen Recording & Accessibility TCC permissions
-- [ ] `ScreenCaptureKit` capture (+ `IOPMAssertion` display wake/keep-awake and still-frame quality refresh) → `VideoToolbox` H.264 real-time encoding (60 fps, no B-frames, on-demand IDR)
+- [ ] Single main display (`CGMainDisplayID()`) native 2x HiDPI `ScreenCaptureKit` capture (+ `IOPMAssertion` display wake/keep-awake and still-frame quality refresh) → `VideoToolbox` H.264 real-time encoding (60 fps, 9 Mbps default avg / 17 Mbps peak for ~24 Mbps tunnels, no B-frames, on-demand IDR)
 - [ ] Compact binary WSS framing (video frame header with timestamp + keyframe flag, decode-ACK, `TCP_NODELAY`, drop-until-IDR backpressure, heartbeat)
-- [ ] Embedded React 19 + `WebCodecs` viewer rendering 1:1 to `<canvas>` with strict `VideoFrame.close()` cleanup
+- [ ] Embedded React 19 + `WebCodecs` viewer rendering 1:1 to `<canvas>` with strict `VideoFrame.close()` cleanup and bitrate preset switcher
 - [ ] Mouse move/click/scroll (normalized coordinates) and keyboard injection via `CGEvent` with blur/disconnect modifier reset
-- [ ] End-to-end verification over both LAN and a single SakuraFrp TCP tunnel
+- [ ] `just package` / `just install-agent` workflow for signed windowless `Mirror.app` + `LaunchAgent` deployment (keeping `cargo run` for local dev)
+- [ ] End-to-end verification over both LAN and a single ~24 Mbps SakuraFrp TCP tunnel
 
 ### Phase 2 — Daily-Driver Coding Polish
-- [ ] Native 2x HiDPI resolution matching (universal crisp text baseline) and dynamic bitrate / IDR recovery
-- [ ] Client-probed (`VideoDecoder.isConfigSupported()`) HEVC and YUV 4:4:4 negotiation with automatic fallback to H.264 / 4:2:0
+- [ ] Dynamic bitrate adaptation / IDR recovery and resolution scaling options
+- [ ] Client-probed (`VideoDecoder.isConfigSupported()`) HEVC and YUV 4:4:4 negotiation with automatic fallback to native 2x HiDPI H.264 / 4:2:0
 - [ ] Windows/Linux ↔ macOS modifier remapping (`Ctrl`/`Win`/`Alt` ↔ `Cmd`/`Option`), 1-click fullscreen `Keyboard Lock`, and IME (`compositionend`) Unicode input
-- [ ] Bidirectional clipboard sync and multi-display picker
+- [ ] Bidirectional clipboard sync and optional multi-display picker
 - [ ] Optional system audio streaming (ScreenCaptureKit audio → Opus → WebCodecs `AudioDecoder`)
 
 ### Phase 3 — Optional Enhancements
