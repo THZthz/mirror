@@ -15,6 +15,8 @@ pub const DEFAULT_FPS: u32 = 60;
 pub enum ConfigError {
     #[error("--no-tls is only permitted when binding to a loopback address (got {0})")]
     InsecureNonLoopbackNoTls(SocketAddr),
+    #[error("a non-empty --password (or MIRROR_PASSWORD) is required when binding to a non-loopback address ({0})")]
+    MissingPassword(SocketAddr),
     #[error("fps must be greater than 0")]
     InvalidFps,
     #[error("bitrate_kbps must be greater than 0")]
@@ -37,6 +39,23 @@ impl QualityPreset {
             Self::Low => (4_000, 8_000),
             Self::Medium => (DEFAULT_BITRATE_KBPS, DEFAULT_MAX_BITRATE_KBPS),
             Self::High => (14_000, 20_000),
+        }
+    }
+
+    pub fn to_wire(self) -> u8 {
+        match self {
+            Self::Low => 0,
+            Self::Medium => 1,
+            Self::High => 2,
+        }
+    }
+
+    pub fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Low),
+            1 => Some(Self::Medium),
+            2 => Some(Self::High),
+            _ => None,
         }
     }
 }
@@ -88,12 +107,19 @@ pub struct Config {
     /// Disable TLS (only allowed when binding to loopback, e.g. behind Tailscale Serve / Vite proxy)
     #[arg(long, env = "MIRROR_NO_TLS", default_value_t = false)]
     pub no_tls: bool,
+
+    /// Use an in-memory synthetic frame source and recording input sink (no macOS TCC required)
+    #[arg(long, env = "MIRROR_SYNTHETIC", default_value_t = false)]
+    pub synthetic: bool,
 }
 
 impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.no_tls && !self.bind.ip().is_loopback() {
             return Err(ConfigError::InsecureNonLoopbackNoTls(self.bind));
+        }
+        if !self.bind.ip().is_loopback() && self.password.trim().is_empty() {
+            return Err(ConfigError::MissingPassword(self.bind));
         }
         if self.fps == 0 {
             return Err(ConfigError::InvalidFps);
@@ -136,6 +162,7 @@ mod tests {
             tls_sans: vec!["localhost".into()],
             data_dir: None,
             no_tls: true,
+            synthetic: false,
         }
     }
 
@@ -143,9 +170,22 @@ mod tests {
     fn rejects_no_tls_on_non_loopback() {
         let mut cfg = test_config();
         cfg.bind = "0.0.0.0:8443".parse().unwrap();
+        cfg.password = "secret".into();
         assert!(matches!(
             cfg.validate(),
             Err(ConfigError::InsecureNonLoopbackNoTls(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_empty_password_on_non_loopback() {
+        let mut cfg = test_config();
+        cfg.bind = "0.0.0.0:8443".parse().unwrap();
+        cfg.no_tls = false;
+        cfg.password = "   ".into();
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::MissingPassword(_))
         ));
     }
 

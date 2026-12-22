@@ -1,18 +1,174 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+
 use axum::{
-    Json, Router,
-    http::{StatusCode, Uri, header},
+    Extension, Json, Router,
+    extract::{ConnectInfo, FromRequestParts, Request, State, WebSocketUpgrade},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use rust_embed::Embed;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, watch};
+use tracing::{info, warn};
 
+use crate::capture::{CaptureError, CaptureSource, SyntheticFrameSource};
 use crate::config::Config;
+use crate::input::{InputInjector, RecordingInputSink};
+use crate::transport::{SessionParams, run_wss_session};
+
+pub mod auth;
+pub mod tls;
+
+use auth::{AuthManager, LoginOutcome, validate_websocket_origin};
 
 #[derive(Embed)]
 #[folder = "web/dist"]
 #[allow_missing = true]
 struct WebAssets;
+
+/// Factory for creating per-session capture sources and input injectors.
+///
+/// Allows live macOS `ScreenCaptureKit` + `CGEvent` in production and `SyntheticFrameSource`
+/// + `RecordingInputSink` in headless/CI integration tests.
+pub trait SessionBackend: Send + Sync {
+    fn create_capture(&self, config: &Config) -> Result<Box<dyn CaptureSource>, CaptureError>;
+    fn input_injector(&self) -> Arc<dyn InputInjector>;
+    fn allow_software_encoder_fallback(&self) -> bool;
+}
+
+pub struct LiveSessionBackend {
+    injector: Arc<dyn InputInjector>,
+}
+
+impl Default for LiveSessionBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveSessionBackend {
+    pub fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        let injector: Arc<dyn InputInjector> =
+            Arc::new(crate::input::macos::CoreGraphicsInputInjector::new());
+        #[cfg(not(target_os = "macos"))]
+        let injector: Arc<dyn InputInjector> = Arc::new(RecordingInputSink::default());
+
+        Self { injector }
+    }
+}
+
+impl SessionBackend for LiveSessionBackend {
+    fn create_capture(&self, config: &Config) -> Result<Box<dyn CaptureSource>, CaptureError> {
+        #[cfg(target_os = "macos")]
+        {
+            let source =
+                crate::capture::macos::ScreenCaptureKitSource::start(config.fps, config.hidpi)?;
+            Ok(Box::new(source))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = config;
+            Err(CaptureError::UnsupportedPlatform)
+        }
+    }
+
+    fn input_injector(&self) -> Arc<dyn InputInjector> {
+        Arc::clone(&self.injector)
+    }
+
+    fn allow_software_encoder_fallback(&self) -> bool {
+        false
+    }
+}
+
+/// Synthetic backend used when `--synthetic` is set or in automated E2E tests (no TCC required).
+pub struct SyntheticSessionBackend {
+    width: u32,
+    height: u32,
+    pub input_sink: Arc<RecordingInputSink>,
+}
+
+impl SyntheticSessionBackend {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            input_sink: Arc::new(RecordingInputSink::default()),
+        }
+    }
+}
+
+impl SessionBackend for SyntheticSessionBackend {
+    fn create_capture(&self, config: &Config) -> Result<Box<dyn CaptureSource>, CaptureError> {
+        Ok(Box::new(
+            SyntheticFrameSource::new(self.width, self.height, config.fps)
+                .with_realtime_pacing(true),
+        ))
+    }
+
+    fn input_injector(&self) -> Arc<dyn InputInjector> {
+        Arc::clone(&self.input_sink) as Arc<dyn InputInjector>
+    }
+
+    fn allow_software_encoder_fallback(&self) -> bool {
+        true
+    }
+}
+
+struct ActiveSession {
+    cancel_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<bool>,
+}
+
+pub struct AppState {
+    pub config: Config,
+    pub auth: AuthManager,
+    pub backend: Arc<dyn SessionBackend>,
+    active_session: Mutex<Option<ActiveSession>>,
+}
+
+impl AppState {
+    pub fn new(config: Config, backend: Arc<dyn SessionBackend>) -> Arc<Self> {
+        let auth = AuthManager::new(&config.password, !config.no_tls);
+        Arc::new(Self {
+            config,
+            auth,
+            backend,
+            active_session: Mutex::new(None),
+        })
+    }
+
+    /// Preempts any currently active streaming session, waiting briefly for clean teardown
+    /// before registering the new session.
+    async fn register_session(&self) -> (watch::Receiver<bool>, watch::Sender<bool>) {
+        let previous = {
+            let mut guard = self.active_session.lock().await;
+            guard.take()
+        };
+
+        if let Some(mut prev) = previous {
+            info!("preempting existing active streaming session");
+            let _ = prev.cancel_tx.send(true);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while !*prev.done_rx.borrow() {
+                    if prev.done_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (done_tx, done_rx) = watch::channel(false);
+        let mut guard = self.active_session.lock().await;
+        *guard = Some(ActiveSession { cancel_tx, done_rx });
+        (cancel_rx, done_tx)
+    }
+}
 
 #[derive(Debug, Serialize)]
 struct HealthResponse {
@@ -23,22 +179,172 @@ struct HealthResponse {
     max_bitrate_kbps: u32,
 }
 
+#[derive(Debug, Serialize)]
+struct SessionStatusResponse {
+    authenticated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginRequest {
+    password: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorResponse {
+    error: String,
+}
+
 pub fn build_router(config: Config) -> Router {
-    let health_cfg = config.clone();
+    let backend: Arc<dyn SessionBackend> = if config.synthetic {
+        Arc::new(SyntheticSessionBackend::new(1280, 720))
+    } else {
+        Arc::new(LiveSessionBackend::new())
+    };
+    build_router_with_backend(config, backend)
+}
+
+pub fn build_router_with_backend(config: Config, backend: Arc<dyn SessionBackend>) -> Router {
+    let state = AppState::new(config, backend);
     Router::new()
-        .route(
-            "/api/health",
-            get(move || async move {
-                Json(HealthResponse {
-                    status: "ok",
-                    version: env!("CARGO_PKG_VERSION"),
-                    fps: health_cfg.fps,
-                    bitrate_kbps: health_cfg.bitrate_kbps,
-                    max_bitrate_kbps: health_cfg.max_bitrate_kbps,
-                })
+        .route("/api/health", get(health_handler))
+        .route("/api/session", get(session_status_handler))
+        .route("/api/login", post(login_handler))
+        .route("/api/logout", post(logout_handler))
+        .route("/ws", get(ws_handler))
+        .fallback(serve_embedded_asset)
+        .with_state(state)
+}
+
+async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok",
+        version: env!("CARGO_PKG_VERSION"),
+        fps: state.config.fps,
+        bitrate_kbps: state.config.bitrate_kbps,
+        max_bitrate_kbps: state.config.max_bitrate_kbps,
+    })
+}
+
+async fn session_status_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Json<SessionStatusResponse> {
+    Json(SessionStatusResponse {
+        authenticated: state.auth.is_authenticated(&headers),
+    })
+}
+
+async fn login_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Json(body): Json<LoginRequest>,
+) -> Response {
+    let client_key = connect_info
+        .map(|Extension(ci)| ci.0.ip().to_string())
+        .or_else(|| {
+            headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(|s| s.trim().to_owned())
+        })
+        .unwrap_or_else(|| "local".to_owned());
+
+    match state.auth.verify_login(&client_key, &body.password) {
+        LoginOutcome::Authenticated => {
+            let cookie = state.auth.issue_session_cookie();
+            let mut resp = (StatusCode::OK, Json(SessionStatusResponse { authenticated: true }))
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().insert(header::SET_COOKIE, val);
+            }
+            resp
+        }
+        LoginOutcome::InvalidPassword => (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: "invalid password".to_owned(),
             }),
         )
-        .fallback(serve_embedded_asset)
+            .into_response(),
+        LoginOutcome::RateLimited { retry_after_secs } => {
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(ErrorResponse {
+                    error: format!("too many failed attempts; retry in {retry_after_secs}s"),
+                }),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            resp
+        }
+    }
+}
+
+async fn logout_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    state.auth.revoke_from_headers(&headers);
+    let mut resp = (
+        StatusCode::OK,
+        Json(SessionStatusResponse {
+            authenticated: false,
+        }),
+    )
+        .into_response();
+    if let Ok(val) = HeaderValue::from_str(&state.auth.clear_session_cookie()) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    resp
+}
+
+async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let (mut parts, _body) = req.into_parts();
+
+    if !validate_websocket_origin(&parts.headers) {
+        warn!("rejected WebSocket upgrade due to missing or mismatched Origin header");
+        return (StatusCode::FORBIDDEN, "invalid WebSocket Origin").into_response();
+    }
+
+    if !state.auth.is_authenticated(&parts.headers) {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+
+    let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+        Ok(ws) => ws,
+        Err(rejection) => return rejection.into_response(),
+    };
+
+    let state_for_session = Arc::clone(&state);
+    ws.on_upgrade(move |socket| async move {
+        let (cancel_rx, done_tx) = state_for_session.register_session().await;
+
+        let capture = match state_for_session
+            .backend
+            .create_capture(&state_for_session.config)
+        {
+            Ok(cap) => cap,
+            Err(err) => {
+                warn!(error = %err, "failed to start capture source");
+                let _ = done_tx.send(true);
+                return;
+            }
+        };
+
+        let input = state_for_session.backend.input_injector();
+        let params = SessionParams {
+            fps: state_for_session.config.fps,
+            bitrate_kbps: state_for_session.config.bitrate_kbps,
+            max_bitrate_kbps: state_for_session.config.max_bitrate_kbps,
+            allow_software_fallback: state_for_session
+                .backend
+                .allow_software_encoder_fallback(),
+        };
+
+        run_wss_session(socket, capture, input, params, cancel_rx).await;
+        let _ = done_tx.send(true);
+    })
 }
 
 async fn serve_embedded_asset(uri: Uri) -> Response {
@@ -86,7 +392,7 @@ mod tests {
     fn test_config() -> Config {
         Config {
             bind: "127.0.0.1:8443".parse().unwrap(),
-            password: String::new(),
+            password: "test-password".into(),
             fps: 60,
             bitrate_kbps: 9_000,
             max_bitrate_kbps: 17_000,
@@ -94,6 +400,7 @@ mod tests {
             tls_sans: vec!["localhost".into()],
             data_dir: None,
             no_tls: true,
+            synthetic: true,
         }
     }
 
@@ -131,5 +438,159 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn login_cookie_authenticates_session_and_logout_revokes_it() {
+        let app = build_router(test_config());
+
+        // Wrong password returns 401.
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"wrong"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+
+        // Correct password returns 200 + Set-Cookie.
+        let ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"test-password"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let cookie_header = ok
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("session cookie")
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        // /api/session reports authenticated: true with cookie.
+        let sess = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/session")
+                    .header(header::COOKIE, &cookie_header)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let sess_body = sess.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            String::from_utf8(sess_body.to_vec()).unwrap(),
+            r#"{"authenticated":true}"#
+        );
+
+        // Logout revokes the cookie.
+        let logout = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/logout")
+                    .header(header::COOKIE, &cookie_header)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logout.status(), StatusCode::OK);
+
+        let after_logout = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/session")
+                    .header(header::COOKIE, &cookie_header)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let after_body = after_logout.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            String::from_utf8(after_body.to_vec()).unwrap(),
+            r#"{"authenticated":false}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_rejects_bad_origin_and_unauthenticated_requests() {
+        let app = build_router(test_config());
+
+        // Missing Origin -> 403.
+        let no_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ws")
+                    .header(header::HOST, "127.0.0.1:8443")
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header(header::SEC_WEBSOCKET_VERSION, "13")
+                    .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_origin.status(), StatusCode::FORBIDDEN);
+
+        // Cross-origin -> 403.
+        let bad_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ws")
+                    .header(header::HOST, "127.0.0.1:8443")
+                    .header(header::ORIGIN, "https://attacker.example")
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header(header::SEC_WEBSOCKET_VERSION, "13")
+                    .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        // Valid Origin but unauthenticated -> 401.
+        let unauth = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ws")
+                    .header(header::HOST, "127.0.0.1:8443")
+                    .header(header::ORIGIN, "http://127.0.0.1:8443")
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header(header::SEC_WEBSOCKET_VERSION, "13")
+                    .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
     }
 }

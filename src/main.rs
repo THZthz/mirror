@@ -1,11 +1,15 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use axum_server::tls_rustls::RustlsAcceptor;
 use clap::Parser;
-use tracing::info;
+use rand::RngCore;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use mirror::config::Config;
 use mirror::server::build_router;
+use mirror::server::tls::{LowLatencyTcpAcceptor, load_or_generate_rustls_config};
 
 fn load_dotenv() {
     // Precedence: process env > local .env (dev) > ~/.config/mirror/.env (LaunchAgent)
@@ -19,6 +23,12 @@ fn load_dotenv() {
     }
 }
 
+fn generate_ephemeral_dev_password() -> String {
+    let mut bytes = [0u8; 12];
+    rand::rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     load_dotenv();
@@ -29,9 +39,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let config = Config::parse();
+    let mut config = Config::parse();
     config.validate()?;
 
+    if config.password.trim().is_empty() {
+        let generated = generate_ephemeral_dev_password();
+        warn!(
+            password = %generated,
+            "MIRROR_PASSWORD not set on loopback; generated ephemeral dev password for this run"
+        );
+        config.password = generated;
+    }
+
+    let data_dir = config.resolved_data_dir();
     info!(
         bind = %config.bind,
         fps = config.fps,
@@ -39,21 +59,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_bitrate_kbps = config.max_bitrate_kbps,
         hidpi = config.hidpi,
         no_tls = config.no_tls,
-        data_dir = %config.resolved_data_dir().display(),
+        synthetic = config.synthetic,
+        data_dir = %data_dir.display(),
         "starting mirror host"
     );
 
     let app = build_router(config.clone());
 
     if config.no_tls {
-        let listener = tokio::net::TcpListener::bind(config.bind).await?;
-        axum::serve(listener, app).await?;
+        axum_server::bind(config.bind)
+            .acceptor(LowLatencyTcpAcceptor)
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+            .await?;
     } else {
-        // Phase 1 TODO: load/generate persisted rcgen TLS cert and serve via axum_server::bind_rustls
-        return Err(
-            "TLS mode not wired yet in scaffold; pass --no-tls --bind 127.0.0.1:8443 for local dev"
-                .into(),
+        let (tls_config, paths) =
+            load_or_generate_rustls_config(&data_dir, &config.tls_sans).await?;
+        info!(
+            cert = %paths.cert_path.display(),
+            regenerated = paths.regenerated,
+            "serving HTTPS/WSS with persisted TLS certificate"
         );
+        let acceptor = RustlsAcceptor::new(tls_config).acceptor(LowLatencyTcpAcceptor);
+        axum_server::bind(config.bind)
+            .acceptor(acceptor)
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+            .await?;
     }
 
     Ok(())
