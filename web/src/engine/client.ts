@@ -93,6 +93,7 @@ export class MirrorClient {
   private preferredCodec: CodecPreferenceWire;
   private consecutiveDecodeErrors = 0;
   private lastSyncedClipboard = "";
+  private readonly pendingAckSeqs = new Map<number, { seq: number; timestampUs: bigint }>();
 
   constructor(options: MirrorClientOptions) {
     this.options = options;
@@ -100,11 +101,16 @@ export class MirrorClient {
     this.audioPlayer = new MirrorAudioPlayer();
 
     this.decoder = new MirrorVideoDecoder(options.canvas, {
-      onFrameRendered: (width, height) => {
+      onFrameRendered: (width, height, timestampUs) => {
         this.consecutiveDecodeErrors = 0;
         this.framesInWindow += 1;
         this.width = width;
         this.height = height;
+        const ack = this.pendingAckSeqs.get(timestampUs);
+        if (ack) {
+          this.pendingAckSeqs.delete(timestampUs);
+          this.sendBinary(encodeDecodeAck(ack.seq, ack.timestampUs));
+        }
       },
       onError: () => {
         this.droppedFrames += 1;
@@ -342,19 +348,27 @@ export class MirrorClient {
       case "video_frame": {
         const pkt = msg.packet;
         this.bytesInWindow += pkt.payload.byteLength;
+        const tsNum = Number(pkt.timestampUs);
         const chunk = new EncodedVideoChunk({
           type: pkt.keyframe ? "key" : "delta",
-          timestamp: Number(pkt.timestampUs),
+          timestamp: tsNum,
           data: pkt.payload,
         });
-        const decoded = this.decoder.decode(chunk);
-        if (!decoded) {
+        const result = this.decoder.decode(chunk);
+        if (result === "decoded") {
+          if (this.pendingAckSeqs.size > 64) {
+            const oldestKey = this.pendingAckSeqs.keys().next().value;
+            if (oldestKey !== undefined) {
+              this.pendingAckSeqs.delete(oldestKey);
+            }
+          }
+          this.pendingAckSeqs.set(tsNum, { seq: pkt.seq, timestampUs: pkt.timestampUs });
+        } else {
           this.droppedFrames += 1;
-          if (!pkt.keyframe) {
+          if (result === "dropped_backpressure") {
             this.requestKeyframe();
           }
         }
-        this.sendBinary(encodeDecodeAck(pkt.seq, pkt.timestampUs));
         break;
       }
 
@@ -384,6 +398,7 @@ export class MirrorClient {
     };
 
     try {
+      this.pendingAckSeqs.clear();
       this.decoder.configure(config);
     } catch (err) {
       console.warn(`[mirror-engine] synchronous configure failed for ${codec}:`, err);

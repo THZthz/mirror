@@ -1,7 +1,9 @@
 export interface DecoderCallbacks {
-  onFrameRendered?: (width: number, height: number) => void;
+  onFrameRendered?: (width: number, height: number, timestampUs: number) => void;
   onError?: (err: Error) => void;
 }
+
+export type DecodeResult = "decoded" | "waiting_for_keyframe" | "dropped_backpressure";
 
 export interface ProbedVideoCapabilities {
   h264: boolean;
@@ -82,25 +84,27 @@ export class MirrorVideoDecoder {
   }
 
   /**
-   * Decodes a compressed video chunk. Returns false if the chunk was skipped while waiting for an IDR.
+   * Decodes a compressed video chunk. Returns `"dropped_backpressure"` only when transitioning
+   * into recovery so callers request a single IDR instead of spamming keyframe requests.
    */
-  decode(chunk: EncodedVideoChunk): boolean {
+  decode(chunk: EncodedVideoChunk): DecodeResult {
     if (!this.decoder || this.decoder.state !== "configured") {
-      return false;
+      return "waiting_for_keyframe";
     }
     if (this.waitingForKeyframe) {
       if (chunk.type !== "key") {
-        return false;
+        return "waiting_for_keyframe";
       }
       this.waitingForKeyframe = false;
     }
-    // Guard against decoder queue buildup on slow client GPUs.
-    if (this.decoder.decodeQueueSize > 4 && chunk.type !== "key") {
+    // Guard against runaway decoder queue buildup on slow client GPUs while allowing
+    // normal H.264/HEVC hardware decoder pipeline buffering (typically 2-6 frames).
+    if (this.decoder.decodeQueueSize > 12 && chunk.type !== "key") {
       this.waitingForKeyframe = true;
-      return false;
+      return "dropped_backpressure";
     }
     this.decoder.decode(chunk);
-    return true;
+    return "decoded";
   }
 
   reconfigure(): void {
@@ -119,7 +123,7 @@ export class MirrorVideoDecoder {
         this.canvas.height = frame.displayHeight;
       }
       this.ctx?.drawImage(frame, 0, 0);
-      this.callbacks.onFrameRendered?.(frame.displayWidth, frame.displayHeight);
+      this.callbacks.onFrameRendered?.(frame.displayWidth, frame.displayHeight, frame.timestamp);
     } finally {
       frame.close();
     }

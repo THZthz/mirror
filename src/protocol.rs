@@ -259,11 +259,14 @@ pub struct ClientCapabilitiesPacket {
 }
 
 impl ClientCapabilitiesPacket {
-    /// Selects the highest-quality video codec supported by the client honoring its preference.
+    /// Selects the video codec honoring the client's preference.
+    ///
+    /// `Auto` prefers HEVC 4:2:0 (lowest encode/decode latency and best tunnel bandwidth
+    /// efficiency) with fallback to H.264, keeping HEVC 4:2:2 10-bit as an explicit opt-in.
     pub fn negotiate_video_codec(&self) -> VideoCodec {
         match self.preferred_codec {
             CodecPreference::H264 => VideoCodec::H264,
-            CodecPreference::Hevc420 => {
+            CodecPreference::Hevc420 | CodecPreference::Auto => {
                 if self.hevc_420 {
                     VideoCodec::Hevc420
                 } else {
@@ -271,15 +274,6 @@ impl ClientCapabilitiesPacket {
                 }
             }
             CodecPreference::Hevc422 => {
-                if self.hevc_422 {
-                    VideoCodec::Hevc422
-                } else if self.hevc_420 {
-                    VideoCodec::Hevc420
-                } else {
-                    VideoCodec::H264
-                }
-            }
-            CodecPreference::Auto => {
                 if self.hevc_422 {
                     VideoCodec::Hevc422
                 } else if self.hevc_420 {
@@ -878,7 +872,15 @@ mod tests {
             opus_audio: true,
             preferred_codec: CodecPreference::Auto,
         };
-        assert_eq!(full.negotiate_video_codec(), VideoCodec::Hevc422);
+        assert_eq!(full.negotiate_video_codec(), VideoCodec::Hevc420);
+
+        let opt_in_422 = ClientCapabilitiesPacket {
+            hevc_420: true,
+            hevc_422: true,
+            opus_audio: true,
+            preferred_codec: CodecPreference::Hevc422,
+        };
+        assert_eq!(opt_in_422.negotiate_video_codec(), VideoCodec::Hevc422);
 
         let hevc_only = ClientCapabilitiesPacket {
             hevc_420: true,

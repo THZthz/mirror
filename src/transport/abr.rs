@@ -1,15 +1,23 @@
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-const DECREASE_FACTOR_NUM: u64 = 70;
+const DECREASE_FACTOR_NUM: u64 = 80;
 const DECREASE_FACTOR_DEN: u64 = 100;
-const INCREASE_STEP_PERCENT: u64 = 10;
-const MIN_FLOOR_KBPS: u32 = 1_500;
-const MIN_STEP_KBPS: u32 = 500;
+const INCREASE_STEP_PERCENT: u64 = 12;
+const MIN_FLOOR_KBPS: u32 = 3_500;
+const MIN_STEP_KBPS: u32 = 600;
 
-const DECREASE_COOLDOWN: Duration = Duration::from_millis(1_500);
-const RECOVERY_STABLE_WINDOW: Duration = Duration::from_secs(4);
-const RECOVERY_STEP_INTERVAL: Duration = Duration::from_secs(3);
-const DEFAULT_IDR_COOLDOWN: Duration = Duration::from_millis(350);
+const DECREASE_COOLDOWN: Duration = Duration::from_millis(2_500);
+const RECOVERY_STABLE_WINDOW: Duration = Duration::from_secs(3);
+const RECOVERY_STEP_INTERVAL: Duration = Duration::from_secs(2);
+const DEFAULT_IDR_COOLDOWN: Duration = Duration::from_millis(600);
+
+const BASELINE_RTT_WINDOW: Duration = Duration::from_secs(30);
+const MAX_TRACKED_INFLIGHT: usize = 64;
+const QUEUEING_BLOAT_THRESHOLD: Duration = Duration::from_millis(180);
+const MIN_INFLIGHT_ALLOWANCE: u32 = 12;
+const MAX_INFLIGHT_ALLOWANCE: u32 = 28;
+const INFLIGHT_HEADROOM_FRAMES: u32 = 8;
 
 /// AIMD dynamic bitrate controller that steps down on tunnel congestion and smoothly
 /// recovers toward the user's selected preset target once delivery stabilizes.
@@ -27,18 +35,22 @@ pub struct AdaptiveBitrateController {
 
 impl AdaptiveBitrateController {
     pub fn new(target_avg_kbps: u32, target_max_kbps: u32) -> Self {
-        let target_avg = target_avg_kbps.max(MIN_FLOOR_KBPS);
+        let target_avg = target_avg_kbps.max(1_500);
         let target_max = target_max_kbps.max(target_avg);
         Self {
             target_avg_kbps: target_avg,
             target_max_kbps: target_max,
             current_avg_kbps: target_avg,
             current_max_kbps: target_max,
-            min_avg_kbps: (target_avg / 4).max(MIN_FLOOR_KBPS).min(target_avg),
+            min_avg_kbps: Self::compute_floor(target_avg),
             last_congestion_at: None,
             last_decrease_at: None,
             last_increase_at: None,
         }
+    }
+
+    fn compute_floor(target_avg: u32) -> u32 {
+        (target_avg / 2).max(MIN_FLOOR_KBPS).min(target_avg)
     }
 
     pub fn current_bitrates(&self) -> (u32, u32) {
@@ -51,20 +63,25 @@ impl AdaptiveBitrateController {
 
     /// Resets target bitrates immediately when the user explicitly selects a new quality preset.
     pub fn set_target(&mut self, target_avg_kbps: u32, target_max_kbps: u32) -> (u32, u32) {
-        let target_avg = target_avg_kbps.max(MIN_FLOOR_KBPS);
+        let target_avg = target_avg_kbps.max(1_500);
         let target_max = target_max_kbps.max(target_avg);
         self.target_avg_kbps = target_avg;
         self.target_max_kbps = target_max;
-        self.current_avg_kbps = target_avg;
-        self.current_max_kbps = target_max;
-        self.min_avg_kbps = (target_avg / 4).max(MIN_FLOOR_KBPS).min(target_avg);
+        self.min_avg_kbps = Self::compute_floor(target_avg);
+        self.reset_to_target()
+    }
+
+    /// Restores current bitrates back to the active preset target (e.g. after a codec or scale change).
+    pub fn reset_to_target(&mut self) -> (u32, u32) {
+        self.current_avg_kbps = self.target_avg_kbps;
+        self.current_max_kbps = self.target_max_kbps;
         self.last_congestion_at = None;
         self.last_decrease_at = None;
         self.last_increase_at = None;
         self.current_bitrates()
     }
 
-    /// Signals a congestion event (queue backpressure, high unacked lag, or frame drop).
+    /// Signals a congestion event (queue backpressure, bufferbloat, or frame drop).
     /// Returns `Some((avg_kbps, max_kbps))` when the encoder bitrate should be reduced.
     pub fn on_congestion(&mut self, now: Instant) -> Option<(u32, u32)> {
         self.last_congestion_at = Some(now);
@@ -86,7 +103,7 @@ impl AdaptiveBitrateController {
         Some(self.current_bitrates())
     }
 
-    /// Periodic tick called while delivery is healthy (no drops, bounded in-flight lag).
+    /// Periodic tick called while delivery is healthy (no drops, bounded queuing delay).
     /// Returns `Some((avg_kbps, max_kbps))` when bitrate ramps back up toward the target.
     pub fn on_healthy_tick(&mut self, now: Instant) -> Option<(u32, u32)> {
         if self.current_avg_kbps >= self.target_avg_kbps {
@@ -118,6 +135,128 @@ impl AdaptiveBitrateController {
         let scaled = (u64::from(avg_kbps) * u64::from(self.target_max_kbps))
             / u64::from(self.target_avg_kbps.max(1));
         (scaled as u32).max(avg_kbps).min(self.target_max_kbps)
+    }
+}
+
+/// Tracks per-frame ACK RTT and sliding-window baseline RTT so congestion detection accounts
+/// for normal WAN/tunnel propagation delay (BDP) instead of mistaking RTT for packet congestion.
+#[derive(Debug, Default)]
+pub struct RttAckTracker {
+    sent_frames: VecDeque<(u32, Instant)>,
+    rtt_samples: VecDeque<(Instant, Duration)>,
+    latest_rtt: Option<Duration>,
+    min_valid_seq: u32,
+    last_acked_seq: u32,
+    has_ack: bool,
+}
+
+impl RttAckTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self, min_valid_seq: u32) {
+        self.sent_frames.clear();
+        self.rtt_samples.clear();
+        self.latest_rtt = None;
+        self.min_valid_seq = min_valid_seq;
+        self.has_ack = false;
+    }
+
+    pub fn record_sent(&mut self, seq: u32, now: Instant) {
+        if self.sent_frames.len() >= MAX_TRACKED_INFLIGHT {
+            self.sent_frames.pop_front();
+        }
+        self.sent_frames.push_back((seq, now));
+    }
+
+    pub fn record_ack(&mut self, seq: u32, now: Instant) {
+        if seq < self.min_valid_seq || (self.has_ack && seq < self.last_acked_seq) {
+            return;
+        }
+        self.last_acked_seq = seq;
+        self.has_ack = true;
+
+        let mut matched_sent_at = None;
+        while let Some(&(front_seq, sent_at)) = self.sent_frames.front() {
+            if front_seq <= seq {
+                self.sent_frames.pop_front();
+                if front_seq == seq {
+                    matched_sent_at = Some(sent_at);
+                }
+            } else {
+                break;
+            }
+        }
+
+        if let Some(sent_at) = matched_sent_at {
+            let rtt = now.saturating_duration_since(sent_at);
+            self.latest_rtt = Some(rtt);
+            self.rtt_samples.push_back((now, rtt));
+            self.prune_samples(now);
+        }
+    }
+
+    fn prune_samples(&mut self, now: Instant) {
+        while let Some(&(ts, _)) = self.rtt_samples.front() {
+            if now.saturating_duration_since(ts) > BASELINE_RTT_WINDOW {
+                self.rtt_samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn baseline_rtt(&self) -> Option<Duration> {
+        self.rtt_samples.iter().map(|&(_, rtt)| rtt).min()
+    }
+
+    pub fn latest_rtt(&self) -> Option<Duration> {
+        self.latest_rtt
+    }
+
+    pub fn queueing_delay(&self) -> Duration {
+        match (self.latest_rtt, self.baseline_rtt()) {
+            (Some(latest), Some(base)) => latest.saturating_sub(base),
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// Computes an RTT-aware in-flight frame budget (`ceil(baseline_rtt * fps) + headroom`)
+    /// so higher-RTT tunnels (e.g. SakuraFrp at 70-140 ms) do not false-trigger congestion.
+    pub fn max_inflight_frames(&self, fps: u32) -> u32 {
+        let base_ms = self
+            .baseline_rtt()
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(20.0);
+        let bdp_frames = ((base_ms * f64::from(fps.max(1))) / 1000.0).ceil() as u32;
+        bdp_frames
+            .saturating_add(INFLIGHT_HEADROOM_FRAMES)
+            .clamp(MIN_INFLIGHT_ALLOWANCE, MAX_INFLIGHT_ALLOWANCE)
+    }
+
+    /// Returns `(inflight, max_inflight, baseline_rtt_ms, queueing_delay_ms)` for diagnostics.
+    pub fn diagnostic(&self, next_seq: u32, fps: u32) -> (u32, u32, u64, u64) {
+        let inflight = if self.has_ack {
+            next_seq.saturating_sub(1).saturating_sub(self.last_acked_seq)
+        } else {
+            0
+        };
+        let baseline_ms = self.baseline_rtt().map(|d| d.as_millis() as u64).unwrap_or(0);
+        let queueing_ms = self.queueing_delay().as_millis() as u64;
+        (inflight, self.max_inflight_frames(fps), baseline_ms, queueing_ms)
+    }
+
+    /// Returns true if unacknowledged frames exceed the BDP-adjusted budget or queuing delay
+    /// has grown well past the baseline RTT (bufferbloat).
+    pub fn is_congested(&self, next_seq: u32, fps: u32) -> bool {
+        if !self.has_ack {
+            return false;
+        }
+        let inflight = next_seq.saturating_sub(1).saturating_sub(self.last_acked_seq);
+        let exceeds_window = inflight > self.max_inflight_frames(fps);
+        let bloated_queue = self.queueing_delay() > QUEUEING_BLOAT_THRESHOLD;
+        exceeds_window || bloated_queue
     }
 }
 
@@ -170,42 +309,69 @@ mod tests {
         let mut abr = AdaptiveBitrateController::new(9_000, 17_000);
         assert_eq!(abr.current_bitrates(), (9_000, 17_000));
 
-        // First congestion steps down to 70% = 6300 kbps.
+        // First congestion steps down to 80% = 7200 kbps.
         let (avg1, max1) = abr.on_congestion(start).expect("first step down");
-        assert_eq!(avg1, 6_300);
+        assert_eq!(avg1, 7_200);
         assert!(max1 >= avg1 && max1 < 17_000);
 
         // Cooldown prevents immediate double-drop.
-        assert!(abr.on_congestion(start + Duration::from_millis(500)).is_none());
+        assert!(abr.on_congestion(start + Duration::from_secs(1)).is_none());
 
-        // After cooldown, another drop is permitted.
+        // After cooldown, another drop is permitted, never falling below floor (4500 kbps).
         let (avg2, _) = abr
-            .on_congestion(start + Duration::from_secs(2))
+            .on_congestion(start + Duration::from_secs(3))
             .expect("second step down");
         assert!(avg2 < avg1);
+        assert!(avg2 >= 4_500);
 
-        // Too soon for recovery.
-        assert!(abr.on_healthy_tick(start + Duration::from_secs(4)).is_none());
+        // Reset restores target immediately (e.g., on codec switch).
+        assert_eq!(abr.reset_to_target(), (9_000, 17_000));
 
-        // After stable window, bitrate steps back up toward 9000 kbps.
-        let mut t = start + Duration::from_secs(7);
-        let (rec1, _) = abr.on_healthy_tick(t).expect("first recovery step");
-        assert!(rec1 > avg2);
-
-        // Repeated stable ticks converge back to target.
-        for _ in 0..10 {
-            t += Duration::from_secs(4);
+        // Drop once, wait for stable window, then recover back to target.
+        let t_drop = start + Duration::from_secs(10);
+        let _ = abr.on_congestion(t_drop);
+        assert!(abr.on_healthy_tick(t_drop + Duration::from_secs(1)).is_none());
+        let mut t = t_drop + Duration::from_secs(4);
+        for _ in 0..8 {
             let _ = abr.on_healthy_tick(t);
+            t += Duration::from_secs(3);
         }
         assert_eq!(abr.current_bitrates(), (9_000, 17_000));
     }
 
     #[test]
+    fn rtt_tracker_scales_inflight_budget_for_tunnel_rtt_and_detects_bufferbloat() {
+        let t0 = Instant::now();
+        let mut tracker = RttAckTracker::new();
+
+        // Simulate steady 100 ms SakuraFrp tunnel RTT at 60 fps.
+        tracker.record_sent(1, t0);
+        tracker.record_ack(1, t0 + Duration::from_millis(100));
+        assert_eq!(tracker.baseline_rtt(), Some(Duration::from_millis(100)));
+        // BDP at 100 ms * 60 fps = 6 frames + 8 headroom = 14 frames allowed.
+        assert_eq!(tracker.max_inflight_frames(60), 14);
+        // 12 frames in flight is normal over a 100 ms tunnel (not congested).
+        assert!(!tracker.is_congested(14, 60));
+        // 16 frames in flight exceeds the BDP window.
+        assert!(tracker.is_congested(18, 60));
+
+        // Sudden queueing bloat (320 ms vs 100 ms baseline = 220 ms queueing delay) triggers congestion.
+        tracker.record_sent(12, t0 + Duration::from_millis(200));
+        tracker.record_ack(12, t0 + Duration::from_millis(520));
+        assert!(tracker.is_congested(13, 60));
+
+        // Reset ignores stale pre-reconfigure ACKs so codec/display switches never false-trigger ABR.
+        tracker.reset(20);
+        tracker.record_ack(15, t0 + Duration::from_millis(600));
+        assert!(!tracker.is_congested(25, 60));
+    }
+
+    #[test]
     fn idr_recovery_limiter_enforces_cooldown() {
         let t0 = Instant::now();
-        let mut limiter = IdrRecoveryLimiter::new(Duration::from_millis(350));
+        let mut limiter = IdrRecoveryLimiter::new(Duration::from_millis(1_000));
         assert!(limiter.allow_auto_idr(t0));
-        assert!(!limiter.allow_auto_idr(t0 + Duration::from_millis(100)));
-        assert!(limiter.allow_auto_idr(t0 + Duration::from_millis(400)));
+        assert!(!limiter.allow_auto_idr(t0 + Duration::from_millis(400)));
+        assert!(limiter.allow_auto_idr(t0 + Duration::from_millis(1_100)));
     }
 }

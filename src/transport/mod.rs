@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket};
@@ -26,7 +26,7 @@ use crate::protocol::{
 
 pub mod abr;
 
-use abr::{AdaptiveBitrateController, IdrRecoveryLimiter};
+use abr::{AdaptiveBitrateController, IdrRecoveryLimiter, RttAckTracker};
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -39,9 +39,6 @@ const VIDEO_QUEUE_CAPACITY: usize = 4;
 
 /// Bounded audio packet queue between the pipeline thread and the WSS writer task.
 const AUDIO_QUEUE_CAPACITY: usize = 16;
-
-/// Maximum unacknowledged in-flight frames before backpressure triggers drop-until-IDR.
-const MAX_INFLIGHT_UNACKED_FRAMES: u32 = 8;
 
 #[derive(Debug, Error)]
 pub enum TransportError {
@@ -253,15 +250,13 @@ pub async fn run_wss_session(
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<PipelineCommand>();
 
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let last_acked_seq = Arc::new(AtomicU32::new(0));
-    let has_ack = Arc::new(AtomicBool::new(false));
+    let ack_tracker = Arc::new(Mutex::new(RttAckTracker::new()));
 
     let _ = control_tx.try_send(WireMessage::DisplayList(initial_displays));
     let _ = control_tx.try_send(WireMessage::StreamInfo(initial_info));
 
     let pipeline_stop = Arc::clone(&stop_flag);
-    let pipeline_acked = Arc::clone(&last_acked_seq);
-    let pipeline_has_ack = Arc::clone(&has_ack);
+    let pipeline_ack_tracker = Arc::clone(&ack_tracker);
     let pipeline_control_tx = control_tx.clone();
     let pipeline_input = Arc::clone(&input);
     let pipeline_handle = std::thread::Builder::new()
@@ -278,8 +273,7 @@ pub async fn run_wss_session(
                 pipeline_control_tx,
                 cmd_rx,
                 pipeline_stop,
-                pipeline_acked,
-                pipeline_has_ack,
+                pipeline_ack_tracker,
             );
         })
         .expect("failed to spawn capture/encode thread");
@@ -354,8 +348,7 @@ pub async fn run_wss_session(
                             &mut clipboard_sync,
                             &cmd_tx,
                             &control_tx,
-                            &last_acked_seq,
-                            &has_ack,
+                            &ack_tracker,
                         );
                     }
                     Some(Ok(Message::Pong(_))) => {
@@ -410,8 +403,7 @@ fn handle_client_binary(
     clipboard_sync: &mut ClipboardSyncState,
     cmd_tx: &std::sync::mpsc::Sender<PipelineCommand>,
     control_tx: &mpsc::Sender<WireMessage>,
-    last_acked_seq: &AtomicU32,
-    has_ack: &AtomicBool,
+    ack_tracker: &Mutex<RttAckTracker>,
 ) {
     let msg = match WireMessage::decode(payload) {
         Ok(m) => m,
@@ -428,8 +420,9 @@ fn handle_client_binary(
             }
         }
         WireMessage::DecodeAck(ack) => {
-            last_acked_seq.store(ack.seq, Ordering::Relaxed);
-            has_ack.store(true, Ordering::Relaxed);
+            if let Ok(mut guard) = ack_tracker.lock() {
+                guard.record_ack(ack.seq, Instant::now());
+            }
         }
         WireMessage::KeyFrameRequest => {
             let _ = cmd_tx.send(PipelineCommand::RequestKeyframe);
@@ -515,12 +508,12 @@ fn run_capture_encode_loop(
     control_tx: mpsc::Sender<WireMessage>,
     cmd_rx: std::sync::mpsc::Receiver<PipelineCommand>,
     stop_flag: Arc<AtomicBool>,
-    last_acked_seq: Arc<AtomicU32>,
-    has_ack: Arc<AtomicBool>,
+    ack_tracker: Arc<Mutex<RttAckTracker>>,
 ) {
     let mut congestion = DropUntilIdrController::new();
     let mut abr = AdaptiveBitrateController::new(params.bitrate_kbps, params.max_bitrate_kbps);
     let mut idr_limiter = IdrRecoveryLimiter::default();
+    let mut idr_pending = false;
 
     let mut next_seq: u32 = 1;
     let mut next_audio_seq: u32 = 1;
@@ -629,7 +622,9 @@ fn run_capture_encode_loop(
                 }
             }
 
-            let (cur_avg, cur_max) = abr.current_bitrates();
+            // Restore preset target bitrates when reconfiguring codec, scale, or display so a
+            // previous codec's congestion dip never makes the new stream blurry.
+            let (cur_avg, cur_max) = abr.reset_to_target();
             let enc_cfg = EncoderConfig {
                 width: geometry.pixel_width,
                 height: geometry.pixel_height,
@@ -655,12 +650,18 @@ fn run_capture_encode_loop(
                     encoder = next_encoder;
                     announced_codec = encoder.codec_string();
                     congestion.reset();
+                    idr_pending = false;
+                    if let Ok(mut guard) = ack_tracker.lock() {
+                        guard.reset(next_seq);
+                    }
                     idr_limiter.record_forced_idr(Instant::now());
                     info!(
                         codec = ?actual_codec,
                         codec_string = %announced_codec,
                         width = geometry.pixel_width,
                         height = geometry.pixel_height,
+                        bitrate_kbps = cur_avg,
+                        max_bitrate_kbps = cur_max,
                         display_id = geometry.display_id,
                         audio_enabled,
                         "reconfigured capture/encode pipeline"
@@ -713,7 +714,7 @@ fn run_capture_encode_loop(
             }
         }
 
-        let captured = match capture.next_frame(poll_timeout) {
+        let mut captured = match capture.next_frame(poll_timeout) {
             Ok(Some(frame)) => frame,
             Ok(None) => continue,
             Err(err) => {
@@ -721,6 +722,11 @@ fn run_capture_encode_loop(
                 break;
             }
         };
+
+        // Avoid injecting an extra still-frame keyframe while the tunnel is already backed up.
+        if captured.still_refresh && (video_tx.capacity() == 0 || congestion.is_waiting_for_idr()) {
+            captured.still_refresh = false;
+        }
 
         let encoded_frames = match encoder.encode(&captured) {
             Ok(frames) => frames,
@@ -747,16 +753,17 @@ fn run_capture_encode_loop(
         let now = Instant::now();
         for frame in encoded_frames {
             let queue_full = video_tx.capacity() == 0;
-            let inflight_lag = if has_ack.load(Ordering::Relaxed) {
-                next_seq.saturating_sub(last_acked_seq.load(Ordering::Relaxed))
-                    > MAX_INFLIGHT_UNACKED_FRAMES
-            } else {
-                false
-            };
-            let congested = queue_full || inflight_lag;
+            let (inflight_congested, diag) = ack_tracker
+                .lock()
+                .map(|t| (t.is_congested(next_seq, params.fps), t.diagnostic(next_seq, params.fps)))
+                .unwrap_or((false, (0, 0, 0, 0)));
+            let congested = queue_full || inflight_congested;
 
             match congestion.evaluate(frame.keyframe, congested) {
                 FrameDecision::Send => {
+                    if frame.keyframe {
+                        idr_pending = false;
+                    }
                     let seq = next_seq;
                     next_seq = next_seq.wrapping_add(1).max(1);
                     let pkt = VideoFramePacket {
@@ -768,11 +775,14 @@ fn run_capture_encode_loop(
                     };
                     match video_tx.try_send(pkt) {
                         Ok(()) => {
+                            if let Ok(mut guard) = ack_tracker.lock() {
+                                guard.record_sent(seq, now);
+                            }
                             if !congested
                                 && let Some((next_avg, next_max)) = abr.on_healthy_tick(now)
                                 && encoder.update_bitrate(next_avg, next_max).is_ok()
                             {
-                                debug!(next_avg, next_max, "ABR recovered bitrate upward");
+                                info!(next_avg, next_max, "ABR recovered bitrate upward");
                                 let _ = control_tx.try_send(WireMessage::StreamInfo(
                                     build_stream_info(
                                         encoder.codec(),
@@ -787,14 +797,18 @@ fn run_capture_encode_loop(
                         }
                         Err(mpsc::error::TrySendError::Full(_)) => {
                             congestion.mark_dropped_frame();
+                            idr_pending = true;
                             apply_congestion_response(
                                 now,
                                 &mut abr,
                                 &mut idr_limiter,
+                                &mut idr_pending,
                                 encoder.as_mut(),
                                 geometry,
                                 params.fps,
                                 &control_tx,
+                                true,
+                                diag,
                             );
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -804,37 +818,59 @@ fn run_capture_encode_loop(
                 }
                 FrameDecision::DropAndRequestIdr => {
                     debug!("dropping P-frame under backpressure and requesting IDR");
+                    idr_pending = true;
                     apply_congestion_response(
                         now,
                         &mut abr,
                         &mut idr_limiter,
+                        &mut idr_pending,
                         encoder.as_mut(),
                         geometry,
                         params.fps,
                         &control_tx,
+                        queue_full,
+                        diag,
                     );
                 }
                 FrameDecision::DropWaitingForIdr => {
                     debug!("dropping P-frame while awaiting IDR");
+                    if idr_pending && idr_limiter.allow_auto_idr(now) {
+                        encoder.request_keyframe();
+                        idr_pending = false;
+                    }
                 }
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_congestion_response(
     now: Instant,
     abr: &mut AdaptiveBitrateController,
     idr_limiter: &mut IdrRecoveryLimiter,
+    idr_pending: &mut bool,
     encoder: &mut dyn VideoEncoder,
     geometry: DisplayGeometry,
     fps: u32,
     control_tx: &mpsc::Sender<WireMessage>,
+    queue_full: bool,
+    diag: (u32, u32, u64, u64),
 ) {
     if let Some((next_avg, next_max)) = abr.on_congestion(now)
         && encoder.update_bitrate(next_avg, next_max).is_ok()
     {
-        debug!(next_avg, next_max, "ABR reduced bitrate under congestion");
+        let (inflight, max_inflight, baseline_ms, queueing_ms) = diag;
+        info!(
+            next_avg,
+            next_max,
+            queue_full,
+            inflight,
+            max_inflight,
+            baseline_ms,
+            queueing_ms,
+            "ABR reduced bitrate under congestion"
+        );
         let _ = control_tx.try_send(WireMessage::StreamInfo(build_stream_info(
             encoder.codec(),
             geometry,
@@ -844,8 +880,9 @@ fn apply_congestion_response(
             encoder.codec_string(),
         )));
     }
-    if idr_limiter.allow_auto_idr(now) {
+    if *idr_pending && idr_limiter.allow_auto_idr(now) {
         encoder.request_keyframe();
+        *idr_pending = false;
     }
 }
 
