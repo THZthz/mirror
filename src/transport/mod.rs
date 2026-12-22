@@ -60,6 +60,9 @@ pub trait Transport: Send {
     ) -> TransportFuture<'a, Option<Result<WireMessage, TransportError>>>;
 }
 
+/// Maximum time to stay in the drain state before forcing a recovery IDR if ACKs stall.
+const MAX_DRAIN_WAIT: Duration = Duration::from_millis(1_200);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameDecision {
     Send,
@@ -67,51 +70,85 @@ pub enum FrameDecision {
     DropWaitingForIdr,
 }
 
-/// Drop-until-IDR state machine for TCP/WSS congestion control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CongestionPhase {
+    #[default]
+    Streaming,
+    /// Holding all frames (including keyframes) so TCP/tunnel buffers drain before sending a large IDR.
+    Draining(Instant),
+    /// Pipe has drained; waiting for a clean recovery IDR keyframe to resume streaming.
+    AwaitingIdr,
+}
+
+/// Drain-then-IDR state machine for TCP/WSS congestion control.
 ///
-/// Once any P-frame is dropped due to send-queue backpressure, all subsequent P-frames
-/// MUST be dropped until a freshly generated IDR keyframe arrives to prevent WebCodecs
-/// reference-frame corruption.
+/// When backpressure or tunnel bufferbloat occurs, all frames (including large keyframes) are
+/// held until in-flight frames drain, preventing keyframe storms from compounding TCP queues.
+/// Once drained, a single IDR keyframe resumes clean WebCodecs decoding.
 #[derive(Debug, Default)]
 pub struct DropUntilIdrController {
-    waiting_for_idr: bool,
+    phase: CongestionPhase,
 }
 
 impl DropUntilIdrController {
     pub fn new() -> Self {
         Self {
-            waiting_for_idr: false,
+            phase: CongestionPhase::Streaming,
         }
     }
 
     pub fn is_waiting_for_idr(&self) -> bool {
-        self.waiting_for_idr
+        !matches!(self.phase, CongestionPhase::Streaming)
+    }
+
+    pub fn is_draining(&self) -> bool {
+        matches!(self.phase, CongestionPhase::Draining(_))
     }
 
     pub fn reset(&mut self) {
-        self.waiting_for_idr = false;
+        self.phase = CongestionPhase::Streaming;
+    }
+
+    /// Transitions from `Draining` to `AwaitingIdr` once the tunnel has drained (or timed out).
+    /// Returns `true` on the transition so the caller can clear stale RTT samples and request IDR.
+    pub fn check_drain_complete(&mut self, drained: bool, now: Instant) -> bool {
+        if let CongestionPhase::Draining(since) = self.phase
+            && (drained || now.saturating_duration_since(since) >= MAX_DRAIN_WAIT)
+        {
+            self.phase = CongestionPhase::AwaitingIdr;
+            return true;
+        }
+        false
     }
 
     pub fn evaluate(&mut self, is_keyframe: bool, congested: bool) -> FrameDecision {
-        if is_keyframe {
-            self.waiting_for_idr = false;
-            return FrameDecision::Send;
-        }
+        self.evaluate_at(is_keyframe, congested, Instant::now())
+    }
 
-        if self.waiting_for_idr {
-            return FrameDecision::DropWaitingForIdr;
+    pub fn evaluate_at(&mut self, is_keyframe: bool, congested: bool, now: Instant) -> FrameDecision {
+        match self.phase {
+            CongestionPhase::Streaming => {
+                if congested {
+                    self.phase = CongestionPhase::Draining(now);
+                    FrameDecision::DropAndRequestIdr
+                } else {
+                    FrameDecision::Send
+                }
+            }
+            CongestionPhase::Draining(_) => FrameDecision::DropWaitingForIdr,
+            CongestionPhase::AwaitingIdr => {
+                if is_keyframe {
+                    self.phase = CongestionPhase::Streaming;
+                    FrameDecision::Send
+                } else {
+                    FrameDecision::DropWaitingForIdr
+                }
+            }
         }
-
-        if congested {
-            self.waiting_for_idr = true;
-            return FrameDecision::DropAndRequestIdr;
-        }
-
-        FrameDecision::Send
     }
 
     pub fn mark_dropped_frame(&mut self) {
-        self.waiting_for_idr = true;
+        self.phase = CongestionPhase::Draining(Instant::now());
     }
 }
 
@@ -524,6 +561,7 @@ fn run_capture_encode_loop(
     let mut audio_enabled = false;
     let mut audio_encoder: Option<Box<dyn AudioEncoder>> = None;
     let mut client_supports_opus = true;
+    let mut last_captured: Option<crate::capture::CapturedFrame> = None;
 
     let poll_timeout = Duration::from_millis(50);
 
@@ -651,6 +689,7 @@ fn run_capture_encode_loop(
                     announced_codec = encoder.codec_string();
                     congestion.reset();
                     idr_pending = false;
+                    last_captured = None;
                     if let Ok(mut guard) = ack_tracker.lock() {
                         guard.reset(next_seq);
                     }
@@ -714,9 +753,49 @@ fn run_capture_encode_loop(
             }
         }
 
+        // Check whether a draining tunnel has cleared so we can request a single recovery IDR
+        // BEFORE encoding the next captured frame.
+        if congestion.is_draining() {
+            let now = Instant::now();
+            let drained = video_tx.capacity() > 0
+                && ack_tracker
+                    .lock()
+                    .map(|t| t.is_drained(next_seq))
+                    .unwrap_or(true);
+            if congestion.check_drain_complete(drained, now) {
+                if let Ok(mut guard) = ack_tracker.lock() {
+                    guard.clear_queueing_sample();
+                }
+                idr_pending = true;
+                if idr_limiter.allow_auto_idr(now) {
+                    encoder.request_keyframe();
+                    idr_pending = false;
+                }
+            }
+        }
+
         let mut captured = match capture.next_frame(poll_timeout) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => continue,
+            Ok(Some(frame)) => {
+                if congestion.is_draining() {
+                    last_captured = Some(frame);
+                    continue;
+                }
+                last_captured = Some(frame.clone());
+                frame
+            }
+            Ok(None) => {
+                // If we finished draining and are waiting for an IDR while the screen went still,
+                // re-encode the latest captured frame once so the viewer snaps to the final state.
+                if !congestion.is_draining()
+                    && congestion.is_waiting_for_idr()
+                    && let Some(mut stale) = last_captured.take()
+                {
+                    stale.still_refresh = true;
+                    stale
+                } else {
+                    continue;
+                }
+            }
             Err(err) => {
                 warn!(error = %err, "capture source returned error; stopping pipeline");
                 break;
@@ -724,7 +803,7 @@ fn run_capture_encode_loop(
         };
 
         // Avoid injecting an extra still-frame keyframe while the tunnel is already backed up.
-        if captured.still_refresh && (video_tx.capacity() == 0 || congestion.is_waiting_for_idr()) {
+        if captured.still_refresh && video_tx.capacity() == 0 {
             captured.still_refresh = false;
         }
 
@@ -755,11 +834,16 @@ fn run_capture_encode_loop(
             let queue_full = video_tx.capacity() == 0;
             let (inflight_congested, diag) = ack_tracker
                 .lock()
-                .map(|t| (t.is_congested(next_seq, params.fps), t.diagnostic(next_seq, params.fps)))
+                .map(|t| {
+                    (
+                        t.is_congested(next_seq, params.fps),
+                        t.diagnostic(next_seq, params.fps),
+                    )
+                })
                 .unwrap_or((false, (0, 0, 0, 0)));
             let congested = queue_full || inflight_congested;
 
-            match congestion.evaluate(frame.keyframe, congested) {
+            match congestion.evaluate_at(frame.keyframe, congested, now) {
                 FrameDecision::Send => {
                     if frame.keyframe {
                         idr_pending = false;
@@ -797,12 +881,9 @@ fn run_capture_encode_loop(
                         }
                         Err(mpsc::error::TrySendError::Full(_)) => {
                             congestion.mark_dropped_frame();
-                            idr_pending = true;
-                            apply_congestion_response(
+                            apply_congestion_backoff(
                                 now,
                                 &mut abr,
-                                &mut idr_limiter,
-                                &mut idr_pending,
                                 encoder.as_mut(),
                                 geometry,
                                 params.fps,
@@ -817,13 +898,10 @@ fn run_capture_encode_loop(
                     }
                 }
                 FrameDecision::DropAndRequestIdr => {
-                    debug!("dropping P-frame under backpressure and requesting IDR");
-                    idr_pending = true;
-                    apply_congestion_response(
+                    debug!("tunnel congestion detected; draining queue before recovery IDR");
+                    apply_congestion_backoff(
                         now,
                         &mut abr,
-                        &mut idr_limiter,
-                        &mut idr_pending,
                         encoder.as_mut(),
                         geometry,
                         params.fps,
@@ -834,7 +912,7 @@ fn run_capture_encode_loop(
                 }
                 FrameDecision::DropWaitingForIdr => {
                     debug!("dropping P-frame while awaiting IDR");
-                    if idr_pending && idr_limiter.allow_auto_idr(now) {
+                    if !congestion.is_draining() && idr_pending && idr_limiter.allow_auto_idr(now) {
                         encoder.request_keyframe();
                         idr_pending = false;
                     }
@@ -845,11 +923,9 @@ fn run_capture_encode_loop(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_congestion_response(
+fn apply_congestion_backoff(
     now: Instant,
     abr: &mut AdaptiveBitrateController,
-    idr_limiter: &mut IdrRecoveryLimiter,
-    idr_pending: &mut bool,
     encoder: &mut dyn VideoEncoder,
     geometry: DisplayGeometry,
     fps: u32,
@@ -880,10 +956,6 @@ fn apply_congestion_response(
             encoder.codec_string(),
         )));
     }
-    if *idr_pending && idr_limiter.allow_auto_idr(now) {
-        encoder.request_keyframe();
-        *idr_pending = false;
-    }
 }
 
 fn unix_now_ms() -> u64 {
@@ -899,24 +971,42 @@ mod tests {
 
     #[test]
     fn drops_all_p_frames_until_next_idr() {
+        let t0 = Instant::now();
         let mut ctrl = DropUntilIdrController::new();
-        assert_eq!(ctrl.evaluate(true, false), FrameDecision::Send);
-        assert_eq!(ctrl.evaluate(false, false), FrameDecision::Send);
+        assert_eq!(ctrl.evaluate_at(true, false, t0), FrameDecision::Send);
+        assert_eq!(ctrl.evaluate_at(false, false, t0), FrameDecision::Send);
 
-        // Congestion triggers first drop and IDR request.
-        assert_eq!(ctrl.evaluate(false, true), FrameDecision::DropAndRequestIdr);
-        assert!(ctrl.is_waiting_for_idr());
-
-        // Even if congestion clears, subsequent P-frames must still be dropped.
+        // Congestion enters draining phase and holds both P-frames and keyframes until pipe clears.
         assert_eq!(
-            ctrl.evaluate(false, false),
+            ctrl.evaluate_at(false, true, t0),
+            FrameDecision::DropAndRequestIdr
+        );
+        assert!(ctrl.is_draining());
+        assert!(ctrl.is_waiting_for_idr());
+        assert_eq!(
+            ctrl.evaluate_at(true, true, t0 + Duration::from_millis(50)),
             FrameDecision::DropWaitingForIdr
         );
 
-        // Next IDR resets the state machine.
-        assert_eq!(ctrl.evaluate(true, false), FrameDecision::Send);
+        // Once the pipe drains, transitions to awaiting IDR and drops P-frames until keyframe arrives.
+        assert!(ctrl.check_drain_complete(true, t0 + Duration::from_millis(100)));
+        assert!(!ctrl.is_draining());
+        assert!(ctrl.is_waiting_for_idr());
+        assert_eq!(
+            ctrl.evaluate_at(false, false, t0 + Duration::from_millis(120)),
+            FrameDecision::DropWaitingForIdr
+        );
+
+        // Next IDR resets the state machine back to streaming.
+        assert_eq!(
+            ctrl.evaluate_at(true, false, t0 + Duration::from_millis(140)),
+            FrameDecision::Send
+        );
         assert!(!ctrl.is_waiting_for_idr());
-        assert_eq!(ctrl.evaluate(false, false), FrameDecision::Send);
+        assert_eq!(
+            ctrl.evaluate_at(false, false, t0 + Duration::from_millis(160)),
+            FrameDecision::Send
+        );
     }
 
     #[test]

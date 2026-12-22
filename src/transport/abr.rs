@@ -1,13 +1,13 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-const DECREASE_FACTOR_NUM: u64 = 80;
+const DECREASE_FACTOR_NUM: u64 = 75;
 const DECREASE_FACTOR_DEN: u64 = 100;
-const INCREASE_STEP_PERCENT: u64 = 12;
-const MIN_FLOOR_KBPS: u32 = 3_500;
+const INCREASE_STEP_PERCENT: u64 = 15;
+const MIN_FLOOR_KBPS: u32 = 2_500;
 const MIN_STEP_KBPS: u32 = 600;
 
-const DECREASE_COOLDOWN: Duration = Duration::from_millis(2_500);
+const DECREASE_COOLDOWN: Duration = Duration::from_millis(2_000);
 const RECOVERY_STABLE_WINDOW: Duration = Duration::from_secs(3);
 const RECOVERY_STEP_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_IDR_COOLDOWN: Duration = Duration::from_millis(600);
@@ -15,9 +15,11 @@ const DEFAULT_IDR_COOLDOWN: Duration = Duration::from_millis(600);
 const BASELINE_RTT_WINDOW: Duration = Duration::from_secs(30);
 const MAX_TRACKED_INFLIGHT: usize = 64;
 const QUEUEING_BLOAT_THRESHOLD: Duration = Duration::from_millis(180);
+const BLOAT_CONFIRM_SAMPLES: u8 = 2;
 const MIN_INFLIGHT_ALLOWANCE: u32 = 12;
 const MAX_INFLIGHT_ALLOWANCE: u32 = 28;
 const INFLIGHT_HEADROOM_FRAMES: u32 = 8;
+const DRAINED_INFLIGHT_THRESHOLD: u32 = 2;
 
 /// AIMD dynamic bitrate controller that steps down on tunnel congestion and smoothly
 /// recovers toward the user's selected preset target once delivery stabilizes.
@@ -50,7 +52,7 @@ impl AdaptiveBitrateController {
     }
 
     fn compute_floor(target_avg: u32) -> u32 {
-        (target_avg / 2).max(MIN_FLOOR_KBPS).min(target_avg)
+        (target_avg / 3).max(MIN_FLOOR_KBPS).min(target_avg)
     }
 
     pub fn current_bitrates(&self) -> (u32, u32) {
@@ -145,6 +147,7 @@ pub struct RttAckTracker {
     sent_frames: VecDeque<(u32, Instant)>,
     rtt_samples: VecDeque<(Instant, Duration)>,
     latest_rtt: Option<Duration>,
+    consecutive_bloat_acks: u8,
     min_valid_seq: u32,
     last_acked_seq: u32,
     has_ack: bool,
@@ -159,6 +162,7 @@ impl RttAckTracker {
         self.sent_frames.clear();
         self.rtt_samples.clear();
         self.latest_rtt = None;
+        self.consecutive_bloat_acks = 0;
         self.min_valid_seq = min_valid_seq;
         self.has_ack = false;
     }
@@ -194,6 +198,11 @@ impl RttAckTracker {
             self.latest_rtt = Some(rtt);
             self.rtt_samples.push_back((now, rtt));
             self.prune_samples(now);
+            if self.queueing_delay() > QUEUEING_BLOAT_THRESHOLD {
+                self.consecutive_bloat_acks = self.consecutive_bloat_acks.saturating_add(1);
+            } else {
+                self.consecutive_bloat_acks = 0;
+            }
         }
     }
 
@@ -235,6 +244,23 @@ impl RttAckTracker {
             .clamp(MIN_INFLIGHT_ALLOWANCE, MAX_INFLIGHT_ALLOWANCE)
     }
 
+    /// Clears the latest RTT sample after draining a congested pipe so the stale peak RTT
+    /// from the drained burst does not immediately re-trigger congestion on the recovery IDR.
+    pub fn clear_queueing_sample(&mut self) {
+        self.latest_rtt = None;
+        self.consecutive_bloat_acks = 0;
+    }
+
+    /// Returns true once in-flight unacknowledged frames have drained low enough to safely
+    /// transmit a recovery IDR keyframe without compounding TCP bufferbloat.
+    pub fn is_drained(&self, next_seq: u32) -> bool {
+        if !self.has_ack {
+            return true;
+        }
+        let inflight = next_seq.saturating_sub(1).saturating_sub(self.last_acked_seq);
+        inflight <= DRAINED_INFLIGHT_THRESHOLD
+    }
+
     /// Returns `(inflight, max_inflight, baseline_rtt_ms, queueing_delay_ms)` for diagnostics.
     pub fn diagnostic(&self, next_seq: u32, fps: u32) -> (u32, u32, u64, u64) {
         let inflight = if self.has_ack {
@@ -255,7 +281,7 @@ impl RttAckTracker {
         }
         let inflight = next_seq.saturating_sub(1).saturating_sub(self.last_acked_seq);
         let exceeds_window = inflight > self.max_inflight_frames(fps);
-        let bloated_queue = self.queueing_delay() > QUEUEING_BLOAT_THRESHOLD;
+        let bloated_queue = self.consecutive_bloat_acks >= BLOAT_CONFIRM_SAMPLES;
         exceeds_window || bloated_queue
     }
 }
@@ -309,20 +335,20 @@ mod tests {
         let mut abr = AdaptiveBitrateController::new(9_000, 17_000);
         assert_eq!(abr.current_bitrates(), (9_000, 17_000));
 
-        // First congestion steps down to 80% = 7200 kbps.
+        // First congestion steps down to 75% = 6750 kbps.
         let (avg1, max1) = abr.on_congestion(start).expect("first step down");
-        assert_eq!(avg1, 7_200);
+        assert_eq!(avg1, 6_750);
         assert!(max1 >= avg1 && max1 < 17_000);
 
         // Cooldown prevents immediate double-drop.
         assert!(abr.on_congestion(start + Duration::from_secs(1)).is_none());
 
-        // After cooldown, another drop is permitted, never falling below floor (4500 kbps).
+        // After cooldown, another drop is permitted, never falling below floor (3000 kbps).
         let (avg2, _) = abr
             .on_congestion(start + Duration::from_secs(3))
             .expect("second step down");
         assert!(avg2 < avg1);
-        assert!(avg2 >= 4_500);
+        assert!(avg2 >= 3_000);
 
         // Reset restores target immediately (e.g., on codec switch).
         assert_eq!(abr.reset_to_target(), (9_000, 17_000));
@@ -355,10 +381,18 @@ mod tests {
         // 16 frames in flight exceeds the BDP window.
         assert!(tracker.is_congested(18, 60));
 
-        // Sudden queueing bloat (320 ms vs 100 ms baseline = 220 ms queueing delay) triggers congestion.
+        // Sustained queueing bloat (two consecutive ACKs > 180 ms above baseline) triggers congestion.
         tracker.record_sent(12, t0 + Duration::from_millis(200));
         tracker.record_ack(12, t0 + Duration::from_millis(520));
-        assert!(tracker.is_congested(13, 60));
+        assert!(!tracker.is_congested(13, 60));
+        tracker.record_sent(13, t0 + Duration::from_millis(216));
+        tracker.record_ack(13, t0 + Duration::from_millis(540));
+        assert!(tracker.is_congested(14, 60));
+
+        // Once in-flight frames drain and stale peak RTT is cleared, stream can resume cleanly.
+        assert!(tracker.is_drained(14));
+        tracker.clear_queueing_sample();
+        assert!(!tracker.is_congested(14, 60));
 
         // Reset ignores stale pre-reconfigure ACKs so codec/display switches never false-trigger ABR.
         tracker.reset(20);
