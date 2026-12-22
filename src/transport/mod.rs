@@ -770,8 +770,9 @@ fn run_capture_encode_loop(
                     .unwrap_or(true);
             if congestion.check_drain_complete(queue_has_space, drained, now) {
                 if let Ok(mut guard) = ack_tracker.lock() {
-                    guard.clear_queueing_sample();
+                    guard.reset_inflight_keep_baseline(next_seq);
                 }
+                abr.note_drain_exit(now);
                 idr_pending = true;
                 if idr_limiter.allow_auto_idr(now) {
                     encoder.request_keyframe();
@@ -838,15 +839,16 @@ fn run_capture_encode_loop(
         let now = Instant::now();
         for frame in encoded_frames {
             let queue_full = video_tx.capacity() == 0;
-            let (inflight_congested, diag) = ack_tracker
+            let (inflight_congested, has_ack, diag) = ack_tracker
                 .lock()
                 .map(|t| {
                     (
                         t.is_congested(next_seq, params.fps),
+                        t.has_ack(),
                         t.diagnostic(next_seq, params.fps),
                     )
                 })
-                .unwrap_or((false, (0, 0, 0, 0)));
+                .unwrap_or((false, false, (0, 0, 0, 0)));
             let congested = queue_full || inflight_congested;
 
             match congestion.evaluate_at(frame.keyframe, congested, now) {
@@ -869,6 +871,7 @@ fn run_capture_encode_loop(
                                 guard.record_sent(seq, now);
                             }
                             if !congested
+                                && has_ack
                                 && let Some((next_avg, next_max)) = abr.on_healthy_tick(now)
                                 && encoder.update_bitrate(next_avg, next_max).is_ok()
                             {
@@ -905,16 +908,18 @@ fn run_capture_encode_loop(
                 }
                 FrameDecision::DropAndRequestIdr => {
                     debug!("tunnel congestion detected; draining queue before recovery IDR");
-                    apply_congestion_backoff(
-                        now,
-                        &mut abr,
-                        encoder.as_mut(),
-                        geometry,
-                        params.fps,
-                        &control_tx,
-                        queue_full,
-                        diag,
-                    );
+                    if queue_full || has_ack {
+                        apply_congestion_backoff(
+                            now,
+                            &mut abr,
+                            encoder.as_mut(),
+                            geometry,
+                            params.fps,
+                            &control_tx,
+                            queue_full,
+                            diag,
+                        );
+                    }
                 }
                 FrameDecision::DropWaitingForIdr => {
                     debug!("dropping P-frame while awaiting IDR");

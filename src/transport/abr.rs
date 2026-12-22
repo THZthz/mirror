@@ -19,7 +19,7 @@ const BLOAT_CONFIRM_SAMPLES: u8 = 2;
 const MIN_INFLIGHT_ALLOWANCE: u32 = 12;
 const MAX_INFLIGHT_ALLOWANCE: u32 = 28;
 const INFLIGHT_HEADROOM_FRAMES: u32 = 8;
-const PRE_ACK_MAX_INFLIGHT: u32 = 8;
+const PRE_ACK_MAX_INFLIGHT: u32 = 18;
 const DRAINED_INFLIGHT_THRESHOLD: u32 = 2;
 
 /// AIMD dynamic bitrate controller that steps down on tunnel congestion and smoothly
@@ -82,6 +82,12 @@ impl AdaptiveBitrateController {
         self.last_decrease_at = None;
         self.last_increase_at = None;
         self.current_bitrates()
+    }
+
+    /// Records the end of a drain pause so time spent draining is not mistaken for healthy
+    /// streaming by `on_healthy_tick()`.
+    pub fn note_drain_exit(&mut self, now: Instant) {
+        self.last_congestion_at = Some(now);
     }
 
     /// Signals a congestion event (queue backpressure, bufferbloat, or frame drop).
@@ -250,6 +256,21 @@ impl RttAckTracker {
             .clamp(MIN_INFLIGHT_ALLOWANCE, MAX_INFLIGHT_ALLOWANCE)
     }
 
+    /// Resets in-flight tracking when resuming from a drain while preserving `baseline_rtt`
+    /// so stale unacked frames from before the drain cannot immediately re-trigger another drain.
+    pub fn reset_inflight_keep_baseline(&mut self, min_valid_seq: u32) {
+        self.sent_frames.clear();
+        self.latest_rtt = None;
+        self.consecutive_bloat_acks = 0;
+        self.first_sent_seq = None;
+        self.min_valid_seq = min_valid_seq;
+        self.has_ack = false;
+    }
+
+    pub fn has_ack(&self) -> bool {
+        self.has_ack
+    }
+
     /// Clears the latest RTT sample after draining a congested pipe so the stale peak RTT
     /// from the drained burst does not immediately re-trigger congestion on the recovery IDR.
     pub fn clear_queueing_sample(&mut self) {
@@ -416,13 +437,23 @@ mod tests {
         tracker.record_ack(15, t0 + Duration::from_millis(600));
         assert!(!tracker.is_congested(25, 60));
 
-        // Sending 8 frames before the first ACK arrives trips the pre-ACK cap so slow links
-        // cannot be flooded on connect.
-        for seq in 20..28 {
+        // Sending 18 frames before the first ACK arrives trips the pre-ACK cap so slow links
+        // cannot be flooded on connect while still allowing normal WAN RTT startup.
+        for seq in 20..38 {
             tracker.record_sent(seq, t0 + Duration::from_millis(700));
         }
-        assert!(tracker.is_congested(28, 60));
-        assert!(!tracker.is_drained(28));
+        assert!(tracker.is_congested(38, 60));
+        assert!(!tracker.is_drained(38));
+
+        // Drain-exit reset preserves baseline RTT but clears stale pre-drain inflight gaps.
+        tracker.record_ack(20, t0 + Duration::from_millis(820));
+        assert!(tracker.baseline_rtt().is_some());
+        tracker.reset_inflight_keep_baseline(40);
+        assert!(tracker.baseline_rtt().is_some());
+        assert!(!tracker.is_congested(41, 60));
+        // Stale ACK from before drain exit is ignored.
+        tracker.record_ack(25, t0 + Duration::from_millis(900));
+        assert!(!tracker.is_congested(42, 60));
     }
 
     #[test]
