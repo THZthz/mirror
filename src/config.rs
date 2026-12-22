@@ -1,0 +1,183 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use clap::{ArgAction, Parser};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Default target average bitrate (kbps) tuned for ~24 Mbps tunnels (native 2x HiDPI H.264).
+pub const DEFAULT_BITRATE_KBPS: u32 = 9_000;
+/// Default peak bitrate cap (kbps) leaving ~25-30% headroom on a 24 Mbps TCP tunnel.
+pub const DEFAULT_MAX_BITRATE_KBPS: u32 = 17_000;
+pub const DEFAULT_FPS: u32 = 60;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("--no-tls is only permitted when binding to a loopback address (got {0})")]
+    InsecureNonLoopbackNoTls(SocketAddr),
+    #[error("fps must be greater than 0")]
+    InvalidFps,
+    #[error("bitrate_kbps must be greater than 0")]
+    InvalidBitrate,
+    #[error("max_bitrate_kbps ({max}) must be greater than or equal to bitrate_kbps ({avg})")]
+    InvalidBitrateRange { avg: u32, max: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QualityPreset {
+    Low,
+    Medium,
+    High,
+}
+
+impl QualityPreset {
+    pub fn bitrates_kbps(self) -> (u32, u32) {
+        match self {
+            Self::Low => (4_000, 8_000),
+            Self::Medium => (DEFAULT_BITRATE_KBPS, DEFAULT_MAX_BITRATE_KBPS),
+            Self::High => (14_000, 20_000),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Parser)]
+#[command(
+    name = "mirror",
+    version,
+    about = "Apple Silicon macOS remote desktop server"
+)]
+pub struct Config {
+    /// Listen address for HTTPS/WSS (or loopback HTTP/WS when --no-tls is enabled)
+    #[arg(long, env = "MIRROR_BIND", default_value = "0.0.0.0:8443")]
+    pub bind: SocketAddr,
+
+    /// Authentication password or high-entropy token
+    #[arg(long, env = "MIRROR_PASSWORD", default_value = "")]
+    pub password: String,
+
+    /// Target capture/encode frame rate
+    #[arg(long, env = "MIRROR_FPS", default_value_t = DEFAULT_FPS)]
+    pub fps: u32,
+
+    /// Average H.264 target bitrate in kbps (default 9000 for 24 Mbps tunnels)
+    #[arg(long, env = "MIRROR_BITRATE_KBPS", default_value_t = DEFAULT_BITRATE_KBPS)]
+    pub bitrate_kbps: u32,
+
+    /// Peak bitrate cap (VideoToolbox DataRateLimits) in kbps (default 17000)
+    #[arg(long, env = "MIRROR_MAX_BITRATE_KBPS", default_value_t = DEFAULT_MAX_BITRATE_KBPS)]
+    pub max_bitrate_kbps: u32,
+
+    /// Capture main display at native 2x HiDPI pixel resolution (pass `--hidpi false` to disable)
+    #[arg(long, env = "MIRROR_HIDPI", default_value_t = true, action = ArgAction::Set)]
+    pub hidpi: bool,
+
+    /// Comma-separated Subject Alternative Names for persisted self-signed TLS cert
+    #[arg(
+        long,
+        env = "MIRROR_TLS_SANS",
+        value_delimiter = ',',
+        default_value = "localhost,127.0.0.1"
+    )]
+    pub tls_sans: Vec<String>,
+
+    /// Directory for persisted self-signed TLS certificate and key (defaults to ~/.config/mirror)
+    #[arg(long, env = "MIRROR_DATA_DIR")]
+    pub data_dir: Option<PathBuf>,
+
+    /// Disable TLS (only allowed when binding to loopback, e.g. behind Tailscale Serve / Vite proxy)
+    #[arg(long, env = "MIRROR_NO_TLS", default_value_t = false)]
+    pub no_tls: bool,
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.no_tls && !self.bind.ip().is_loopback() {
+            return Err(ConfigError::InsecureNonLoopbackNoTls(self.bind));
+        }
+        if self.fps == 0 {
+            return Err(ConfigError::InvalidFps);
+        }
+        if self.bitrate_kbps == 0 {
+            return Err(ConfigError::InvalidBitrate);
+        }
+        if self.max_bitrate_kbps < self.bitrate_kbps {
+            return Err(ConfigError::InvalidBitrateRange {
+                avg: self.bitrate_kbps,
+                max: self.max_bitrate_kbps,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn resolved_data_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.data_dir {
+            return dir.clone();
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(".config").join("mirror");
+        }
+        PathBuf::from(".")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config() -> Config {
+        Config {
+            bind: "127.0.0.1:8443".parse().unwrap(),
+            password: String::new(),
+            fps: DEFAULT_FPS,
+            bitrate_kbps: DEFAULT_BITRATE_KBPS,
+            max_bitrate_kbps: DEFAULT_MAX_BITRATE_KBPS,
+            hidpi: true,
+            tls_sans: vec!["localhost".into()],
+            data_dir: None,
+            no_tls: true,
+        }
+    }
+
+    #[test]
+    fn rejects_no_tls_on_non_loopback() {
+        let mut cfg = test_config();
+        cfg.bind = "0.0.0.0:8443".parse().unwrap();
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InsecureNonLoopbackNoTls(_))
+        ));
+    }
+
+    #[test]
+    fn allows_no_tls_on_loopback() {
+        assert!(test_config().validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_zero_fps_and_invalid_bitrates() {
+        let mut cfg = test_config();
+        cfg.fps = 0;
+        assert!(matches!(cfg.validate(), Err(ConfigError::InvalidFps)));
+
+        let mut cfg = test_config();
+        cfg.bitrate_kbps = 0;
+        assert!(matches!(cfg.validate(), Err(ConfigError::InvalidBitrate)));
+
+        let mut cfg = test_config();
+        cfg.max_bitrate_kbps = cfg.bitrate_kbps - 1;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidBitrateRange { .. })
+        ));
+    }
+
+    #[test]
+    fn cli_allows_disabling_hidpi() {
+        let cfg = Config::try_parse_from(["mirror", "--hidpi", "false"]).unwrap();
+        assert!(!cfg.hidpi);
+
+        let cfg = Config::try_parse_from(["mirror"]).unwrap();
+        assert!(cfg.hidpi);
+    }
+}

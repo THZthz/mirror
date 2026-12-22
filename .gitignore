@@ -1,0 +1,25 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Build & deployment artifacts
+/build/
+*.app/
+
+# Frontend
+/web/node_modules/
+/web/dist/
+/web/.vite/
+
+# Local secrets & runtime certs
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
