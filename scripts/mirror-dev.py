@@ -661,6 +661,12 @@ def build(
 
 @app.command()
 def test(
+    e2e: Annotated[
+        bool, typer.Option("--e2e", help="Also run Playwright Chrome browser E2E tests against synthetic host.")
+    ] = False,
+    e2e_only: Annotated[
+        bool, typer.Option("--e2e-only", help="Run only Playwright Chrome browser E2E tests.")
+    ] = False,
     smoke: Annotated[
         bool, typer.Option("--smoke", help="Also run the live macOS TCC hardware-encode smoke test.")
     ] = False,
@@ -668,8 +674,11 @@ def test(
         bool, typer.Option("--smoke-only", help="Run only the live macOS TCC smoke test.")
     ] = False,
 ) -> None:
-    """Run frontend typecheck/tests, clippy, and Rust test suites."""
-    if not smoke_only:
+    """Run frontend typecheck/tests, clippy, Rust tests, and optional Playwright E2E / smoke tests."""
+    if e2e_only and smoke_only:
+        console.print("[red]--e2e-only and --smoke-only cannot be used together.[/red]")
+        raise typer.Exit(2)
+    if not smoke_only and not e2e_only:
         steps = [
             (["npm", "--prefix", "web", "run", "typecheck"], "Frontend typecheck"),
             (["npm", "--prefix", "web", "test", "--", "--run"], "Frontend unit tests"),
@@ -677,6 +686,15 @@ def test(
             (["cargo", "test"], "Rust unit/integration tests"),
         ]
         for cmd, label in steps:
+            console.print(f"[cyan]==> {label}[/cyan]")
+            run_cmd(cmd)
+    if e2e or e2e_only:
+        e2e_steps = [
+            (["npm", "--prefix", "web", "run", "build"], "Build web assets for E2E"),
+            (["cargo", "build"], "Build host binary for E2E"),
+            (["npm", "--prefix", "web", "run", "test:e2e"], "Playwright Chrome browser E2E"),
+        ]
+        for cmd, label in e2e_steps:
             console.print(f"[cyan]==> {label}[/cyan]")
             run_cmd(cmd)
     if smoke or smoke_only:

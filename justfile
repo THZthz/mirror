@@ -37,6 +37,11 @@ test:
     cargo clippy --all-targets -- -D warnings
     cargo test
 
+# Run Tier 2 Playwright browser E2E tests against the synthetic host (uses installed Chrome)
+test-e2e: build-web
+    cargo build
+    npm --prefix web run test:e2e
+
 # Run local Mac host smoke tests (Tier 3, requires TCC permissions)
 smoke:
     cargo test -- --ignored --nocapture

@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build, Lint & Test (macOS 15 Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm --prefix web ci
+
+      - name: Frontend typecheck & unit tests
+        run: |
+          npm --prefix web run typecheck
+          npm --prefix web test -- --run
+
+      - name: Build production web assets
+        run: npm --prefix web run build
+
+      - name: Rust clippy & Tier 1/2 unit/integration tests
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Build host binary for browser E2E
+        run: cargo build
+
+      - name: Verify system Chrome installation
+        run: |
+          test -d "/Applications/Google Chrome.app"
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --version
+
+      - name: Browser E2E tests (Playwright + Chrome WebCodecs)
+        run: npm --prefix web run test:e2e
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-test-results
+          path: web/test-results
+          if-no-files-found: ignore

@@ -29,6 +29,14 @@ use auth::{AuthManager, LoginOutcome, validate_websocket_origin};
 #[allow_missing = true]
 struct WebAssets;
 
+/// Read-only snapshot of synthetic backend state exposed exclusively for automated E2E tests.
+#[derive(Debug, Clone, Serialize)]
+pub struct SyntheticTelemetry {
+    pub selected_display: u32,
+    pub input_events: Vec<crate::input::InputEvent>,
+    pub clipboard_text: Option<String>,
+}
+
 /// Factory for creating per-session capture sources and input injectors.
 ///
 /// Allows live macOS `ScreenCaptureKit` + `CGEvent` in production and `SyntheticFrameSource`
@@ -38,6 +46,9 @@ pub trait SessionBackend: Send + Sync {
     fn input_injector(&self) -> Arc<dyn InputInjector>;
     fn clipboard(&self) -> Arc<dyn ClipboardProvider>;
     fn allow_software_encoder_fallback(&self) -> bool;
+    fn synthetic_telemetry(&self) -> Option<SyntheticTelemetry> {
+        None
+    }
 }
 
 pub struct LiveSessionBackend {
@@ -138,6 +149,14 @@ impl SessionBackend for SyntheticSessionBackend {
     fn allow_software_encoder_fallback(&self) -> bool {
         true
     }
+
+    fn synthetic_telemetry(&self) -> Option<SyntheticTelemetry> {
+        Some(SyntheticTelemetry {
+            selected_display: self.input_sink.selected_display(),
+            input_events: self.input_sink.snapshot(),
+            clipboard_text: self.clipboard.read_text(),
+        })
+    }
 }
 
 struct ActiveSession {
@@ -232,6 +251,7 @@ pub fn build_router_with_backend(config: Config, backend: Arc<dyn SessionBackend
         .route("/api/session", get(session_status_handler))
         .route("/api/login", post(login_handler))
         .route("/api/logout", post(logout_handler))
+        .route("/api/synthetic/state", get(synthetic_state_handler))
         .route("/ws", get(ws_handler))
         .fallback(serve_embedded_asset)
         .with_state(state)
@@ -254,6 +274,19 @@ async fn session_status_handler(
     Json(SessionStatusResponse {
         authenticated: state.auth.is_authenticated(&headers),
     })
+}
+
+async fn synthetic_state_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(telemetry) = state.backend.synthetic_telemetry() else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    if !state.auth.is_authenticated(&headers) {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    Json(telemetry).into_response()
 }
 
 async fn login_handler(
@@ -615,5 +648,82 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn synthetic_state_requires_synthetic_backend_and_auth() {
+        let mut live_cfg = test_config();
+        live_cfg.synthetic = false;
+        let live_app = build_router(live_cfg);
+        let live_resp = live_app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/synthetic/state")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(live_resp.status(), StatusCode::NOT_FOUND);
+
+        let backend = Arc::new(SyntheticSessionBackend::new(640, 360));
+        backend
+            .input_sink
+            .inject(crate::input::InputEvent::Key {
+                code: "KeyA".into(),
+                pressed: true,
+            })
+            .unwrap();
+        let synth_app = build_router_with_backend(test_config(), backend);
+
+        let unauth = synth_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/synthetic/state")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let login = synth_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"test-password"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let authed = synth_app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/synthetic/state")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+        let body = authed.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains(r#""code":"KeyA""#));
     }
 }
