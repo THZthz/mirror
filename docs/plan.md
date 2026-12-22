@@ -108,12 +108,12 @@ Hardware/TCC-dependent modules are abstracted behind `CaptureSource` and `InputI
 ## 8. Phased Roadmap
 
 ### Phase 1 — Minimal Viable Stream (MVP)
-- [ ] Persisted self-signed TLS cert (`rcgen` + `rustls`) with configurable SANs, loopback `--no-tls` option, password/token login, `Origin` check, and single-session preemption
-- [ ] Single main display (`CGMainDisplayID()`) native 2x HiDPI `ScreenCaptureKit` capture (+ `IOPMAssertion` display wake/keep-awake and still-frame quality refresh) → `VideoToolbox` H.264 real-time encoding (60 fps, 9 Mbps default avg / 17 Mbps peak for ~24 Mbps tunnels, no B-frames, on-demand IDR)
-- [ ] Compact binary WSS framing (video frame header with timestamp + keyframe flag, decode-ACK, `TCP_NODELAY`, drop-until-IDR backpressure, heartbeat)
-- [ ] Embedded React 19 + `WebCodecs` viewer rendering 1:1 to `<canvas>` with strict `VideoFrame.close()` cleanup and bitrate preset switcher
-- [ ] Mouse move/click/scroll (normalized coordinates) and keyboard injection via `CGEvent` with blur/disconnect modifier reset
-- [ ] `just package` / `just install-agent` workflow for signed windowless `Mirror.app` + `LaunchAgent` deployment (keeping `cargo run` for local dev)
+- [x] Persisted self-signed TLS cert (`rcgen` + `rustls`) with configurable SANs, loopback `--no-tls` option, password/token login, `Origin` check, and single-session preemption
+- [x] Single main display (`CGMainDisplayID()`) native 2x HiDPI `ScreenCaptureKit` capture (+ `IOPMAssertion` display wake/keep-awake and still-frame quality refresh) → `VideoToolbox` H.264 real-time encoding (60 fps, 9 Mbps default avg / 17 Mbps peak for ~24 Mbps tunnels, no B-frames, on-demand IDR)
+- [x] Compact binary WSS framing (video frame header with timestamp + keyframe flag, decode-ACK, `TCP_NODELAY`, drop-until-IDR backpressure, heartbeat)
+- [x] Embedded React 19 + `WebCodecs` viewer rendering 1:1 to `<canvas>` with strict `VideoFrame.close()` cleanup and bitrate preset switcher
+- [x] Mouse move/click/scroll (normalized coordinates) and keyboard injection via `CGEvent` with blur/disconnect modifier reset
+- [x] `just package` / `just install-agent` workflow for signed windowless `Mirror.app` + `LaunchAgent` deployment (keeping `cargo run` for local dev)
 - [ ] End-to-end verification over both LAN and a single ~24 Mbps SakuraFrp TCP tunnel
 
 ### Phase 2 — Daily-Driver Coding Polish
