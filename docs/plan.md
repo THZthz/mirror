@@ -117,11 +117,11 @@ Hardware/TCC-dependent modules are abstracted behind `CaptureSource` and `InputI
 - [ ] End-to-end verification over both LAN and a single ~24 Mbps SakuraFrp TCP tunnel
 
 ### Phase 2 — Daily-Driver Coding Polish
-- [ ] Dynamic bitrate adaptation / IDR recovery and resolution scaling options
-- [ ] Client-probed (`VideoDecoder.isConfigSupported()`) HEVC and YUV 4:4:4 negotiation with automatic fallback to native 2x HiDPI H.264 / 4:2:0
-- [ ] Windows/Linux ↔ macOS modifier remapping (`Ctrl`/`Win`/`Alt` ↔ `Cmd`/`Option`), 1-click fullscreen `Keyboard Lock`, and IME (`compositionend`) Unicode input
-- [ ] Bidirectional clipboard sync and optional multi-display picker
-- [ ] Optional system audio streaming (ScreenCaptureKit audio → Opus → WebCodecs `AudioDecoder`)
+- [x] Dynamic bitrate adaptation / IDR recovery and resolution scaling options
+- [x] Client-probed (`VideoDecoder.isConfigSupported()`) HEVC and HEVC 4:2:2 10-bit negotiation (native VideoToolbox, zero external deps) with automatic fallback to native 2x HiDPI H.264 / 4:2:0
+- [x] Windows/Linux ↔ macOS modifier remapping (`Ctrl`/`Win`/`Alt` ↔ `Cmd`/`Option`), 1-click fullscreen `Keyboard Lock`, and IME (`compositionend`) Unicode input
+- [x] Bidirectional clipboard sync and optional multi-display picker
+- [x] Optional system audio streaming (ScreenCaptureKit audio → native AudioToolbox Opus → WebCodecs `AudioDecoder`)
 
 ### Phase 3 — Optional Enhancements
 - [ ] Pluggable `str0m` WebRTC transport for lower-latency LAN/UDP sessions (with automatic WSS fallback)
