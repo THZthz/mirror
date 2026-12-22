@@ -60,8 +60,9 @@ pub trait Transport: Send {
     ) -> TransportFuture<'a, Option<Result<WireMessage, TransportError>>>;
 }
 
-/// Maximum time to stay in the drain state before forcing a recovery IDR if ACKs stall.
-const MAX_DRAIN_WAIT: Duration = Duration::from_millis(1_200);
+/// Safety timeout before resuming from drain if a client stopped ACKing entirely (never fires
+/// while the local send queue is still full).
+const MAX_DRAIN_WAIT: Duration = Duration::from_millis(4_000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameDecision {
@@ -109,9 +110,13 @@ impl DropUntilIdrController {
         self.phase = CongestionPhase::Streaming;
     }
 
-    /// Transitions from `Draining` to `AwaitingIdr` once the tunnel has drained (or timed out).
-    /// Returns `true` on the transition so the caller can clear stale RTT samples and request IDR.
-    pub fn check_drain_complete(&mut self, drained: bool, now: Instant) -> bool {
+    /// Transitions from `Draining` to `AwaitingIdr` once the tunnel has drained (or timed out
+    /// when the local queue has capacity). Returns `true` on the transition so the caller can
+    /// clear stale RTT samples and request a recovery IDR.
+    pub fn check_drain_complete(&mut self, queue_has_space: bool, drained: bool, now: Instant) -> bool {
+        if !queue_has_space {
+            return false;
+        }
         if let CongestionPhase::Draining(since) = self.phase
             && (drained || now.saturating_duration_since(since) >= MAX_DRAIN_WAIT)
         {
@@ -757,12 +762,13 @@ fn run_capture_encode_loop(
         // BEFORE encoding the next captured frame.
         if congestion.is_draining() {
             let now = Instant::now();
-            let drained = video_tx.capacity() > 0
+            let queue_has_space = video_tx.capacity() > 0;
+            let drained = queue_has_space
                 && ack_tracker
                     .lock()
                     .map(|t| t.is_drained(next_seq))
                     .unwrap_or(true);
-            if congestion.check_drain_complete(drained, now) {
+            if congestion.check_drain_complete(queue_has_space, drained, now) {
                 if let Ok(mut guard) = ack_tracker.lock() {
                     guard.clear_queueing_sample();
                 }
@@ -988,8 +994,10 @@ mod tests {
             FrameDecision::DropWaitingForIdr
         );
 
-        // Once the pipe drains, transitions to awaiting IDR and drops P-frames until keyframe arrives.
-        assert!(ctrl.check_drain_complete(true, t0 + Duration::from_millis(100)));
+        // Never break out of draining while the local send queue is still full.
+        assert!(!ctrl.check_drain_complete(false, true, t0 + Duration::from_secs(10)));
+        // Once the pipe drains with queue capacity, transitions to awaiting IDR.
+        assert!(ctrl.check_drain_complete(true, true, t0 + Duration::from_millis(100)));
         assert!(!ctrl.is_draining());
         assert!(ctrl.is_waiting_for_idr());
         assert_eq!(

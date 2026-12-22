@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 const DECREASE_FACTOR_NUM: u64 = 75;
 const DECREASE_FACTOR_DEN: u64 = 100;
 const INCREASE_STEP_PERCENT: u64 = 15;
-const MIN_FLOOR_KBPS: u32 = 2_500;
+const MIN_FLOOR_KBPS: u32 = 1_000;
 const MIN_STEP_KBPS: u32 = 600;
 
 const DECREASE_COOLDOWN: Duration = Duration::from_millis(2_000);
@@ -19,6 +19,7 @@ const BLOAT_CONFIRM_SAMPLES: u8 = 2;
 const MIN_INFLIGHT_ALLOWANCE: u32 = 12;
 const MAX_INFLIGHT_ALLOWANCE: u32 = 28;
 const INFLIGHT_HEADROOM_FRAMES: u32 = 8;
+const PRE_ACK_MAX_INFLIGHT: u32 = 8;
 const DRAINED_INFLIGHT_THRESHOLD: u32 = 2;
 
 /// AIMD dynamic bitrate controller that steps down on tunnel congestion and smoothly
@@ -52,7 +53,7 @@ impl AdaptiveBitrateController {
     }
 
     fn compute_floor(target_avg: u32) -> u32 {
-        (target_avg / 3).max(MIN_FLOOR_KBPS).min(target_avg)
+        MIN_FLOOR_KBPS.min(target_avg)
     }
 
     pub fn current_bitrates(&self) -> (u32, u32) {
@@ -148,6 +149,7 @@ pub struct RttAckTracker {
     rtt_samples: VecDeque<(Instant, Duration)>,
     latest_rtt: Option<Duration>,
     consecutive_bloat_acks: u8,
+    first_sent_seq: Option<u32>,
     min_valid_seq: u32,
     last_acked_seq: u32,
     has_ack: bool,
@@ -163,11 +165,15 @@ impl RttAckTracker {
         self.rtt_samples.clear();
         self.latest_rtt = None;
         self.consecutive_bloat_acks = 0;
+        self.first_sent_seq = None;
         self.min_valid_seq = min_valid_seq;
         self.has_ack = false;
     }
 
     pub fn record_sent(&mut self, seq: u32, now: Instant) {
+        if self.first_sent_seq.is_none() {
+            self.first_sent_seq = Some(seq);
+        }
         if self.sent_frames.len() >= MAX_TRACKED_INFLIGHT {
             self.sent_frames.pop_front();
         }
@@ -251,35 +257,46 @@ impl RttAckTracker {
         self.consecutive_bloat_acks = 0;
     }
 
+    /// Returns the number of unacknowledged frames currently in flight.
+    pub fn inflight_frames(&self, next_seq: u32) -> u32 {
+        if self.has_ack {
+            next_seq.saturating_sub(1).saturating_sub(self.last_acked_seq)
+        } else if let Some(first) = self.first_sent_seq {
+            next_seq.saturating_sub(first)
+        } else {
+            0
+        }
+    }
+
     /// Returns true once in-flight unacknowledged frames have drained low enough to safely
     /// transmit a recovery IDR keyframe without compounding TCP bufferbloat.
     pub fn is_drained(&self, next_seq: u32) -> bool {
         if !self.has_ack {
-            return true;
+            return self.first_sent_seq.is_none();
         }
-        let inflight = next_seq.saturating_sub(1).saturating_sub(self.last_acked_seq);
-        inflight <= DRAINED_INFLIGHT_THRESHOLD
+        self.inflight_frames(next_seq) <= DRAINED_INFLIGHT_THRESHOLD
     }
 
     /// Returns `(inflight, max_inflight, baseline_rtt_ms, queueing_delay_ms)` for diagnostics.
     pub fn diagnostic(&self, next_seq: u32, fps: u32) -> (u32, u32, u64, u64) {
-        let inflight = if self.has_ack {
-            next_seq.saturating_sub(1).saturating_sub(self.last_acked_seq)
+        let inflight = self.inflight_frames(next_seq);
+        let max_inflight = if self.has_ack {
+            self.max_inflight_frames(fps)
         } else {
-            0
+            PRE_ACK_MAX_INFLIGHT
         };
         let baseline_ms = self.baseline_rtt().map(|d| d.as_millis() as u64).unwrap_or(0);
         let queueing_ms = self.queueing_delay().as_millis() as u64;
-        (inflight, self.max_inflight_frames(fps), baseline_ms, queueing_ms)
+        (inflight, max_inflight, baseline_ms, queueing_ms)
     }
 
-    /// Returns true if unacknowledged frames exceed the BDP-adjusted budget or queuing delay
-    /// has grown well past the baseline RTT (bufferbloat).
+    /// Returns true if unacknowledged frames exceed the BDP-adjusted budget (or pre-ACK startup
+    /// cap) or queuing delay has grown well past the baseline RTT (bufferbloat).
     pub fn is_congested(&self, next_seq: u32, fps: u32) -> bool {
         if !self.has_ack {
-            return false;
+            return self.inflight_frames(next_seq) >= PRE_ACK_MAX_INFLIGHT;
         }
-        let inflight = next_seq.saturating_sub(1).saturating_sub(self.last_acked_seq);
+        let inflight = self.inflight_frames(next_seq);
         let exceeds_window = inflight > self.max_inflight_frames(fps);
         let bloated_queue = self.consecutive_bloat_acks >= BLOAT_CONFIRM_SAMPLES;
         exceeds_window || bloated_queue
@@ -343,12 +360,12 @@ mod tests {
         // Cooldown prevents immediate double-drop.
         assert!(abr.on_congestion(start + Duration::from_secs(1)).is_none());
 
-        // After cooldown, another drop is permitted, never falling below floor (3000 kbps).
+        // After cooldown, another drop is permitted, never falling below floor (1000 kbps).
         let (avg2, _) = abr
             .on_congestion(start + Duration::from_secs(3))
             .expect("second step down");
         assert!(avg2 < avg1);
-        assert!(avg2 >= 3_000);
+        assert!(avg2 >= 1_000);
 
         // Reset restores target immediately (e.g., on codec switch).
         assert_eq!(abr.reset_to_target(), (9_000, 17_000));
@@ -394,10 +411,18 @@ mod tests {
         tracker.clear_queueing_sample();
         assert!(!tracker.is_congested(14, 60));
 
-        // Reset ignores stale pre-reconfigure ACKs so codec/display switches never false-trigger ABR.
+        // Reset ignores stale pre-reconfigure ACKs and enforces pre-ACK startup burst cap.
         tracker.reset(20);
         tracker.record_ack(15, t0 + Duration::from_millis(600));
         assert!(!tracker.is_congested(25, 60));
+
+        // Sending 8 frames before the first ACK arrives trips the pre-ACK cap so slow links
+        // cannot be flooded on connect.
+        for seq in 20..28 {
+            tracker.record_sent(seq, t0 + Duration::from_millis(700));
+        }
+        assert!(tracker.is_congested(28, 60));
+        assert!(!tracker.is_drained(28));
     }
 
     #[test]
