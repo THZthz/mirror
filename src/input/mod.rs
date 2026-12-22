@@ -1,6 +1,11 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod keymap;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+
 #[derive(Debug, Error)]
 pub enum InputError {
     #[error("accessibility permission denied or CGEvent failed: {0}")]
@@ -58,7 +63,7 @@ pub trait InputInjector: Send + Sync {
     fn inject(&self, event: InputEvent) -> Result<(), InputError>;
 }
 
-/// Test double used in Tier 1 & Tier 2 E2E tests without requiring macOS Accessibility TCC.
+/// Test double used in unit and browser E2E tests without requiring macOS Accessibility TCC.
 #[derive(Default)]
 pub struct RecordingInputSink {
     events: std::sync::Mutex<Vec<InputEvent>>,

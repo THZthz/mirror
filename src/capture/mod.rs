@@ -2,12 +2,19 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+pub mod power;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+
 #[derive(Debug, Error)]
 pub enum CaptureError {
-    #[error("capture source not implemented yet")]
-    Unimplemented,
+    #[error("capture source not available on this platform")]
+    UnsupportedPlatform,
     #[error("screen capture permission denied or unavailable: {0}")]
     PermissionDenied(String),
+    #[error("capture stream error: {0}")]
+    StreamFailed(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,14 +27,23 @@ pub struct DisplayGeometry {
 }
 
 #[derive(Debug, Clone)]
+pub enum FrameBuffer {
+    /// BGRA8 pixel buffer used by synthetic and offscreen frame sources.
+    BgraBytes { stride: u32, data: Vec<u8> },
+    /// Zero-copy IOSurface-backed `CVPixelBuffer` delivered by ScreenCaptureKit on macOS.
+    #[cfg(target_os = "macos")]
+    PixelBuffer(macos::SendPixelBuffer),
+}
+
+#[derive(Debug, Clone)]
 pub struct CapturedFrame {
     pub seq: u64,
     pub timestamp_us: u64,
     pub width: u32,
     pub height: u32,
-    pub stride: u32,
-    /// BGRA pixel payload for synthetic/offscreen sources; ScreenCaptureKit uses zero-copy CVPixelBuffer.
-    pub data: Vec<u8>,
+    /// Set when re-submitting a stationary desktop frame after motion stops so text converges sharply.
+    pub still_refresh: bool,
+    pub buffer: FrameBuffer,
 }
 
 /// Abstracts desktop frame acquisition so ScreenCaptureKit can be swapped for SyntheticFrameSource in CI.
@@ -36,11 +52,13 @@ pub trait CaptureSource: Send {
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, CaptureError>;
 }
 
-/// Deterministic in-memory frame generator for Tier 2 encoder and Playwright E2E tests (no TCC required).
+/// Deterministic in-memory frame generator for encoder and browser E2E tests (no TCC required).
 pub struct SyntheticFrameSource {
     geometry: DisplayGeometry,
     seq: u64,
     fps: u32,
+    pace: bool,
+    last_frame_at: Option<std::time::Instant>,
 }
 
 impl SyntheticFrameSource {
@@ -55,7 +73,15 @@ impl SyntheticFrameSource {
             },
             seq: 0,
             fps: fps.max(1),
+            pace: false,
+            last_frame_at: None,
         }
+    }
+
+    /// Enables real-time pacing at `fps` so live streaming sessions do not spin at unbounded speed.
+    pub fn with_realtime_pacing(mut self, pace: bool) -> Self {
+        self.pace = pace;
+        self
     }
 }
 
@@ -64,18 +90,42 @@ impl CaptureSource for SyntheticFrameSource {
         self.geometry
     }
 
-    fn next_frame(&mut self, _timeout: Duration) -> Result<Option<CapturedFrame>, CaptureError> {
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, CaptureError> {
+        if self.pace {
+            let interval = Duration::from_micros(1_000_000 / u64::from(self.fps));
+            if let Some(prev) = self.last_frame_at {
+                let elapsed = prev.elapsed();
+                if elapsed < interval {
+                    let wait = (interval - elapsed).min(timeout);
+                    std::thread::sleep(wait);
+                    if prev.elapsed() < interval {
+                        return Ok(None);
+                    }
+                }
+            }
+            self.last_frame_at = Some(std::time::Instant::now());
+        }
+
         let w = self.geometry.pixel_width;
         let h = self.geometry.pixel_height;
         let stride = w * 4;
         let mut data = vec![0u8; (stride * h) as usize];
-        let shade = ((self.seq * 7) % 255) as u8;
-        for px in data.as_chunks_mut::<4>().0 {
-            px[0] = shade;
-            px[1] = 0x40;
-            px[2] = 0x20;
-            px[3] = 0xFF;
+
+        // Draw a moving gradient and crisp high-contrast bar so WebCodecs tests can assert non-blank frames.
+        let shift = ((self.seq * 5) % w.max(1) as u64) as u32;
+        for y in 0..h {
+            let row_offset = (y * stride) as usize;
+            let g = ((y * 255) / h.max(1)) as u8;
+            for x in 0..w {
+                let idx = row_offset + (x * 4) as usize;
+                let bar = (x.wrapping_add(shift)) % 64 < 16;
+                data[idx] = if bar { 0xF0 } else { ((x * 255) / w.max(1)) as u8 };
+                data[idx + 1] = if bar { 0xA0 } else { g };
+                data[idx + 2] = if bar { 0x20 } else { 0x30 };
+                data[idx + 3] = 0xFF;
+            }
         }
+
         let seq = self.seq;
         self.seq += 1;
         Ok(Some(CapturedFrame {
@@ -83,8 +133,8 @@ impl CaptureSource for SyntheticFrameSource {
             timestamp_us: seq * (1_000_000 / u64::from(self.fps)),
             width: w,
             height: h,
-            stride,
-            data,
+            still_refresh: false,
+            buffer: FrameBuffer::BgraBytes { stride, data },
         }))
     }
 }

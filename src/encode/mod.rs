@@ -1,12 +1,18 @@
 use bytes::Bytes;
 use thiserror::Error;
 
+use crate::capture::CapturedFrame;
 use crate::config::{DEFAULT_BITRATE_KBPS, DEFAULT_FPS, DEFAULT_MAX_BITRATE_KBPS};
+
+#[cfg(target_os = "macos")]
+pub mod videotoolbox;
 
 #[derive(Debug, Error)]
 pub enum EncodeError {
-    #[error("video encoder not implemented yet")]
-    Unimplemented,
+    #[error("video encoder not available on this platform")]
+    UnsupportedPlatform,
+    #[error("invalid video dimensions: {width}x{height}")]
+    InvalidDimensions { width: u32, height: u32 },
     #[error("VideoToolbox error status: {0}")]
     VideoToolbox(i32),
 }
@@ -47,10 +53,27 @@ impl EncoderConfig {
 pub struct EncodedFrame {
     pub timestamp_us: u64,
     pub keyframe: bool,
+    pub codec_config: bool,
     pub data: Bytes,
 }
 
 pub trait VideoEncoder: Send {
+    fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError>;
+    fn flush(&mut self) -> Result<Vec<EncodedFrame>, EncodeError>;
     fn request_keyframe(&mut self);
     fn update_bitrate(&mut self, avg_kbps: u32, max_kbps: u32) -> Result<(), EncodeError>;
+    fn codec_string(&self) -> String;
+}
+
+pub fn create_platform_encoder(config: EncoderConfig) -> Result<Box<dyn VideoEncoder>, EncodeError> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(videotoolbox::VideoToolboxEncoder::new(config)?))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = config;
+        Err(EncodeError::UnsupportedPlatform)
+    }
 }

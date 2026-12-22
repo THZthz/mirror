@@ -1,0 +1,320 @@
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use objc2_core_foundation::CGPoint;
+use objc2_core_graphics::{
+    CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID,
+    CGEventTapLocation, CGEventType, CGMainDisplayID, CGMouseButton, CGScrollEventUnit,
+};
+use tracing::debug;
+
+use super::keymap::{ModifierKey, ModifierState, browser_code_to_macos_keycode};
+use super::{DisplayBounds, InputError, InputEvent, InputInjector};
+
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(500);
+const DOUBLE_CLICK_DISTANCE_PT: f64 = 6.0;
+
+#[derive(Default)]
+struct PointerState {
+    last_point: (f64, f64),
+    left_down: bool,
+    right_down: bool,
+    middle_down: bool,
+    last_click_button: Option<u8>,
+    last_click_at: Option<Instant>,
+    last_click_point: (f64, f64),
+    click_count: i64,
+}
+
+struct InjectorState {
+    modifiers: ModifierState,
+    pointer: PointerState,
+}
+
+/// CoreGraphics (`CGEvent`) input injector targeting `CGMainDisplayID()`.
+pub struct CoreGraphicsInputInjector {
+    state: Mutex<InjectorState>,
+}
+
+impl Default for CoreGraphicsInputInjector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CoreGraphicsInputInjector {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(InjectorState {
+                modifiers: ModifierState::default(),
+                pointer: PointerState::default(),
+            }),
+        }
+    }
+
+    fn main_display_bounds() -> DisplayBounds {
+        let rect = CGDisplayBounds(CGMainDisplayID());
+        DisplayBounds {
+            origin_x: rect.origin.x,
+            origin_y: rect.origin.y,
+            width: rect.size.width,
+            height: rect.size.height,
+        }
+    }
+
+    fn cg_modifier_flags(modifiers: &ModifierState) -> CGEventFlags {
+        let mut flags = CGEventFlags::empty();
+        if modifiers.shift() {
+            flags |= CGEventFlags::MaskShift;
+        }
+        if modifiers.control() {
+            flags |= CGEventFlags::MaskControl;
+        }
+        if modifiers.alt() {
+            flags |= CGEventFlags::MaskAlternate;
+        }
+        if modifiers.meta() {
+            flags |= CGEventFlags::MaskCommand;
+        }
+        if modifiers.caps_lock {
+            flags |= CGEventFlags::MaskAlphaShift;
+        }
+        flags
+    }
+
+    fn event_source() -> Option<objc2_core_foundation::CFRetained<CGEventSource>> {
+        CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+    }
+
+    fn post_mouse_event(
+        event_type: CGEventType,
+        point: (f64, f64),
+        button: CGMouseButton,
+        flags: CGEventFlags,
+        click_state: Option<i64>,
+    ) -> Result<(), InputError> {
+        let source = Self::event_source();
+        let event = CGEvent::new_mouse_event(
+            source.as_deref(),
+            event_type,
+            CGPoint::new(point.0, point.1),
+            button,
+        )
+        .ok_or_else(|| InputError::InjectionFailed("CGEventCreateMouseEvent returned null".into()))?;
+        CGEvent::set_flags(Some(&event), flags);
+        if let Some(clicks) = click_state {
+            CGEvent::set_integer_value_field(Some(&event), CGEventField::MouseEventClickState, clicks);
+        }
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+        Ok(())
+    }
+
+    fn post_key_event(keycode: u16, pressed: bool, flags: CGEventFlags) -> Result<(), InputError> {
+        let source = Self::event_source();
+        let event = CGEvent::new_keyboard_event(source.as_deref(), keycode, pressed).ok_or_else(
+            || InputError::InjectionFailed("CGEventCreateKeyboardEvent returned null".into()),
+        )?;
+        CGEvent::set_flags(Some(&event), flags);
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+        Ok(())
+    }
+}
+
+impl InputInjector for CoreGraphicsInputInjector {
+    fn inject(&self, event: InputEvent) -> Result<(), InputError> {
+        let mut state = self.state.lock().expect("input state lock poisoned");
+        let bounds = Self::main_display_bounds();
+
+        match event {
+            InputEvent::MouseMove { x, y } => {
+                let pt = bounds.map_normalized(x, y);
+                state.pointer.last_point = pt;
+                let (event_type, button) = if state.pointer.left_down {
+                    (CGEventType::LeftMouseDragged, CGMouseButton::Left)
+                } else if state.pointer.right_down {
+                    (CGEventType::RightMouseDragged, CGMouseButton::Right)
+                } else if state.pointer.middle_down {
+                    (CGEventType::OtherMouseDragged, CGMouseButton::Center)
+                } else {
+                    (CGEventType::MouseMoved, CGMouseButton::Left)
+                };
+                let flags = Self::cg_modifier_flags(&state.modifiers);
+                Self::post_mouse_event(event_type, pt, button, flags, None)
+            }
+            InputEvent::MouseButton {
+                button,
+                pressed,
+                x,
+                y,
+            } => {
+                let pt = bounds.map_normalized(x, y);
+                state.pointer.last_point = pt;
+
+                let (event_type, cg_button) = match button {
+                    0 => {
+                        state.pointer.left_down = pressed;
+                        (
+                            if pressed {
+                                CGEventType::LeftMouseDown
+                            } else {
+                                CGEventType::LeftMouseUp
+                            },
+                            CGMouseButton::Left,
+                        )
+                    }
+                    2 => {
+                        state.pointer.right_down = pressed;
+                        (
+                            if pressed {
+                                CGEventType::RightMouseDown
+                            } else {
+                                CGEventType::RightMouseUp
+                            },
+                            CGMouseButton::Right,
+                        )
+                    }
+                    _ => {
+                        state.pointer.middle_down = pressed;
+                        (
+                            if pressed {
+                                CGEventType::OtherMouseDown
+                            } else {
+                                CGEventType::OtherMouseUp
+                            },
+                            CGMouseButton::Center,
+                        )
+                    }
+                };
+
+                if pressed {
+                    let now = Instant::now();
+                    let same_spot = (pt.0 - state.pointer.last_click_point.0).hypot(
+                        pt.1 - state.pointer.last_click_point.1,
+                    ) <= DOUBLE_CLICK_DISTANCE_PT;
+                    let within_time = state
+                        .pointer
+                        .last_click_at
+                        .is_some_and(|t| now.duration_since(t) <= DOUBLE_CLICK_WINDOW);
+
+                    if state.pointer.last_click_button == Some(button) && same_spot && within_time {
+                        state.pointer.click_count = (state.pointer.click_count + 1).min(3);
+                    } else {
+                        state.pointer.click_count = 1;
+                    }
+                    state.pointer.last_click_button = Some(button);
+                    state.pointer.last_click_at = Some(now);
+                    state.pointer.last_click_point = pt;
+                }
+
+                let click_state = Some(state.pointer.click_count.max(1));
+                let flags = Self::cg_modifier_flags(&state.modifiers);
+                Self::post_mouse_event(event_type, pt, cg_button, flags, click_state)
+            }
+            InputEvent::MouseWheel { dx, dy } => {
+                // Browser wheel deltaY is positive when scrolling down; macOS CGEvent pixel scroll
+                // uses negative values to scroll content down (matching natural trackpad/wheel direction).
+                let wheel_y = (-dy).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+                let wheel_x = (-dx).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+                let source = Self::event_source();
+                let event = CGEvent::new_scroll_wheel_event2(
+                    source.as_deref(),
+                    CGScrollEventUnit::Pixel,
+                    2,
+                    wheel_y,
+                    wheel_x,
+                    0,
+                )
+                .ok_or_else(|| {
+                    InputError::InjectionFailed("CGEventCreateScrollWheelEvent2 returned null".into())
+                })?;
+                CGEvent::set_flags(Some(&event), Self::cg_modifier_flags(&state.modifiers));
+                CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+                Ok(())
+            }
+            InputEvent::Key { code, pressed } => {
+                let Some(keycode) = browser_code_to_macos_keycode(&code) else {
+                    debug!(code = %code, "ignoring unmapped browser key code");
+                    return Ok(());
+                };
+                if let Some(mod_key) = ModifierKey::from_browser_code(&code) {
+                    state.modifiers.update(mod_key, pressed);
+                }
+                let flags = Self::cg_modifier_flags(&state.modifiers);
+                Self::post_key_event(keycode, pressed, flags)
+            }
+            InputEvent::UnicodeText { text } => {
+                if text.is_empty() {
+                    return Ok(());
+                }
+                let utf16: Vec<u16> = text.encode_utf16().collect();
+                let source = Self::event_source();
+                for chunk in utf16.chunks(20) {
+                    let down = CGEvent::new_keyboard_event(source.as_deref(), 0, true).ok_or_else(
+                        || {
+                            InputError::InjectionFailed(
+                                "CGEventCreateKeyboardEvent for UnicodeText failed".into(),
+                            )
+                        },
+                    )?;
+                    unsafe {
+                        CGEvent::keyboard_set_unicode_string(
+                            Some(&down),
+                            chunk.len() as _,
+                            chunk.as_ptr(),
+                        );
+                    }
+                    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&down));
+
+                    let up = CGEvent::new_keyboard_event(source.as_deref(), 0, false).ok_or_else(
+                        || {
+                            InputError::InjectionFailed(
+                                "CGEventCreateKeyboardEvent up for UnicodeText failed".into(),
+                            )
+                        },
+                    )?;
+                    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&up));
+                }
+                Ok(())
+            }
+            InputEvent::ReleaseAllModifiers => {
+                let released = state.modifiers.release_all();
+                let flags = Self::cg_modifier_flags(&state.modifiers);
+                for key in released {
+                    let _ = Self::post_key_event(key.macos_keycode(), false, flags);
+                }
+                let pt = state.pointer.last_point;
+                if state.pointer.left_down {
+                    state.pointer.left_down = false;
+                    let _ = Self::post_mouse_event(
+                        CGEventType::LeftMouseUp,
+                        pt,
+                        CGMouseButton::Left,
+                        flags,
+                        Some(1),
+                    );
+                }
+                if state.pointer.right_down {
+                    state.pointer.right_down = false;
+                    let _ = Self::post_mouse_event(
+                        CGEventType::RightMouseUp,
+                        pt,
+                        CGMouseButton::Right,
+                        flags,
+                        Some(1),
+                    );
+                }
+                if state.pointer.middle_down {
+                    state.pointer.middle_down = false;
+                    let _ = Self::post_mouse_event(
+                        CGEventType::OtherMouseUp,
+                        pt,
+                        CGMouseButton::Center,
+                        flags,
+                        Some(1),
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+}
