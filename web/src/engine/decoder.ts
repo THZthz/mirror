@@ -3,6 +3,16 @@ export interface DecoderCallbacks {
   onError?: (err: Error) => void;
 }
 
+export interface ProbedVideoCapabilities {
+  h264: boolean;
+  hevc420: boolean;
+  hevc422: boolean;
+}
+
+const H264_PROBE_CODEC = "avc1.640033";
+const HEVC_420_PROBE_CODEC = "hvc1.1.6.L120.90";
+const HEVC_422_PROBE_CODEC = "hvc1.4.10.L120.90";
+
 /**
  * Framework-free WebCodecs VideoDecoder wrapper.
  * Guarantees VideoFrame.close() is called immediately after canvas draw to prevent decoder stalls,
@@ -22,21 +32,38 @@ export class MirrorVideoDecoder {
     this.callbacks = callbacks;
   }
 
-  static async probeH264Support(
-    width: number,
-    height: number,
-    codec = "avc1.640033",
+  static async isCodecSupported(
+    codec: string,
+    width = 1920,
+    height = 1080,
   ): Promise<boolean> {
     if (typeof VideoDecoder === "undefined") {
       return false;
     }
-    const support = await VideoDecoder.isConfigSupported({
-      codec,
-      codedWidth: width,
-      codedHeight: height,
-      optimizeForLatency: true,
-    });
-    return Boolean(support.supported);
+    try {
+      const support = await VideoDecoder.isConfigSupported({
+        codec,
+        codedWidth: width,
+        codedHeight: height,
+        optimizeForLatency: true,
+        hardwareAcceleration: "prefer-hardware",
+      });
+      return Boolean(support.supported);
+    } catch {
+      return false;
+    }
+  }
+
+  static async probeVideoCapabilities(
+    width = 1920,
+    height = 1080,
+  ): Promise<ProbedVideoCapabilities> {
+    const [h264, hevc420, hevc422] = await Promise.all([
+      MirrorVideoDecoder.isCodecSupported(H264_PROBE_CODEC, width, height),
+      MirrorVideoDecoder.isCodecSupported(HEVC_420_PROBE_CODEC, width, height),
+      MirrorVideoDecoder.isCodecSupported(HEVC_422_PROBE_CODEC, width, height),
+    ]);
+    return { h264, hevc420, hevc422 };
   }
 
   configure(config: VideoDecoderConfig): void {

@@ -1,12 +1,18 @@
 export const PROTOCOL_VERSION = 1;
 export const COMMON_HEADER_LEN = 4;
 export const VIDEO_FRAME_HEADER_LEN = 16;
+export const AUDIO_FRAME_HEADER_LEN = 16;
 export const DECODE_ACK_LEN = 16;
 export const HEARTBEAT_LEN = 12;
+export const SELECT_DISPLAY_LEN = 8;
 export const STREAM_INFO_HEADER_LEN = 24;
 
 export const FLAG_KEYFRAME = 0x01;
 export const FLAG_CODEC_CONFIG = 0x02;
+
+export const CAP_FLAG_HEVC_420 = 0x01;
+export const CAP_FLAG_HEVC_422 = 0x02;
+export const CAP_FLAG_OPUS_AUDIO = 0x04;
 
 const INPUT_SUBTYPE_MOUSE_MOVE = 0x01;
 const INPUT_SUBTYPE_MOUSE_BUTTON = 0x02;
@@ -25,12 +31,22 @@ export const MessageType = {
   KeyFrameRequest: 0x03,
   StreamInfo: 0x04,
   SetQualityPreset: 0x05,
+  ClientCapabilities: 0x06,
+  SetResolutionScale: 0x07,
+  DisplayList: 0x08,
+  SelectDisplay: 0x09,
+  SetAudioEnabled: 0x0a,
+  AudioFrame: 0x0b,
+  ClipboardText: 0x0c,
   InputEvent: 0x10,
   HeartbeatPing: 0x20,
   HeartbeatPong: 0x21,
 } as const;
 
 export type QualityPresetWire = "low" | "medium" | "high";
+export type VideoCodecWire = "h264" | "hevc_420" | "hevc_422";
+export type CodecPreferenceWire = "auto" | "h264" | "hevc_420" | "hevc_422";
+export type ResolutionScaleWire = 100 | 75 | 50;
 
 export interface VideoFramePacket {
   seq: number;
@@ -40,8 +56,16 @@ export interface VideoFramePacket {
   payload: Uint8Array;
 }
 
+export interface AudioFramePacket {
+  seq: number;
+  timestampUs: bigint;
+  channels: number;
+  sampleRateKhz: number;
+  payload: Uint8Array;
+}
+
 export interface StreamInfoPacket {
-  codec: "h264" | "hevc";
+  codec: VideoCodecWire;
   scaleFactor: number;
   width: number;
   height: number;
@@ -51,9 +75,35 @@ export interface StreamInfoPacket {
   codecString: string;
 }
 
+export interface DisplayInfo {
+  id: number;
+  name: string;
+  pixel_width: number;
+  pixel_height: number;
+  logical_width: number;
+  logical_height: number;
+  scale_factor: number;
+  is_main: boolean;
+}
+
+export interface DisplayListPacket {
+  activeIndex: number;
+  displays: DisplayInfo[];
+}
+
+export interface ClientCapabilitiesPacket {
+  hevc420: boolean;
+  hevc422: boolean;
+  opusAudio: boolean;
+  preferredCodec: CodecPreferenceWire;
+}
+
 export type ServerMessage =
   | { type: "video_frame"; packet: VideoFramePacket }
+  | { type: "audio_frame"; packet: AudioFramePacket }
   | { type: "stream_info"; info: StreamInfoPacket }
+  | { type: "display_list"; list: DisplayListPacket }
+  | { type: "clipboard_text"; text: string }
   | { type: "heartbeat_ping"; timestampMs: bigint }
   | { type: "heartbeat_pong"; timestampMs: bigint };
 
@@ -92,6 +142,34 @@ export function decodeVideoFramePacket(buffer: ArrayBuffer): VideoFramePacket {
   };
 }
 
+export function decodeAudioFramePacket(buffer: ArrayBuffer): AudioFramePacket {
+  if (buffer.byteLength < AUDIO_FRAME_HEADER_LEN) {
+    throw new Error(`Truncated audio packet: ${buffer.byteLength} bytes`);
+  }
+  const view = new DataView(buffer);
+  const version = view.getUint8(0);
+  if (version !== PROTOCOL_VERSION) {
+    throw new Error(`Unsupported protocol version: ${version}`);
+  }
+  const msgType = view.getUint8(1);
+  if (msgType !== MessageType.AudioFrame) {
+    throw new Error(`Unexpected message type: 0x${msgType.toString(16)}`);
+  }
+  const channels = view.getUint8(2);
+  const sampleRateKhz = view.getUint8(3);
+  const seq = view.getUint32(4, false);
+  const timestampUs = view.getBigUint64(8, false);
+  const payload = new Uint8Array(buffer, AUDIO_FRAME_HEADER_LEN);
+
+  return {
+    seq,
+    timestampUs,
+    channels,
+    sampleRateKhz,
+    payload,
+  };
+}
+
 export function decodeServerMessage(buffer: ArrayBuffer): ServerMessage {
   if (buffer.byteLength < COMMON_HEADER_LEN) {
     throw new Error(`Truncated packet: ${buffer.byteLength} bytes`);
@@ -107,11 +185,16 @@ export function decodeServerMessage(buffer: ArrayBuffer): ServerMessage {
     case MessageType.VideoFrame:
       return { type: "video_frame", packet: decodeVideoFramePacket(buffer) };
 
+    case MessageType.AudioFrame:
+      return { type: "audio_frame", packet: decodeAudioFramePacket(buffer) };
+
     case MessageType.StreamInfo: {
       if (buffer.byteLength < STREAM_INFO_HEADER_LEN) {
         throw new Error(`Truncated StreamInfo packet: ${buffer.byteLength} bytes`);
       }
       const codecId = view.getUint8(2);
+      const codec: VideoCodecWire =
+        codecId === 2 ? "hevc_422" : codecId === 1 ? "hevc_420" : "h264";
       const scaleFactor = view.getUint8(3);
       const width = view.getUint32(4, false);
       const height = view.getUint32(8, false);
@@ -122,7 +205,7 @@ export function decodeServerMessage(buffer: ArrayBuffer): ServerMessage {
       return {
         type: "stream_info",
         info: {
-          codec: codecId === 1 ? "hevc" : "h264",
+          codec,
           scaleFactor,
           width,
           height,
@@ -132,6 +215,21 @@ export function decodeServerMessage(buffer: ArrayBuffer): ServerMessage {
           codecString,
         },
       };
+    }
+
+    case MessageType.DisplayList: {
+      const activeIndex = view.getUint8(2);
+      const jsonText = textDecoder.decode(new Uint8Array(buffer, COMMON_HEADER_LEN));
+      const displays = JSON.parse(jsonText) as DisplayInfo[];
+      return {
+        type: "display_list",
+        list: { activeIndex, displays },
+      };
+    }
+
+    case MessageType.ClipboardText: {
+      const text = textDecoder.decode(new Uint8Array(buffer, COMMON_HEADER_LEN));
+      return { type: "clipboard_text", text };
     }
 
     case MessageType.HeartbeatPing: {
@@ -182,6 +280,71 @@ export function encodeSetQualityPreset(preset: QualityPresetWire): ArrayBuffer {
   view.setUint8(1, MessageType.SetQualityPreset);
   view.setUint8(2, preset === "low" ? 0 : preset === "high" ? 2 : 1);
   view.setUint8(3, 0);
+  return buf;
+}
+
+export function encodeClientCapabilities(caps: ClientCapabilitiesPacket): ArrayBuffer {
+  const buf = new ArrayBuffer(COMMON_HEADER_LEN);
+  const view = new DataView(buf);
+  let flags = 0;
+  if (caps.hevc420) flags |= CAP_FLAG_HEVC_420;
+  if (caps.hevc422) flags |= CAP_FLAG_HEVC_422;
+  if (caps.opusAudio) flags |= CAP_FLAG_OPUS_AUDIO;
+  const prefWire =
+    caps.preferredCodec === "h264"
+      ? 1
+      : caps.preferredCodec === "hevc_420"
+        ? 2
+        : caps.preferredCodec === "hevc_422"
+          ? 3
+          : 0;
+  view.setUint8(0, PROTOCOL_VERSION);
+  view.setUint8(1, MessageType.ClientCapabilities);
+  view.setUint8(2, flags);
+  view.setUint8(3, prefWire);
+  return buf;
+}
+
+export function encodeSetResolutionScale(scale: ResolutionScaleWire): ArrayBuffer {
+  const buf = new ArrayBuffer(COMMON_HEADER_LEN);
+  const view = new DataView(buf);
+  view.setUint8(0, PROTOCOL_VERSION);
+  view.setUint8(1, MessageType.SetResolutionScale);
+  view.setUint8(2, scale);
+  view.setUint8(3, 0);
+  return buf;
+}
+
+export function encodeSelectDisplay(displayId: number): ArrayBuffer {
+  const buf = new ArrayBuffer(SELECT_DISPLAY_LEN);
+  const view = new DataView(buf);
+  view.setUint8(0, PROTOCOL_VERSION);
+  view.setUint8(1, MessageType.SelectDisplay);
+  view.setUint8(2, 0);
+  view.setUint8(3, 0);
+  view.setUint32(4, displayId >>> 0, false);
+  return buf;
+}
+
+export function encodeSetAudioEnabled(enabled: boolean): ArrayBuffer {
+  const buf = new ArrayBuffer(COMMON_HEADER_LEN);
+  const view = new DataView(buf);
+  view.setUint8(0, PROTOCOL_VERSION);
+  view.setUint8(1, MessageType.SetAudioEnabled);
+  view.setUint8(2, enabled ? 1 : 0);
+  view.setUint8(3, 0);
+  return buf;
+}
+
+export function encodeClipboardText(text: string): ArrayBuffer {
+  const encoded = textEncoder.encode(text);
+  const buf = new ArrayBuffer(COMMON_HEADER_LEN + encoded.byteLength);
+  const view = new DataView(buf);
+  view.setUint8(0, PROTOCOL_VERSION);
+  view.setUint8(1, MessageType.ClipboardText);
+  view.setUint8(2, 0);
+  view.setUint8(3, 0);
+  new Uint8Array(buf, COMMON_HEADER_LEN).set(encoded);
   return buf;
 }
 

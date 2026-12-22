@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef } from "react";
-import { MirrorClient } from "./engine";
+import {
+  MirrorClient,
+  resolveModifierMode,
+  type CodecPreferenceWire,
+  type ModifierMapSetting,
+  type ResolutionScaleWire,
+} from "./engine";
 import { type QualityPreset, useMirrorStore } from "./store/useMirrorStore";
 import { HudOverlay } from "./ui/HudOverlay";
 import { LoginView } from "./ui/LoginView";
@@ -9,8 +15,13 @@ export function App() {
   const status = useMirrorStore((s) => s.status);
   const setStatus = useMirrorStore((s) => s.setStatus);
   const setLastError = useMirrorStore((s) => s.setLastError);
+  const setAudioEnabled = useMirrorStore((s) => s.setAudioEnabled);
+  const setDisplayList = useMirrorStore((s) => s.setDisplayList);
+  const setRemoteClipboard = useMirrorStore((s) => s.setRemoteClipboard);
+  const setCapabilities = useMirrorStore((s) => s.setCapabilities);
   const updateStats = useMirrorStore((s) => s.updateStats);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const clientRef = useRef<MirrorClient | null>(null);
 
   // Restore an existing authenticated cookie session on page reload.
@@ -47,12 +58,16 @@ export function App() {
 
     const client = new MirrorClient({
       canvas,
+      imeInput: imeInputRef.current,
+      initialCodecPreference: useMirrorStore.getState().codecPreference,
       isInputPaused: () => useMirrorStore.getState().settingsOpen,
+      getModifierMode: () => resolveModifierMode(useMirrorStore.getState().modifierMode),
       onConnected: () => {
         setLastError(null);
         setStatus("connected");
       },
       onDisconnected: (reason) => {
+        setAudioEnabled(false);
         setLastError(`Session ended: ${reason}`);
         setStatus("disconnected");
       },
@@ -61,7 +76,22 @@ export function App() {
           width: info.width,
           height: info.height,
           codec: info.codecString,
+          videoCodec: info.codec,
+          targetBitrateKbps: info.bitrateKbps,
         });
+      },
+      onDisplayList: (list) => {
+        setDisplayList(list.displays, list.activeIndex);
+      },
+      onCapabilitiesProbed: (caps) => {
+        setCapabilities({
+          hevc420: caps.hevc420,
+          hevc422: caps.hevc422,
+          opusAudio: caps.opusAudio,
+        });
+      },
+      onRemoteClipboard: (text) => {
+        setRemoteClipboard(text);
       },
       onStats: (stats) => {
         updateStats(stats);
@@ -74,18 +104,70 @@ export function App() {
       client.disconnect();
       clientRef.current = null;
     };
-  }, [sessionActive, setLastError, setStatus, updateStats]);
+  }, [
+    sessionActive,
+    setAudioEnabled,
+    setCapabilities,
+    setDisplayList,
+    setLastError,
+    setRemoteClipboard,
+    setStatus,
+    updateStats,
+  ]);
 
   const handleDisconnect = useCallback(() => {
     clientRef.current?.disconnect();
     clientRef.current = null;
+    setAudioEnabled(false);
     void fetch("/api/logout", { method: "POST", credentials: "same-origin" });
     setLastError(null);
     setStatus("disconnected");
-  }, [setLastError, setStatus]);
+  }, [setAudioEnabled, setLastError, setStatus]);
 
   const handlePresetSelect = useCallback((preset: QualityPreset) => {
     clientRef.current?.setQualityPreset(preset);
+  }, []);
+
+  const handleResolutionScaleSelect = useCallback((scale: ResolutionScaleWire) => {
+    clientRef.current?.setResolutionScale(scale);
+  }, []);
+
+  const handleCodecPreferenceSelect = useCallback((pref: CodecPreferenceWire) => {
+    clientRef.current?.setCodecPreference(pref);
+  }, []);
+
+  const handleDisplaySelect = useCallback((displayId: number) => {
+    clientRef.current?.selectDisplay(displayId);
+  }, []);
+
+  const handleModifierModeChange = useCallback((_mode: ModifierMapSetting) => {
+    clientRef.current?.releaseAllModifiers();
+  }, []);
+
+  const handleToggleAudio = useCallback(async () => {
+    const client = clientRef.current;
+    if (!client) return;
+    const next = !useMirrorStore.getState().audioEnabled;
+    const active = await client.setAudioEnabled(next);
+    setAudioEnabled(active);
+    client.focusInput();
+  }, [setAudioEnabled]);
+
+  const handleSyncClipboardToHost = useCallback(async () => {
+    await clientRef.current?.syncClipboardFromBrowser();
+    clientRef.current?.focusInput();
+  }, []);
+
+  const handleCopyRemoteClipboard = useCallback(async () => {
+    const text = useMirrorStore.getState().remoteClipboard;
+    if (text && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        // Ignore clipboard denial.
+      }
+    }
+    clientRef.current?.focusInput();
   }, []);
 
   if (status === "disconnected" || status === "authenticating") {
@@ -94,8 +176,31 @@ export function App() {
 
   return (
     <div className="relative flex h-screen w-screen items-center justify-center overflow-hidden bg-black select-none">
-      <HudOverlay onDisconnect={handleDisconnect} />
-      <SettingsDialog onPresetSelect={handlePresetSelect} />
+      {/* Hidden editable target so desktop Chrome/Edge OS IME composition works cleanly. */}
+      <textarea
+        ref={imeInputRef}
+        aria-label="Remote IME input"
+        autoCapitalize="off"
+        autoComplete="off"
+        autoCorrect="off"
+        spellCheck={false}
+        className="pointer-events-none fixed top-0 left-0 h-1 w-1 opacity-0"
+      />
+      <HudOverlay
+        onDisconnect={handleDisconnect}
+        onToggleAudio={() => void handleToggleAudio()}
+        onCopyRemoteClipboard={() => void handleCopyRemoteClipboard()}
+      />
+      <SettingsDialog
+        onPresetSelect={handlePresetSelect}
+        onResolutionScaleSelect={handleResolutionScaleSelect}
+        onCodecPreferenceSelect={handleCodecPreferenceSelect}
+        onDisplaySelect={handleDisplaySelect}
+        onModifierModeChange={handleModifierModeChange}
+        onToggleAudio={() => void handleToggleAudio()}
+        onSyncClipboardToHost={() => void handleSyncClipboardToHost()}
+        onCopyRemoteClipboard={() => void handleCopyRemoteClipboard()}
+      />
       <canvas
         ref={canvasRef}
         tabIndex={0}

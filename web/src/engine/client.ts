@@ -1,46 +1,72 @@
-import { MirrorVideoDecoder } from "./decoder";
+import { MirrorAudioPlayer } from "./audio";
+import { MirrorVideoDecoder, type ProbedVideoCapabilities } from "./decoder";
 import { InputCaptureController } from "./input";
+import type { EffectiveModifierMode } from "./keymap";
 import {
   decodeServerMessage,
+  encodeClientCapabilities,
+  encodeClipboardText,
   encodeDecodeAck,
   encodeHeartbeatPing,
   encodeHeartbeatPong,
   encodeInputEvent,
   encodeKeyFrameRequest,
+  encodeSelectDisplay,
+  encodeSetAudioEnabled,
   encodeSetQualityPreset,
+  encodeSetResolutionScale,
+  type CodecPreferenceWire,
+  type DisplayListPacket,
   type QualityPresetWire,
+  type ResolutionScaleWire,
   type StreamInfoPacket,
+  type VideoCodecWire,
 } from "./protocol";
 
 export interface ClientStatsSnapshot {
   fps: number;
   bitrateKbps: number;
+  targetBitrateKbps: number;
   rttMs: number;
   droppedFrames: number;
   width: number;
   height: number;
   codec: string;
+  videoCodec: VideoCodecWire;
+}
+
+export interface ClientCapabilitiesSnapshot extends ProbedVideoCapabilities {
+  opusAudio: boolean;
 }
 
 export interface MirrorClientOptions {
   canvas: HTMLCanvasElement;
+  imeInput?: HTMLTextAreaElement | null;
   wsUrl?: string;
+  initialCodecPreference?: CodecPreferenceWire;
   isInputPaused: () => boolean;
+  getModifierMode?: () => EffectiveModifierMode;
   onConnected?: () => void;
   onDisconnected?: (reason: string) => void;
   onStats?: (stats: ClientStatsSnapshot) => void;
   onStreamInfo?: (info: StreamInfoPacket) => void;
+  onDisplayList?: (list: DisplayListPacket) => void;
+  onCapabilitiesProbed?: (caps: ClientCapabilitiesSnapshot) => void;
+  onRemoteClipboard?: (text: string) => void;
 }
 
 const STATS_INTERVAL_MS = 500;
 const HEARTBEAT_PING_INTERVAL_MS = 5_000;
+const PASTE_SYNC_TIMEOUT_MS = 80;
 
 /**
- * Framework-free streaming session client driving Binary WSS, WebCodecs decode, and raw input.
+ * Framework-free streaming session client driving Binary WSS, WebCodecs video/audio decode,
+ * capability negotiation, clipboard sync, and raw input/IME capture.
  */
 export class MirrorClient {
   private readonly options: MirrorClientOptions;
   private readonly decoder: MirrorVideoDecoder;
+  private readonly audioPlayer: MirrorAudioPlayer;
   private readonly inputCapture: InputCaptureController;
   private ws: WebSocket | null = null;
   private statsTimer: number | null = null;
@@ -53,28 +79,63 @@ export class MirrorClient {
   private rttMs = 0;
   private width = 0;
   private height = 0;
+  private targetBitrateKbps = 9000;
   private codecString = "avc1.640033";
+  private videoCodec: VideoCodecWire = "h264";
   private lastStatsAt = 0;
+
+  private probedCaps: ClientCapabilitiesSnapshot = {
+    h264: true,
+    hevc420: false,
+    hevc422: false,
+    opusAudio: false,
+  };
+  private preferredCodec: CodecPreferenceWire;
+  private consecutiveDecodeErrors = 0;
+  private lastSyncedClipboard = "";
 
   constructor(options: MirrorClientOptions) {
     this.options = options;
+    this.preferredCodec = options.initialCodecPreference ?? "auto";
+    this.audioPlayer = new MirrorAudioPlayer();
+
     this.decoder = new MirrorVideoDecoder(options.canvas, {
       onFrameRendered: (width, height) => {
+        this.consecutiveDecodeErrors = 0;
         this.framesInWindow += 1;
         this.width = width;
         this.height = height;
       },
       onError: () => {
         this.droppedFrames += 1;
+        this.consecutiveDecodeErrors += 1;
+        // If an HEVC stream fails repeatedly on this client GPU, fall back automatically to H.264.
+        if (this.consecutiveDecodeErrors >= 3 && this.videoCodec !== "h264") {
+          console.warn(
+            "[mirror-engine] repeated decode errors on HEVC; falling back to H.264",
+          );
+          this.probedCaps.hevc422 = false;
+          if (this.videoCodec === "hevc_420") {
+            this.probedCaps.hevc420 = false;
+          }
+          this.sendCapabilities();
+        }
         this.decoder.reconfigure();
         this.requestKeyframe();
       },
     });
+
     this.inputCapture = new InputCaptureController({
       canvas: options.canvas,
+      imeInput: options.imeInput,
       isPaused: options.isInputPaused,
+      getModifierMode: options.getModifierMode,
       onEvent: (event) => {
         this.sendBinary(encodeInputEvent(event));
+      },
+      onBeforePaste: () => this.syncClipboardFromBrowserWithTimeout(PASTE_SYNC_TIMEOUT_MS),
+      onFocusSyncClipboard: () => {
+        void this.syncClipboardFromBrowser();
       },
     });
   }
@@ -91,6 +152,7 @@ export class MirrorClient {
       this.inputCapture.attach();
       this.startTimers();
       this.options.onConnected?.();
+      void this.probeAndAnnounceCapabilities();
     };
 
     ws.onmessage = (event) => {
@@ -107,6 +169,7 @@ export class MirrorClient {
       this.stopTimers();
       this.inputCapture.detach();
       this.decoder.close();
+      this.audioPlayer.disable();
       if (!this.closed) {
         this.options.onDisconnected?.(event.reason || `closed (${event.code})`);
       }
@@ -117,6 +180,64 @@ export class MirrorClient {
     this.sendBinary(encodeSetQualityPreset(preset));
   }
 
+  setResolutionScale(scale: ResolutionScaleWire): void {
+    this.sendBinary(encodeSetResolutionScale(scale));
+  }
+
+  setCodecPreference(pref: CodecPreferenceWire): void {
+    this.preferredCodec = pref;
+    this.sendCapabilities();
+  }
+
+  selectDisplay(displayId: number): void {
+    this.sendBinary(encodeSelectDisplay(displayId));
+  }
+
+  async setAudioEnabled(enabled: boolean): Promise<boolean> {
+    if (enabled) {
+      const ok = await this.audioPlayer.enable();
+      if (!ok) {
+        this.sendBinary(encodeSetAudioEnabled(false));
+        return false;
+      }
+      this.sendBinary(encodeSetAudioEnabled(true));
+      return true;
+    }
+    this.audioPlayer.disable();
+    this.sendBinary(encodeSetAudioEnabled(false));
+    return false;
+  }
+
+  sendClipboardText(text: string): void {
+    if (!text) return;
+    this.lastSyncedClipboard = text;
+    this.sendBinary(encodeClipboardText(text));
+  }
+
+  async syncClipboardFromBrowser(): Promise<boolean> {
+    if (typeof navigator === "undefined" || !navigator.clipboard?.readText) {
+      return false;
+    }
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text && text !== this.lastSyncedClipboard) {
+        this.sendClipboardText(text);
+        return true;
+      }
+    } catch {
+      // Clipboard read permission may not be granted yet.
+    }
+    return false;
+  }
+
+  releaseAllModifiers(): void {
+    this.inputCapture.releaseAll();
+  }
+
+  focusInput(): void {
+    this.inputCapture.focusInputTarget();
+  }
+
   requestKeyframe(): void {
     this.sendBinary(encodeKeyFrameRequest());
   }
@@ -125,11 +246,45 @@ export class MirrorClient {
     this.closed = true;
     this.stopTimers();
     this.inputCapture.detach();
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+    if (
+      this.ws &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
+    ) {
       this.ws.close(1000, "client disconnect");
     }
     this.ws = null;
     this.decoder.close();
+    this.audioPlayer.close();
+  }
+
+  private async probeAndAnnounceCapabilities(): Promise<void> {
+    const [video, opusAudio] = await Promise.all([
+      MirrorVideoDecoder.probeVideoCapabilities(),
+      MirrorAudioPlayer.probeOpusSupport(),
+    ]);
+    this.probedCaps = { ...video, opusAudio };
+    this.options.onCapabilitiesProbed?.(this.probedCaps);
+    this.sendCapabilities();
+  }
+
+  private sendCapabilities(): void {
+    this.sendBinary(
+      encodeClientCapabilities({
+        hevc420: this.probedCaps.hevc420,
+        hevc422: this.probedCaps.hevc422,
+        opusAudio: this.probedCaps.opusAudio,
+        preferredCodec: this.preferredCodec,
+      }),
+    );
+  }
+
+  private async syncClipboardFromBrowserWithTimeout(timeoutMs: number): Promise<void> {
+    await Promise.race([
+      this.syncClipboardFromBrowser(),
+      new Promise<void>((resolve) => {
+        window.setTimeout(resolve, timeoutMs);
+      }),
+    ]);
   }
 
   private handleBinaryMessage(buffer: ArrayBuffer): void {
@@ -144,17 +299,43 @@ export class MirrorClient {
     switch (msg.type) {
       case "stream_info": {
         const info = msg.info;
+        const formatChanged =
+          this.width !== info.width ||
+          this.height !== info.height ||
+          this.codecString !== info.codecString ||
+          this.videoCodec !== info.codec;
         this.width = info.width;
         this.height = info.height;
+        this.targetBitrateKbps = info.bitrateKbps;
+        this.videoCodec = info.codec;
         this.codecString = info.codecString || "avc1.640033";
-        this.decoder.configure({
-          codec: this.codecString,
-          codedWidth: info.width,
-          codedHeight: info.height,
-          optimizeForLatency: true,
-          hardwareAcceleration: "prefer-hardware",
-        });
+
+        if (formatChanged) {
+          this.consecutiveDecodeErrors = 0;
+          this.configureDecoderWithFallback(info);
+        }
         this.options.onStreamInfo?.(info);
+        break;
+      }
+
+      case "display_list": {
+        this.options.onDisplayList?.(msg.list);
+        break;
+      }
+
+      case "clipboard_text": {
+        this.lastSyncedClipboard = msg.text;
+        this.options.onRemoteClipboard?.(msg.text);
+        if (document.hasFocus() && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(msg.text).catch(() => {
+            // Browser may require a user gesture; HUD provides 1-click copy fallback.
+          });
+        }
+        break;
+      }
+
+      case "audio_frame": {
+        this.audioPlayer.decode(msg.packet);
         break;
       }
 
@@ -192,6 +373,46 @@ export class MirrorClient {
     }
   }
 
+  private configureDecoderWithFallback(info: StreamInfoPacket): void {
+    const codec = info.codecString || "avc1.640033";
+    const config: VideoDecoderConfig = {
+      codec,
+      codedWidth: info.width,
+      codedHeight: info.height,
+      optimizeForLatency: true,
+      hardwareAcceleration: "prefer-hardware",
+    };
+
+    try {
+      this.decoder.configure(config);
+    } catch (err) {
+      console.warn(`[mirror-engine] synchronous configure failed for ${codec}:`, err);
+      this.downgradeCodec(info.codec);
+      return;
+    }
+
+    if (info.codec !== "h264") {
+      void MirrorVideoDecoder.isCodecSupported(codec, info.width, info.height).then((supported) => {
+        if (!supported && this.videoCodec === info.codec) {
+          console.warn(
+            `[mirror-engine] VideoDecoder rejected ${codec}; requesting fallback codec`,
+          );
+          this.downgradeCodec(info.codec);
+        }
+      });
+    }
+  }
+
+  private downgradeCodec(failed: VideoCodecWire): void {
+    if (failed === "h264") return;
+    if (failed === "hevc_422") {
+      this.probedCaps.hevc422 = false;
+    } else {
+      this.probedCaps.hevc420 = false;
+    }
+    this.sendCapabilities();
+  }
+
   private sendBinary(buf: ArrayBuffer): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(buf);
@@ -212,11 +433,13 @@ export class MirrorClient {
       this.options.onStats?.({
         fps,
         bitrateKbps,
+        targetBitrateKbps: this.targetBitrateKbps,
         rttMs: this.rttMs,
         droppedFrames: this.droppedFrames,
         width: this.width,
         height: this.height,
         codec: this.codecString,
+        videoCodec: this.videoCodec,
       });
     }, STATS_INTERVAL_MS);
 

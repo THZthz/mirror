@@ -3,6 +3,8 @@ import { useMirrorStore } from "../store/useMirrorStore";
 
 interface HudOverlayProps {
   onDisconnect: () => void;
+  onToggleAudio: () => void;
+  onCopyRemoteClipboard: () => void;
 }
 
 interface KeyboardLockNavigator extends Navigator {
@@ -12,12 +14,31 @@ interface KeyboardLockNavigator extends Navigator {
   };
 }
 
-export function HudOverlay({ onDisconnect }: HudOverlayProps) {
+function codecLabel(videoCodec: "h264" | "hevc_420" | "hevc_422"): string {
+  switch (videoCodec) {
+    case "hevc_422":
+      return "HEVC 4:2:2";
+    case "hevc_420":
+      return "HEVC";
+    default:
+      return "H.264";
+  }
+}
+
+export function HudOverlay({
+  onDisconnect,
+  onToggleAudio,
+  onCopyRemoteClipboard,
+}: HudOverlayProps) {
   const status = useMirrorStore((s) => s.status);
   const stats = useMirrorStore((s) => s.stats);
-  const preset = useMirrorStore((s) => s.qualityPreset);
   const fullscreen = useMirrorStore((s) => s.fullscreen);
+  const keyboardLocked = useMirrorStore((s) => s.keyboardLocked);
+  const audioEnabled = useMirrorStore((s) => s.audioEnabled);
+  const opusSupported = useMirrorStore((s) => s.capabilities.opusAudio);
+  const remoteClipboard = useMirrorStore((s) => s.remoteClipboard);
   const setFullscreen = useMirrorStore((s) => s.setFullscreen);
+  const setKeyboardLocked = useMirrorStore((s) => s.setKeyboardLocked);
   const setSettingsOpen = useMirrorStore((s) => s.setSettingsOpen);
 
   useEffect(() => {
@@ -27,25 +48,30 @@ export function HudOverlay({ onDisconnect }: HudOverlayProps) {
       const nav = navigator as KeyboardLockNavigator;
       if (!active) {
         nav.keyboard?.unlock?.();
+        setKeyboardLocked(false);
       }
     }
     document.addEventListener("fullscreenchange", onFullscreenChange);
     return () => {
       document.removeEventListener("fullscreenchange", onFullscreenChange);
     };
-  }, [setFullscreen]);
+  }, [setFullscreen, setKeyboardLocked]);
 
   async function toggleFullscreen() {
     const nav = navigator as KeyboardLockNavigator;
     if (!document.fullscreenElement) {
       await document.documentElement.requestFullscreen();
       try {
-        await nav.keyboard?.lock?.();
+        if (nav.keyboard?.lock) {
+          await nav.keyboard.lock();
+          setKeyboardLocked(true);
+        }
       } catch {
-        // Keyboard Lock is optional when not supported or denied.
+        setKeyboardLocked(false);
       }
     } else {
       nav.keyboard?.unlock?.();
+      setKeyboardLocked(false);
       await document.exitFullscreen();
     }
   }
@@ -53,12 +79,46 @@ export function HudOverlay({ onDisconnect }: HudOverlayProps) {
   const resolution =
     stats.width > 0 && stats.height > 0 ? `${stats.width}x${stats.height}` : status;
   const mbps = (stats.bitrateKbps / 1000).toFixed(1);
+  const targetMbps = (stats.targetBitrateKbps / 1000).toFixed(1);
 
   return (
-    <div className="fixed top-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-3 rounded-full border border-neutral-800 bg-neutral-900/85 px-4 py-1.5 text-xs text-neutral-200 shadow-lg backdrop-blur-md">
+    <div className="fixed top-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-neutral-800 bg-neutral-900/85 px-4 py-1.5 text-xs text-neutral-200 shadow-lg backdrop-blur-md">
       <span className="font-mono text-neutral-400">
-        {resolution} · {stats.fps} fps · {mbps} Mbps · {stats.rttMs} ms · {preset}
+        {resolution} · {codecLabel(stats.videoCodec)} · {stats.fps} fps · {mbps}/{targetMbps} Mbps
+        {" · "}
+        {stats.rttMs} ms
       </span>
+      {keyboardLocked && (
+        <span
+          title="Keyboard Lock active — hold Escape to exit fullscreen"
+          className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300"
+        >
+          Keys Locked
+        </span>
+      )}
+      {opusSupported && (
+        <button
+          type="button"
+          onClick={onToggleAudio}
+          className={`rounded-full px-2.5 py-1 font-medium transition ${
+            audioEnabled
+              ? "bg-sky-500/20 text-sky-300 hover:bg-sky-500/30"
+              : "bg-neutral-800 text-neutral-300 hover:bg-neutral-700"
+          }`}
+        >
+          {audioEnabled ? "Audio On" : "Audio Off"}
+        </button>
+      )}
+      {remoteClipboard && (
+        <button
+          type="button"
+          onClick={onCopyRemoteClipboard}
+          title="Copy latest Mac clipboard text to local clipboard"
+          className="rounded-full bg-neutral-800 px-2.5 py-1 font-medium hover:bg-neutral-700"
+        >
+          Copy Mac Clipboard
+        </button>
+      )}
       <button
         type="button"
         onClick={() => void toggleFullscreen()}

@@ -1,3 +1,8 @@
+import {
+  isRemoteCommandCode,
+  remapKeyboardCode,
+  type EffectiveModifierMode,
+} from "./keymap";
 import type { ClientInputEvent } from "./protocol";
 
 export interface NormalizedPoint {
@@ -20,24 +25,38 @@ export function normalizeClientPoint(
 
 export interface InputCaptureOptions {
   canvas: HTMLCanvasElement;
+  imeInput?: HTMLTextAreaElement | null;
   onEvent: (event: ClientInputEvent) => void;
   isPaused: () => boolean;
+  getModifierMode?: () => EffectiveModifierMode;
+  onBeforePaste?: () => Promise<void>;
+  onFocusSyncClipboard?: () => void;
 }
 
 /**
- * Framework-free DOM input listener for mouse, wheel, keyboard, IME composition, and blur reset.
+ * Framework-free DOM input listener for mouse, wheel, remapped keyboard, IME composition,
+ * paste-triggered clipboard sync, and blur/visibility modifier reset.
  */
 export class InputCaptureController {
   private readonly canvas: HTMLCanvasElement;
+  private readonly imeInput: HTMLTextAreaElement | null;
   private readonly onEvent: (event: ClientInputEvent) => void;
   private readonly isPaused: () => boolean;
+  private readonly getModifierMode: () => EffectiveModifierMode;
+  private readonly onBeforePaste?: () => Promise<void>;
+  private readonly onFocusSyncClipboard?: () => void;
+  private readonly activeRemappedKeys = new Map<string, string>();
   private composing = false;
   private attached = false;
 
   constructor(options: InputCaptureOptions) {
     this.canvas = options.canvas;
+    this.imeInput = options.imeInput ?? null;
     this.onEvent = options.onEvent;
     this.isPaused = options.isPaused;
+    this.getModifierMode = options.getModifierMode ?? (() => "passthrough");
+    this.onBeforePaste = options.onBeforePaste;
+    this.onFocusSyncClipboard = options.onFocusSyncClipboard;
   }
 
   attach(): void {
@@ -54,14 +73,16 @@ export class InputCaptureController {
     window.addEventListener("compositionstart", this.handleCompositionStart);
     window.addEventListener("compositionend", this.handleCompositionEnd);
     window.addEventListener("blur", this.handleBlur);
+    window.addEventListener("focus", this.handleFocus);
     document.addEventListener("visibilitychange", this.handleVisibilityChange);
+    this.focusInputTarget();
   }
 
   detach(): void {
     if (!this.attached) return;
     this.attached = false;
 
-    this.onEvent({ type: "release_all_modifiers" });
+    this.releaseAll();
     this.canvas.removeEventListener("pointermove", this.handlePointerMove);
     this.canvas.removeEventListener("pointerdown", this.handlePointerDown);
     this.canvas.removeEventListener("pointerup", this.handlePointerUp);
@@ -72,11 +93,38 @@ export class InputCaptureController {
     window.removeEventListener("compositionstart", this.handleCompositionStart);
     window.removeEventListener("compositionend", this.handleCompositionEnd);
     window.removeEventListener("blur", this.handleBlur);
+    window.removeEventListener("focus", this.handleFocus);
     document.removeEventListener("visibilitychange", this.handleVisibilityChange);
+  }
+
+  releaseAll(): void {
+    this.activeRemappedKeys.clear();
+    this.composing = false;
+    if (this.imeInput) {
+      this.imeInput.value = "";
+    }
+    this.onEvent({ type: "release_all_modifiers" });
+  }
+
+  focusInputTarget(): void {
+    if (this.imeInput) {
+      this.imeInput.focus({ preventScroll: true });
+    } else {
+      this.canvas.focus({ preventScroll: true });
+    }
   }
 
   private getPoint(e: PointerEvent): NormalizedPoint {
     return normalizeClientPoint(e.clientX, e.clientY, this.canvas.getBoundingClientRect());
+  }
+
+  private isRemoteCommandHeld(): boolean {
+    for (const mapped of this.activeRemappedKeys.values()) {
+      if (isRemoteCommandCode(mapped)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private handlePointerMove = (e: PointerEvent): void => {
@@ -88,7 +136,7 @@ export class InputCaptureController {
   private handlePointerDown = (e: PointerEvent): void => {
     if (this.isPaused()) return;
     e.preventDefault();
-    this.canvas.focus();
+    this.focusInputTarget();
     try {
       this.canvas.setPointerCapture(e.pointerId);
     } catch {
@@ -133,15 +181,40 @@ export class InputCaptureController {
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {
-    if (this.isPaused() || this.composing || e.isComposing) return;
+    if (this.isPaused()) return;
+    // Allow OS IME composition to run inside the hidden textarea without forwarding raw keys.
+    if (this.composing || e.isComposing || e.key === "Process" || e.keyCode === 229) {
+      return;
+    }
+
+    const mode = this.getModifierMode();
+    const mapped = remapKeyboardCode(e.code, mode);
     e.preventDefault();
-    this.onEvent({ type: "key", code: e.code, pressed: true });
+
+    // Sync browser clipboard to macOS immediately before forwarding Cmd+V.
+    if (!e.repeat && mapped === "KeyV" && this.isRemoteCommandHeld() && this.onBeforePaste) {
+      this.activeRemappedKeys.set(e.code, mapped);
+      void this.onBeforePaste().finally(() => {
+        this.onEvent({ type: "key", code: mapped, pressed: true });
+      });
+      return;
+    }
+
+    this.activeRemappedKeys.set(e.code, mapped);
+    this.onEvent({ type: "key", code: mapped, pressed: true });
   };
 
   private handleKeyUp = (e: KeyboardEvent): void => {
-    if (this.isPaused() || this.composing || e.isComposing) return;
+    if (this.isPaused()) return;
+    if (this.composing || e.isComposing || e.key === "Process" || e.keyCode === 229) {
+      return;
+    }
+
+    const mapped =
+      this.activeRemappedKeys.get(e.code) ?? remapKeyboardCode(e.code, this.getModifierMode());
+    this.activeRemappedKeys.delete(e.code);
     e.preventDefault();
-    this.onEvent({ type: "key", code: e.code, pressed: false });
+    this.onEvent({ type: "key", code: mapped, pressed: false });
   };
 
   private handleCompositionStart = (): void => {
@@ -150,6 +223,9 @@ export class InputCaptureController {
 
   private handleCompositionEnd = (e: CompositionEvent): void => {
     this.composing = false;
+    if (this.imeInput) {
+      this.imeInput.value = "";
+    }
     if (this.isPaused()) return;
     if (e.data) {
       this.onEvent({ type: "unicode_text", text: e.data });
@@ -157,12 +233,19 @@ export class InputCaptureController {
   };
 
   private handleBlur = (): void => {
-    this.onEvent({ type: "release_all_modifiers" });
+    this.releaseAll();
+  };
+
+  private handleFocus = (): void => {
+    if (!this.isPaused()) {
+      this.focusInputTarget();
+      this.onFocusSyncClipboard?.();
+    }
   };
 
   private handleVisibilityChange = (): void => {
     if (document.hidden) {
-      this.onEvent({ type: "release_all_modifiers" });
+      this.releaseAll();
     }
   };
 }

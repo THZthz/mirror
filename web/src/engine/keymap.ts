@@ -1,0 +1,73 @@
+export type ModifierMapSetting = "auto" | "passthrough" | "win_ctrl_to_cmd" | "win_alt_to_cmd";
+export type EffectiveModifierMode = "passthrough" | "win_ctrl_to_cmd" | "win_alt_to_cmd";
+
+interface NavigatorUAData {
+  platform?: string;
+}
+
+export function detectDefaultModifierMode(platformHint?: string): EffectiveModifierMode {
+  let platform = platformHint;
+  if (!platform && typeof navigator !== "undefined") {
+    const uaData = (navigator as Navigator & { userAgentData?: NavigatorUAData }).userAgentData;
+    platform = uaData?.platform || navigator.platform || navigator.userAgent || "";
+  }
+  const normalized = (platform ?? "").toLowerCase();
+  if (normalized.includes("mac")) {
+    return "passthrough";
+  }
+  return "win_ctrl_to_cmd";
+}
+
+export function resolveModifierMode(
+  setting: ModifierMapSetting,
+  platformHint?: string,
+): EffectiveModifierMode {
+  if (setting === "auto") {
+    return detectDefaultModifierMode(platformHint);
+  }
+  return setting;
+}
+
+/**
+ * Remaps browser `KeyboardEvent.code` modifier keys for Windows/Linux clients controlling macOS.
+ *
+ * - `win_ctrl_to_cmd`: Ctrl -> Cmd (Meta), Win/Super (Meta) -> Control, Alt -> Option
+ * - `win_alt_to_cmd`: Alt -> Cmd (Meta), Win/Super (Meta) -> Option (Alt), Ctrl -> Control
+ * - `passthrough`: 1:1 macOS mapping
+ */
+export function remapKeyboardCode(code: string, mode: EffectiveModifierMode): string {
+  if (mode === "passthrough") {
+    return code;
+  }
+  if (mode === "win_ctrl_to_cmd") {
+    switch (code) {
+      case "ControlLeft":
+        return "MetaLeft";
+      case "ControlRight":
+        return "MetaRight";
+      case "MetaLeft":
+        return "ControlLeft";
+      case "MetaRight":
+        return "ControlRight";
+      default:
+        return code;
+    }
+  }
+  // win_alt_to_cmd
+  switch (code) {
+    case "AltLeft":
+      return "MetaLeft";
+    case "AltRight":
+      return "MetaRight";
+    case "MetaLeft":
+      return "AltLeft";
+    case "MetaRight":
+      return "AltRight";
+    default:
+      return code;
+  }
+}
+
+export function isRemoteCommandCode(remappedCode: string): boolean {
+  return remappedCode === "MetaLeft" || remappedCode === "MetaRight";
+}
