@@ -3,9 +3,12 @@ import {
   resolveModifierMode,
   type CodecPreferenceWire,
   type ModifierMapSetting,
+  type RenderDiagnostics,
   type ResolutionScaleWire,
+  type ScalingMode,
+  type VideoCodecWire,
 } from "../engine";
-import { type QualityPreset, useMirrorStore } from "../store/useMirrorStore";
+import { type QualityPreset, type StreamStats, useMirrorStore } from "../store/useMirrorStore";
 
 const PRESETS: { value: QualityPreset; label: string; detail: string }[] = [
   { value: "low", label: "Low", detail: "4 / 8 Mbps" },
@@ -26,6 +29,20 @@ const CODECS: { value: CodecPreferenceWire; label: string }[] = [
   { value: "h264", label: "H.264" },
 ];
 
+const CAS_PRESETS: { value: number; label: string }[] = [
+  { value: 0, label: "Off" },
+  { value: 0.25, label: "25% Subtle" },
+  { value: 0.5, label: "50% Crisp" },
+  { value: 0.75, label: "75% Strong" },
+];
+
+const SCALING_MODES: { value: ScalingMode; label: string }[] = [
+  { value: "auto", label: "Auto" },
+  { value: "catmull-rom", label: "Catmull-Rom" },
+  { value: "lanczos2", label: "Lanczos2" },
+  { value: "bilinear", label: "Bilinear" },
+];
+
 const MODIFIER_MODES: { value: ModifierMapSetting; label: string; detail: string }[] = [
   { value: "auto", label: "Auto (OS-detected)", detail: "Remaps Ctrl->Cmd on Win/Linux" },
   { value: "passthrough", label: "macOS Pass-through", detail: "1:1 physical modifier keys" },
@@ -33,10 +50,59 @@ const MODIFIER_MODES: { value: ModifierMapSetting; label: string; detail: string
   { value: "win_alt_to_cmd", label: "Win/Linux: Alt -> Cmd", detail: "Alt=Cmd, Win=Opt, Ctrl=Ctrl" },
 ];
 
+function codecLabel(videoCodec: VideoCodecWire): string {
+  switch (videoCodec) {
+    case "hevc_422":
+      return "HEVC 4:2:2";
+    case "hevc_420":
+      return "HEVC";
+    default:
+      return "H.264";
+  }
+}
+
+function formatPipelineStatus(
+  diagnostics: RenderDiagnostics | null,
+  stats: StreamStats,
+): string {
+  const codec = codecLabel(stats.videoCodec);
+  if (!diagnostics) {
+    const dims = stats.width > 0 && stats.height > 0 ? `${stats.width}×${stats.height}` : "—";
+    return `Initializing renderer · ${codec} · ${dims}`;
+  }
+
+  const backend =
+    diagnostics.backend === "webgpu"
+      ? `WebGPU (${diagnostics.canvasFormat})`
+      : `Canvas2D (${diagnostics.canvasFormat})`;
+
+  const cs = diagnostics.frameColorSpace;
+  const colorSpaceText = cs
+    ? `${cs.primaries ?? "unknown"} / ${cs.transfer ?? "unknown"} / fullRange: ${
+        cs.fullRange === null ? "unknown" : String(cs.fullRange)
+      }`
+    : "colorSpace: pending";
+
+  const srcW = diagnostics.sourceSize.width || stats.width;
+  const srcH = diagnostics.sourceSize.height || stats.height;
+  const outW = diagnostics.outputPhysicalSize.width;
+  const outH = diagnostics.outputPhysicalSize.height;
+  const dimsText =
+    srcW > 0 && srcH > 0
+      ? outW > 0 && outH > 0
+        ? `${srcW}×${srcH} → ${outW}×${outH}`
+        : `${srcW}×${srcH}`
+      : "—";
+
+  return `${backend} · ${codec} · ${colorSpaceText} · ${dimsText}`;
+}
+
 interface SettingsDialogProps {
   onPresetSelect: (preset: QualityPreset) => void;
   onResolutionScaleSelect: (scale: ResolutionScaleWire) => void;
   onCodecPreferenceSelect: (pref: CodecPreferenceWire) => void;
+  onScalingModeChange: (mode: ScalingMode) => void;
+  onCasSharpnessChange: (sharpness: number) => void;
   onDisplaySelect: (displayId: number) => void;
   onModifierModeChange: (mode: ModifierMapSetting) => void;
   onToggleAudio: () => void;
@@ -48,6 +114,8 @@ export function SettingsDialog({
   onPresetSelect,
   onResolutionScaleSelect,
   onCodecPreferenceSelect,
+  onScalingModeChange,
+  onCasSharpnessChange,
   onDisplaySelect,
   onModifierModeChange,
   onToggleAudio,
@@ -62,6 +130,12 @@ export function SettingsDialog({
   const setResolutionScale = useMirrorStore((s) => s.setResolutionScale);
   const codecPreference = useMirrorStore((s) => s.codecPreference);
   const setCodecPreference = useMirrorStore((s) => s.setCodecPreference);
+  const scalingMode = useMirrorStore((s) => s.scalingMode);
+  const setScalingMode = useMirrorStore((s) => s.setScalingMode);
+  const casSharpness = useMirrorStore((s) => s.casSharpness);
+  const setCasSharpness = useMirrorStore((s) => s.setCasSharpness);
+  const renderDiagnostics = useMirrorStore((s) => s.renderDiagnostics);
+  const stats = useMirrorStore((s) => s.stats);
   const modifierMode = useMirrorStore((s) => s.modifierMode);
   const setModifierMode = useMirrorStore((s) => s.setModifierMode);
   const displays = useMirrorStore((s) => s.displays);
@@ -71,6 +145,9 @@ export function SettingsDialog({
   const remoteClipboard = useMirrorStore((s) => s.remoteClipboard);
 
   const effectiveMod = resolveModifierMode(modifierMode);
+  const isCanvas2DFallback = renderDiagnostics?.backend === "canvas2d";
+  const casPercent = Math.round(casSharpness * 100);
+  const pipelineStatusText = formatPipelineStatus(renderDiagnostics, stats);
 
   function handlePreset(next: QualityPreset) {
     setPreset(next);
@@ -87,6 +164,16 @@ export function SettingsDialog({
     onCodecPreferenceSelect(next);
   }
 
+  function handleScalingMode(next: ScalingMode) {
+    setScalingMode(next);
+    onScalingModeChange(next);
+  }
+
+  function handleCasSharpness(next: number) {
+    setCasSharpness(next);
+    onCasSharpnessChange(next);
+  }
+
   function handleModifier(next: ModifierMapSetting) {
     setModifierMode(next);
     onModifierModeChange(next);
@@ -99,8 +186,8 @@ export function SettingsDialog({
         <Dialog.Content className="fixed top-1/2 left-1/2 z-40 max-h-[85vh] w-full max-w-lg -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-2xl border border-neutral-800 bg-neutral-900 p-6 text-neutral-100 shadow-2xl">
           <Dialog.Title className="text-base font-semibold">Stream Settings</Dialog.Title>
           <Dialog.Description className="mt-1 text-xs text-neutral-400">
-            Configure bitrate, resolution scaling, codec negotiation, display, keyboard, audio, and
-            clipboard.
+            Configure bitrate, resolution scaling, codec negotiation, image enhancement, display,
+            keyboard, audio, and clipboard.
           </Dialog.Description>
 
           {/* Bitrate Preset */}
@@ -175,6 +262,96 @@ export function SettingsDialog({
                   </button>
                 );
               })}
+            </div>
+          </div>
+
+          {/* Image Enhancement */}
+          <div className="mt-4 border-t border-neutral-800 pt-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-medium text-neutral-300">Image Enhancement</h3>
+              {isCanvas2DFallback && (
+                <span className="rounded bg-neutral-800 px-1.5 py-0.5 text-[10px] font-medium text-neutral-400">
+                  Requires WebGPU
+                </span>
+              )}
+            </div>
+
+            {/* CAS Sharpness */}
+            <div className={`mt-2.5 ${isCanvas2DFallback ? "opacity-50" : ""}`}>
+              <div className="flex items-center justify-between text-[11px] text-neutral-400">
+                <label htmlFor="cas-sharpness-slider">CAS Sharpness</label>
+                <span className="font-mono tabular-nums text-neutral-300">{casPercent}%</span>
+              </div>
+              <input
+                id="cas-sharpness-slider"
+                type="range"
+                aria-label="CAS Sharpness"
+                min={0}
+                max={100}
+                step={5}
+                disabled={isCanvas2DFallback}
+                value={casPercent}
+                onChange={(e) => handleCasSharpness(Number(e.target.value) / 100)}
+                className="mt-1.5 h-1.5 w-full cursor-pointer accent-sky-500 disabled:cursor-not-allowed"
+              />
+              <div className="mt-2 grid grid-cols-4 gap-2">
+                {CAS_PRESETS.map((item) => {
+                  const active = Math.abs(casSharpness - item.value) < 0.001;
+                  return (
+                    <button
+                      key={item.value}
+                      type="button"
+                      disabled={isCanvas2DFallback}
+                      onClick={() => handleCasSharpness(item.value)}
+                      className={`rounded-lg border px-2 py-1.5 text-center text-[11px] font-medium transition ${
+                        active && !isCanvas2DFallback
+                          ? "border-sky-500 bg-sky-500/10 text-white"
+                          : isCanvas2DFallback
+                            ? "cursor-not-allowed border-neutral-900 bg-neutral-950/30 text-neutral-600"
+                            : "border-neutral-800 bg-neutral-950/60 text-neutral-300 hover:border-neutral-700"
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Scaling Filter */}
+            <div className={`mt-3 ${isCanvas2DFallback ? "opacity-50" : ""}`}>
+              <div className="text-[11px] text-neutral-400">Scaling Filter</div>
+              <div className="mt-1.5 grid grid-cols-4 gap-2">
+                {SCALING_MODES.map((item) => (
+                  <button
+                    key={item.value}
+                    type="button"
+                    disabled={isCanvas2DFallback}
+                    onClick={() => handleScalingMode(item.value)}
+                    className={`rounded-lg border px-2 py-1.5 text-center text-xs font-medium transition ${
+                      scalingMode === item.value && !isCanvas2DFallback
+                        ? "border-sky-500 bg-sky-500/10 text-white"
+                        : isCanvas2DFallback
+                          ? "cursor-not-allowed border-neutral-900 bg-neutral-950/30 text-neutral-600"
+                          : "border-neutral-800 bg-neutral-950/60 text-neutral-300 hover:border-neutral-700"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Pipeline Status */}
+            <div className="mt-3">
+              <div className="text-[11px] text-neutral-400">Pipeline Status</div>
+              <div
+                data-testid="pipeline-status"
+                title={pipelineStatusText}
+                className="mt-1 truncate rounded-lg border border-neutral-800 bg-neutral-950/70 px-3 py-1.5 font-mono text-[11px] text-neutral-300 tabular-nums"
+              >
+                {pipelineStatusText}
+              </div>
             </div>
           </div>
 

@@ -6,6 +6,7 @@ import {
   type ModifierMapSetting,
   type RenderDiagnostics,
   type ResolutionScaleWire,
+  type ScalingMode,
 } from "./engine";
 import { getReconnectSyncPreferences, type QualityPreset, useMirrorStore } from "./store/useMirrorStore";
 import { HudOverlay, type HostInputStatus } from "./ui/HudOverlay";
@@ -29,6 +30,7 @@ export function App() {
   const setDisplayList = useMirrorStore((s) => s.setDisplayList);
   const setRemoteClipboard = useMirrorStore((s) => s.setRemoteClipboard);
   const setCapabilities = useMirrorStore((s) => s.setCapabilities);
+  const setRenderDiagnostics = useMirrorStore((s) => s.setRenderDiagnostics);
   const updateStats = useMirrorStore((s) => s.updateStats);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -86,10 +88,15 @@ export function App() {
       return;
     }
 
+    const initialState = useMirrorStore.getState();
     const client = new MirrorClient({
       canvas,
       imeInput: imeInputRef.current,
-      initialCodecPreference: useMirrorStore.getState().codecPreference,
+      initialCodecPreference: initialState.codecPreference,
+      initialRendererOptions: {
+        scalingMode: initialState.scalingMode,
+        casSharpness: initialState.casSharpness,
+      },
       isInputPaused: () => useMirrorStore.getState().settingsOpen,
       getModifierMode: () => resolveModifierMode(useMirrorStore.getState().modifierMode),
       onConnected: () => {
@@ -109,6 +116,7 @@ export function App() {
       },
       onDisconnected: (reason) => {
         setAudioEnabled(false);
+        setRenderDiagnostics(null);
         setLastError(`Session ended: ${reason}`);
         setStatus("disconnected");
       },
@@ -130,6 +138,9 @@ export function App() {
           hevc422: caps.hevc422,
           opusAudio: caps.opusAudio,
         });
+      },
+      onRenderDiagnostics: (diagnostics) => {
+        setRenderDiagnostics(diagnostics);
       },
       onCanvasFallbackRequired: () => {
         setCanvasKey((k) => k + 1);
@@ -157,6 +168,7 @@ export function App() {
       }
       client.disconnect();
       clientRef.current = null;
+      setRenderDiagnostics(null);
     };
   }, [
     sessionActive,
@@ -165,6 +177,7 @@ export function App() {
     setDisplayList,
     setLastError,
     setRemoteClipboard,
+    setRenderDiagnostics,
     setStatus,
     updateStats,
   ]);
@@ -185,10 +198,11 @@ export function App() {
     clientRef.current?.disconnect();
     clientRef.current = null;
     setAudioEnabled(false);
+    setRenderDiagnostics(null);
     void fetch("/api/logout", { method: "POST", credentials: "same-origin" });
     setLastError(null);
     setStatus("disconnected");
-  }, [setAudioEnabled, setLastError, setStatus]);
+  }, [setAudioEnabled, setLastError, setRenderDiagnostics, setStatus]);
 
   const handlePresetSelect = useCallback((preset: QualityPreset) => {
     clientRef.current?.setQualityPreset(preset);
@@ -208,6 +222,14 @@ export function App() {
 
   const handleModifierModeChange = useCallback((_mode: ModifierMapSetting) => {
     clientRef.current?.releaseAllModifiers();
+  }, []);
+
+  const handleScalingModeChange = useCallback((scalingMode: ScalingMode) => {
+    clientRef.current?.setRendererOptions({ scalingMode });
+  }, []);
+
+  const handleCasSharpnessChange = useCallback((casSharpness: number) => {
+    clientRef.current?.setRendererOptions({ casSharpness });
   }, []);
 
   const handleToggleAudio = useCallback(async () => {
@@ -264,6 +286,8 @@ export function App() {
         onPresetSelect={handlePresetSelect}
         onResolutionScaleSelect={handleResolutionScaleSelect}
         onCodecPreferenceSelect={handleCodecPreferenceSelect}
+        onScalingModeChange={handleScalingModeChange}
+        onCasSharpnessChange={handleCasSharpnessChange}
         onDisplaySelect={handleDisplaySelect}
         onModifierModeChange={handleModifierModeChange}
         onToggleAudio={() => void handleToggleAudio()}

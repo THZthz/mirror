@@ -63,6 +63,7 @@ export function HudOverlay({
 }: HudOverlayProps) {
   const status = useMirrorStore((s) => s.status);
   const stats = useMirrorStore((s) => s.stats);
+  const renderDiagnostics = useMirrorStore((s) => s.renderDiagnostics);
   const fullscreen = useMirrorStore((s) => s.fullscreen);
   const keyboardLocked = useMirrorStore((s) => s.keyboardLocked);
   const audioEnabled = useMirrorStore((s) => s.audioEnabled);
@@ -204,6 +205,7 @@ export function HudOverlay({
     pinned || status !== "connected" || hostInputStatus?.post_event_access === false;
   const isExpanded = expanded || forceExpanded;
 
+  const isWebGpu = renderDiagnostics?.backend === "webgpu";
   const resolution =
     stats.width > 0 && stats.height > 0 ? `${stats.width}x${stats.height}` : status;
   const mbps = (stats.bitrateKbps / 1000).toFixed(1);
@@ -259,8 +261,14 @@ export function HudOverlay({
             className="font-mono tracking-tight whitespace-nowrap text-neutral-300/90 tabular-nums"
             title={`Bitrate: ${mbps} / ${targetMbps} Mbps`}
           >
-            {resolution} · {codecLabel(stats.videoCodec)} · {stats.fps}fps · {mbps}M ·{" "}
-            {stats.rttMs}ms
+            {resolution} · {codecLabel(stats.videoCodec)}
+            {isWebGpu && (
+              <>
+                {" "}
+                · <span className="text-sky-300/90">GPU</span>
+              </>
+            )}{" "}
+            · {stats.fps}fps · {mbps}M · {stats.rttMs}ms
           </span>
 
           {hostInputStatus && (
