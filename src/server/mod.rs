@@ -160,6 +160,7 @@ impl SessionBackend for SyntheticSessionBackend {
 }
 
 struct ActiveSession {
+    id: u64,
     cancel_tx: watch::Sender<bool>,
     done_rx: watch::Receiver<bool>,
 }
@@ -169,6 +170,7 @@ pub struct AppState {
     pub auth: AuthManager,
     pub backend: Arc<dyn SessionBackend>,
     active_session: Mutex<Option<ActiveSession>>,
+    next_session_id: std::sync::atomic::AtomicU64,
 }
 
 impl AppState {
@@ -179,21 +181,24 @@ impl AppState {
             auth,
             backend,
             active_session: Mutex::new(None),
+            next_session_id: std::sync::atomic::AtomicU64::new(1),
         })
     }
 
-    /// Preempts any currently active streaming session, waiting briefly for clean teardown
-    /// before registering the new session.
-    async fn register_session(&self) -> (watch::Receiver<bool>, watch::Sender<bool>) {
-        let previous = {
-            let mut guard = self.active_session.lock().await;
-            guard.take()
-        };
+    /// Preempts any currently active streaming session, holding the session lock across the
+    /// entire preempt-wait-register sequence so concurrent connectors cannot overlap.
+    async fn register_session(&self) -> (u64, watch::Receiver<bool>, watch::Sender<bool>) {
+        let mut guard = self.active_session.lock().await;
 
-        if let Some(mut prev) = previous {
-            info!("preempting existing active streaming session");
-            let _ = prev.cancel_tx.send(true);
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        if let Some(mut prev) = guard.take() {
+            let wait_start = std::time::Instant::now();
+            let cancel_sent = prev.cancel_tx.send(true).is_ok();
+            info!(
+                prev_session_id = prev.id,
+                cancel_sent,
+                "preempting existing active streaming session"
+            );
+            let wait_result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 while !*prev.done_rx.borrow() {
                     if prev.done_rx.changed().await.is_err() {
                         break;
@@ -201,13 +206,33 @@ impl AppState {
                 }
             })
             .await;
+            let waited_ms = wait_start.elapsed().as_millis() as u64;
+            match wait_result {
+                Ok(()) => info!(
+                    prev_session_id = prev.id,
+                    waited_ms,
+                    "previous streaming session stopped before replacement"
+                ),
+                Err(_) => warn!(
+                    prev_session_id = prev.id,
+                    waited_ms,
+                    "timed out waiting for previous streaming session to stop; proceeding with replacement"
+                ),
+            }
         }
 
+        let session_id = self
+            .next_session_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
-        let mut guard = self.active_session.lock().await;
-        *guard = Some(ActiveSession { cancel_tx, done_rx });
-        (cancel_rx, done_tx)
+        *guard = Some(ActiveSession {
+            id: session_id,
+            cancel_tx,
+            done_rx,
+        });
+        info!(session_id, "registered active streaming session");
+        (session_id, cancel_rx, done_tx)
     }
 }
 
@@ -373,7 +398,7 @@ async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Respons
 
     let state_for_session = Arc::clone(&state);
     ws.on_upgrade(move |socket| async move {
-        let (cancel_rx, done_tx) = state_for_session.register_session().await;
+        let (session_id, cancel_rx, done_tx) = state_for_session.register_session().await;
 
         let capture = match state_for_session
             .backend
@@ -399,6 +424,7 @@ async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Respons
         };
 
         run_wss_session(socket, capture, input, clipboard, params, cancel_rx).await;
+        info!(session_id, "streaming session disconnected");
         let _ = done_tx.send(true);
     })
 }
@@ -725,5 +751,39 @@ mod tests {
         let body = authed.into_body().collect().await.unwrap().to_bytes();
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains(r#""code":"KeyA""#));
+    }
+
+    #[tokio::test]
+    async fn register_session_serializes_concurrent_preemption() {
+        let backend = Arc::new(SyntheticSessionBackend::new(640, 360));
+        let state = AppState::new(test_config(), backend);
+
+        let (id1, mut cancel1, done1) = state.register_session().await;
+        assert_eq!(id1, 1);
+
+        let s2 = Arc::clone(&state);
+        let s3 = Arc::clone(&state);
+        let h2 = tokio::spawn(async move { s2.register_session().await });
+        let h3 = tokio::spawn(async move { s3.register_session().await });
+
+        // First session receives cancel before either waiter can replace it.
+        cancel1.changed().await.unwrap();
+        assert!(*cancel1.borrow());
+        let _ = done1.send(true);
+
+        let (id2, mut cancel2, done2) = h2.await.unwrap();
+        // Release the second session promptly if the third task is preempting it.
+        let (id3, cancel3, done3) = tokio::join!(async {
+            if !*cancel2.borrow() {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(200), cancel2.changed()).await;
+            }
+            let _ = done2.send(true);
+            h3.await.unwrap()
+        }).0;
+
+        assert_ne!(id2, id3);
+        assert!(id2 >= 2 && id3 >= 2);
+        drop(cancel3);
+        let _ = done3.send(true);
     }
 }

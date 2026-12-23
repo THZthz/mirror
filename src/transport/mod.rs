@@ -860,7 +860,17 @@ fn run_capture_encode_loop(
                     input.set_display(geometry.display_id);
                 }
                 Err(err) => {
-                    warn!(error = %err, "capture reconfigure failed; keeping current stream");
+                    warn!(
+                        error = %err,
+                        display_id = selected_display_id,
+                        scale = ?resolution_scale,
+                        desired_codec = ?desired_codec,
+                        audio_enabled,
+                        "capture reconfigure failed; skipping encoder rebuild and keeping current StreamInfo"
+                    );
+                    desired_codec = encoder.codec();
+                    selected_display_id = geometry.display_id;
+                    continue;
                 }
             }
 

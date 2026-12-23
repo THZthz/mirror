@@ -386,6 +386,41 @@ pub struct ScreenCaptureKitSource {
 unsafe impl Send for ScreenCaptureKitSource {}
 
 impl ScreenCaptureKitSource {
+    fn try_restore_previous_stream(&mut self, cause: &CaptureError) {
+        warn!(
+            error = %cause,
+            display_id = self.geometry.display_id,
+            width = self.geometry.pixel_width,
+            height = self.geometry.pixel_height,
+            high_chroma_10bit = self.high_chroma_10bit,
+            capture_audio = self.capture_audio,
+            "capture reconfigure failed; attempting to restore previous ScreenCaptureKit stream"
+        );
+        match start_sc_stream(
+            self.geometry.display_id,
+            self.geometry,
+            self.fps,
+            self.hidpi,
+            self.high_chroma_10bit,
+            self.capture_audio,
+            self.started_at,
+        ) {
+            Ok(restored) => {
+                self.active = restored;
+                info!(
+                    display_id = self.geometry.display_id,
+                    "restored previous ScreenCaptureKit stream after reconfigure error"
+                );
+            }
+            Err(restore_err) => {
+                warn!(
+                    error = %restore_err,
+                    "failed to restore previous ScreenCaptureKit stream; capture remains stopped"
+                );
+            }
+        }
+    }
+
     pub fn start(fps: u32, hidpi: bool) -> Result<Self, CaptureError> {
         let wake_guard = DisplayWakeGuard::acquire("Mirror remote desktop streaming session");
         let started_at = Instant::now();
@@ -632,6 +667,16 @@ impl CaptureSource for ScreenCaptureKitSource {
             return Ok(self.geometry);
         }
 
+        info!(
+            display_id = next_display,
+            width = next_geometry.pixel_width,
+            height = next_geometry.pixel_height,
+            scale = ?req.scale,
+            high_chroma_10bit = req.high_chroma_10bit,
+            capture_audio = req.capture_audio,
+            "reconfiguring ScreenCaptureKit stream"
+        );
+
         // Fall back to 8-bit 4:2:0 capture if 10-bit 4:2:2 stream creation is rejected.
         let mut effective_high_chroma = req.high_chroma_10bit;
         self.active.stop();
@@ -651,7 +696,7 @@ impl CaptureSource for ScreenCaptureKitSource {
                     "10-bit 4:2:2 capture unsupported on this display; falling back to 8-bit 4:2:0"
                 );
                 effective_high_chroma = false;
-                start_sc_stream(
+                match start_sc_stream(
                     next_display,
                     next_geometry,
                     self.fps,
@@ -659,9 +704,18 @@ impl CaptureSource for ScreenCaptureKitSource {
                     false,
                     req.capture_audio,
                     self.started_at,
-                )?
+                ) {
+                    Ok(s) => s,
+                    Err(fallback_err) => {
+                        self.try_restore_previous_stream(&fallback_err);
+                        return Err(fallback_err);
+                    }
+                }
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                self.try_restore_previous_stream(&err);
+                return Err(err);
+            }
         };
 
         self.active = next_stream;
@@ -698,6 +752,10 @@ impl CaptureSource for ScreenCaptureKitSource {
 
         if let Some(err) = guard.stopped_error.take() {
             return Err(CaptureError::StreamFailed(err));
+        }
+
+        if guard.closed && guard.latest.is_none() {
+            return Err(CaptureError::StreamFailed("capture stream is closed".into()));
         }
 
         if let Some(pending) = guard.latest.take() {
