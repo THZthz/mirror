@@ -793,4 +793,107 @@ describe("WebGPU renderer filter selection, init gating, and lossless canvas reb
 
     client.disconnect();
   });
+
+  it("re-renders locally on CAS sharpness changes without requesting a keyframe, and requests one only on WebGPU scalingMode change", async () => {
+    vi.useFakeTimers();
+    const sockets: FakeSocket[] = [];
+    class FakeSocket {
+      static OPEN = 1;
+      static CONNECTING = 0;
+      readyState = FakeSocket.CONNECTING;
+      binaryType = "arraybuffer";
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: ArrayBuffer }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: ((event: { code: number; reason: string; wasClean: boolean }) => void) | null = null;
+      send = vi.fn();
+      close = vi.fn();
+      constructor(public url: string) {
+        sockets.push(this);
+      }
+      open(): void {
+        this.readyState = FakeSocket.OPEN;
+        this.onopen?.();
+      }
+    }
+
+    const fakeWindow = {
+      location: { protocol: "https:", host: "127.0.0.1:8443" },
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      setInterval: globalThis.setInterval.bind(globalThis),
+      clearInterval: globalThis.clearInterval.bind(globalThis),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    const fakeDocument = {
+      hidden: false,
+      hasFocus: () => false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    vi.stubGlobal("window", fakeWindow);
+    vi.stubGlobal("document", fakeDocument);
+    vi.stubGlobal("WebSocket", FakeSocket);
+
+    vi.spyOn(WebGpuVideoRenderer, "isSupported").mockReturnValue(true);
+    vi.spyOn(WebGpuVideoRenderer.prototype, "init").mockResolvedValue(undefined);
+    const rerenderSpy = vi
+      .spyOn(WebGpuVideoRenderer.prototype, "rerenderLastFrame")
+      .mockReturnValue(true);
+    vi.spyOn(MirrorVideoDecoder, "probeVideoCapabilities").mockResolvedValue({
+      h264: true,
+      hevc420: true,
+      hevc422: true,
+    });
+    vi.spyOn(MirrorAudioPlayer, "probeOpusSupport").mockResolvedValue(true);
+
+    const canvas = {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      focus: vi.fn(),
+      setPointerCapture: vi.fn(),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+      getContext: () => null,
+    } as unknown as HTMLCanvasElement;
+
+    const client = new MirrorClient({
+      canvas,
+      wsUrl: "wss://127.0.0.1:8443/ws",
+      isInputPaused: () => false,
+    });
+    client.connect();
+    const ws = sockets[0];
+    ws.open();
+    await vi.advanceTimersByTimeAsync(0);
+
+    ws.send.mockClear();
+    rerenderSpy.mockClear();
+
+    // Adjusting CAS sharpness re-renders locally with zero network keyframe requests.
+    client.setRendererOptions({ casSharpness: 0.5 });
+    client.setRendererOptions({ casSharpness: 0.75 });
+    expect(rerenderSpy).toHaveBeenCalledTimes(2);
+    const casSentTypes = ws.send.mock.calls.map(([arg]) =>
+      arg instanceof ArrayBuffer ? new DataView(arg).getUint8(1) : -1,
+    );
+    expect(casSentTypes).not.toContain(MessageType.KeyFrameRequest);
+
+    // Changing scalingMode on WebGPU requests a keyframe so Pass 1 re-runs on a still desktop.
+    client.setRendererOptions({ scalingMode: "lanczos2" });
+    const scaleSentTypes = ws.send.mock.calls.map(([arg]) =>
+      arg instanceof ArrayBuffer ? new DataView(arg).getUint8(1) : -1,
+    );
+    expect(scaleSentTypes).toContain(MessageType.KeyFrameRequest);
+
+    // Setting the same scalingMode again does not send another keyframe request.
+    ws.send.mockClear();
+    client.setRendererOptions({ scalingMode: "lanczos2" });
+    const repeatSentTypes = ws.send.mock.calls.map(([arg]) =>
+      arg instanceof ArrayBuffer ? new DataView(arg).getUint8(1) : -1,
+    );
+    expect(repeatSentTypes).not.toContain(MessageType.KeyFrameRequest);
+
+    client.disconnect();
+  });
 });

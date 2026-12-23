@@ -374,7 +374,10 @@ export class MirrorClient {
   }
 
   setRendererOptions(opts: Partial<RendererOptions>): void {
+    const prevScalingMode = this.rendererOptions.scalingMode;
+    let scalingModeChanged = false;
     if (opts.scalingMode !== undefined) {
+      scalingModeChanged = opts.scalingMode !== prevScalingMode;
       this.rendererOptions.scalingMode = opts.scalingMode;
     }
     if (opts.casSharpness !== undefined && Number.isFinite(opts.casSharpness)) {
@@ -383,6 +386,20 @@ export class MirrorClient {
     this.renderer.setOptions(this.rendererOptions);
     this.renderer.rerenderLastFrame();
     this.emitDiagnosticsIfChanged();
+
+    // Changing scalingMode affects Pass 1 (resampling from a decoded VideoFrame), whereas
+    // casSharpness re-runs Pass 2 locally via rerenderLastFrame(). Request a keyframe only
+    // when scalingMode changes on an active WebGPU renderer so still desktops update promptly.
+    if (
+      scalingModeChanged &&
+      this.renderer.backend === "webgpu" &&
+      this.rendererReady &&
+      !this.closed &&
+      this.ws &&
+      this.ws.readyState === WebSocket.OPEN
+    ) {
+      this.requestKeyframe();
+    }
   }
 
   rerenderLastFrame(): boolean {
