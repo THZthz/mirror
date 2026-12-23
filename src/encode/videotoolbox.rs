@@ -29,7 +29,7 @@ use objc2_video_toolbox::{
     kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
     kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::{EncodeError, EncodedFrame, EncoderConfig, VideoCodec, VideoEncoder};
 use crate::capture::{CapturedFrame, FrameBuffer};
@@ -43,6 +43,13 @@ struct CallbackState {
 }
 
 /// Real-time Apple VideoToolbox (`VTCompressionSession`) encoder emitting Annex-B H.264 or HEVC frames.
+/// Maximum GOP length (seconds) on reliable TCP/WSS where DropUntilIdrController handles recovery.
+const MAX_KEYFRAME_INTERVAL_SECS: u32 = 30;
+
+fn max_keyframe_interval_frames(fps: u32) -> i32 {
+    fps.max(1).saturating_mul(MAX_KEYFRAME_INTERVAL_SECS) as i32
+}
+
 pub struct VideoToolboxEncoder {
     session: CFRetained<VTCompressionSession>,
     callback_state: *mut CallbackState,
@@ -124,11 +131,14 @@ impl VideoToolboxEncoder {
             return Err(EncodeError::VideoToolbox(prep_status));
         }
 
-        debug!(
+        let max_keyframe_interval_frames = max_keyframe_interval_frames(config.fps);
+        info!(
             codec = ?config.codec,
             width = config.width,
             height = config.height,
             fps = config.fps,
+            max_keyframe_interval_frames,
+            max_keyframe_interval_secs = MAX_KEYFRAME_INTERVAL_SECS,
             bitrate_kbps = config.bitrate_kbps,
             max_bitrate_kbps = config.max_bitrate_kbps,
             allow_software_fallback = config.allow_software_fallback,
@@ -159,7 +169,7 @@ impl VideoToolboxEncoder {
             )?;
             self.set_property(
                 kVTCompressionPropertyKey_MaxKeyFrameInterval,
-                &CFNumber::new_i32((self.config.fps.max(1) * 4) as i32),
+                &CFNumber::new_i32(max_keyframe_interval_frames(self.config.fps)),
             )?;
             // Limit frame buffering inside the encoder for low latency; ignore if unsupported on SW fallback.
             if let Err(err) = self.set_property(
@@ -864,5 +874,12 @@ mod tests {
             parse_hevc_sps_codec_string(&sps).as_deref(),
             Some("hvc1.1.6.L120.90")
         );
+    }
+
+    #[test]
+    fn max_keyframe_interval_is_thirty_seconds() {
+        assert_eq!(max_keyframe_interval_frames(60), 1_800);
+        assert_eq!(max_keyframe_interval_frames(30), 900);
+        assert_eq!(max_keyframe_interval_frames(0), 30);
     }
 }
