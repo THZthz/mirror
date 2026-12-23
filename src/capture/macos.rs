@@ -39,7 +39,13 @@ use super::{
 use crate::config::ResolutionScale;
 
 /// Debounce after the last live screen update before emitting a still-frame quality refresh.
-const STILL_REFRESH_DELAY: Duration = Duration::from_millis(250);
+const STILL_REFRESH_DELAY: Duration = Duration::from_millis(600);
+/// Minimum cooldown between still-frame forced IDRs to avoid HiDPI IDR spikes during typing/scrolling.
+const STILL_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
+
+fn allow_still_refresh_idr(last_idr_at: Option<Instant>, now: Instant, cooldown: Duration) -> bool {
+    last_idr_at.is_none_or(|prev| now.saturating_duration_since(prev) >= cooldown)
+}
 const AUDIO_SAMPLE_RATE: u32 = 48_000;
 const AUDIO_CHANNELS: u8 = 2;
 const MAX_PENDING_AUDIO_CHUNKS: usize = 32;
@@ -420,6 +426,7 @@ pub struct ScreenCaptureKitSource {
     last_sent_buffer: Option<SendPixelBuffer>,
     last_motion_at: Option<Instant>,
     still_refresh_pending: bool,
+    last_still_refresh_at: Option<Instant>,
 }
 
 // SAFETY: SCStream and DispatchQueue handles are managed exclusively by this struct on the
@@ -485,6 +492,7 @@ impl ScreenCaptureKitSource {
             last_sent_buffer: None,
             last_motion_at: None,
             still_refresh_pending: false,
+            last_still_refresh_at: None,
         })
     }
 }
@@ -824,15 +832,38 @@ impl CaptureSource for ScreenCaptureKitSource {
         {
             self.still_refresh_pending = false;
             if let Some(buf) = self.last_sent_buffer.clone() {
+                let now = Instant::now();
+                let force_idr =
+                    allow_still_refresh_idr(self.last_still_refresh_at, now, STILL_REFRESH_COOLDOWN);
+                if force_idr {
+                    self.last_still_refresh_at = Some(now);
+                    debug!(
+                        seq = self.seq,
+                        delay_ms = STILL_REFRESH_DELAY.as_millis() as u64,
+                        cooldown_ms = STILL_REFRESH_COOLDOWN.as_millis() as u64,
+                        "emitting still-frame quality refresh (forced IDR)"
+                    );
+                } else {
+                    let elapsed = self
+                        .last_still_refresh_at
+                        .map(|t| now.saturating_duration_since(t))
+                        .unwrap_or_default();
+                    let remaining_ms =
+                        STILL_REFRESH_COOLDOWN.saturating_sub(elapsed).as_millis() as u64;
+                    debug!(
+                        seq = self.seq,
+                        remaining_ms,
+                        "emitting still-frame refresh as P-frame (forced IDR in cooldown)"
+                    );
+                }
                 let seq = self.seq;
                 self.seq += 1;
-                debug!(seq, "emitting still-frame quality refresh");
                 return Ok(Some(CapturedFrame {
                     seq,
                     timestamp_us: self.started_at.elapsed().as_micros() as u64,
                     width: self.geometry.pixel_width,
                     height: self.geometry.pixel_height,
-                    still_refresh: true,
+                    still_refresh: force_idr,
                     buffer: FrameBuffer::PixelBuffer(buf),
                 }));
             }
@@ -890,6 +921,27 @@ mod tests {
         assert!(matches!(
             classify_sc_start_error(-3802, "screen recording stream stopped unexpectedly".into()),
             CaptureError::StreamFailed(_)
+        ));
+    }
+
+    #[test]
+    fn still_refresh_idr_cooldown_throttles_bursts() {
+        let t0 = Instant::now();
+        assert!(allow_still_refresh_idr(None, t0, STILL_REFRESH_COOLDOWN));
+        assert!(!allow_still_refresh_idr(
+            Some(t0),
+            t0 + Duration::from_millis(4_999),
+            STILL_REFRESH_COOLDOWN
+        ));
+        assert!(allow_still_refresh_idr(
+            Some(t0),
+            t0 + STILL_REFRESH_COOLDOWN,
+            STILL_REFRESH_COOLDOWN
+        ));
+        assert!(allow_still_refresh_idr(
+            Some(t0),
+            t0 + STILL_REFRESH_COOLDOWN + Duration::from_secs(2),
+            STILL_REFRESH_COOLDOWN
         ));
     }
 }
