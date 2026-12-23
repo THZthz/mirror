@@ -1,0 +1,7 @@
+# Input troubleshooting
+
+Mirror's authenticated HUD and `GET /api/input-status` report the host input injector's aggregate counters and whether CoreGraphics permits event posting. A successful injector return is not proof that macOS delivered the event to its foreground application. Screen capture is independent: the fresh-frame count excludes deliberate still-frame refreshes, and the age of the last fresh frame can legitimately grow on a still desktop. The endpoint does not expose keystrokes, pointer coordinates, or clipboard contents.
+
+If input permission is denied, verify that the installed `/Applications/Mirror.app` is signed with the intended stable application identity and grant that app the required accessibility/event-posting permission in System Settings > Privacy & Security. On macOS 27.3, Apple calls the relevant permission for non-assistive apps System & App Protection Override ([Apple guidance](https://support.apple.com/en-us/149699)). The system may require an interactive administrator confirmation. Do not grant unrelated permissions or disable the OS screen lock or security protections to work around missing consent. Reconnect after granting the permission; Mirror rechecks permission as it processes input.
+
+The built-in synthetic browser test verifies the input path without posting real macOS events. It does not establish that the host process has event-post permission. Actual use requires the permission to be approved on that Mac, and system-protected screens can restrict capture and input independently.

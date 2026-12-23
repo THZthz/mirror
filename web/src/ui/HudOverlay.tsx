@@ -1,7 +1,16 @@
 import { useEffect } from "react";
 import { useMirrorStore } from "../store/useMirrorStore";
 
+export interface HostInputStatus {
+  post_event_access: boolean | null;
+  attempted: number;
+  injector_ok: number;
+  injector_errors: number;
+  capture: { fresh_frames: number; last_fresh_age_ms: number | null } | null;
+}
+
 interface HudOverlayProps {
+  hostInputStatus: HostInputStatus | null;
   onDisconnect: () => void;
   onToggleAudio: () => void;
   onCopyRemoteClipboard: () => void;
@@ -26,6 +35,7 @@ function codecLabel(videoCodec: "h264" | "hevc_420" | "hevc_422"): string {
 }
 
 export function HudOverlay({
+  hostInputStatus,
   onDisconnect,
   onToggleAudio,
   onCopyRemoteClipboard,
@@ -88,6 +98,20 @@ export function HudOverlay({
         {" · "}
         {stats.rttMs} ms
       </span>
+      {hostInputStatus && (
+        <span
+          data-testid="host-input-status"
+          className={hostInputStatus.post_event_access === false ? "text-rose-300" : "text-neutral-400"}
+          title="Counts describe the host injector, not delivery to the foreground app. A still screen may have no new frames."
+        >
+          {hostInputStatus.post_event_access === false
+            ? "Input permission denied on Mac"
+            : `Input ${hostInputStatus.injector_ok}/${hostInputStatus.attempted}`}
+          {hostInputStatus.capture?.last_fresh_age_ms !== null && hostInputStatus.capture?.last_fresh_age_ms !== undefined && hostInputStatus.capture.last_fresh_age_ms >= 5000
+            ? ` · no fresh frame for ${Math.floor(hostInputStatus.capture.last_fresh_age_ms / 1000)}s`
+            : ""}
+        </span>
+      )}
       {keyboardLocked && (
         <span
           title="Keyboard Lock active — hold Escape to exit fullscreen"

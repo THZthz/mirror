@@ -230,6 +230,16 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
         hasKeyUp: true,
       });
 
+    // The authenticated diagnostic shows injector success without claiming OS delivery.
+    await expect.poll(async () => {
+      const response = await page.request.get("/api/input-status");
+      expect(response.ok()).toBeTruthy();
+      const status = await response.json();
+      return status.post_event_access === true && status.attempted >= 6 &&
+        status.injector_errors === 0 && status.injector_ok === status.attempted &&
+        status.capture?.fresh_frames >= 5;
+    }).toBe(true);
+    await expect(page.getByTestId("host-input-status")).toContainText(/Input \d+\/\d+/);
     const finalMetrics = await readFrameLeakMetrics(page);
     expect(finalMetrics.openFrames).toBe(0);
   });

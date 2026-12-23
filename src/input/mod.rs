@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -8,6 +11,8 @@ pub mod macos;
 
 #[derive(Debug, Error)]
 pub enum InputError {
+    #[error("macOS has not granted permission to post keyboard and mouse events")]
+    PermissionDenied,
     #[error("accessibility permission denied or CGEvent failed: {0}")]
     InjectionFailed(String),
 }
@@ -62,6 +67,64 @@ pub enum InputEvent {
 pub trait InputInjector: Send + Sync {
     fn inject(&self, event: InputEvent) -> Result<(), InputError>;
     fn set_display(&self, _display_id: u32) {}
+    /// Whether the platform permits event posting; this is not delivery confirmation.
+    fn post_event_access(&self) -> Option<bool> {
+        None
+    }
+}
+
+/// Aggregate, host-local diagnostics. Never retain keystrokes, coordinates or clipboard data.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct InputStatus {
+    pub post_event_access: Option<bool>,
+    pub attempted: u64,
+    pub injector_ok: u64,
+    pub injector_errors: u64,
+}
+
+pub struct ObservedInputInjector {
+    inner: Arc<dyn InputInjector>,
+    attempted: AtomicU64,
+    injector_ok: AtomicU64,
+    injector_errors: AtomicU64,
+}
+
+impl ObservedInputInjector {
+    pub fn new(inner: Arc<dyn InputInjector>) -> Self {
+        Self {
+            inner,
+            attempted: AtomicU64::new(0),
+            injector_ok: AtomicU64::new(0),
+            injector_errors: AtomicU64::new(0),
+        }
+    }
+    pub fn status(&self) -> InputStatus {
+        InputStatus {
+            post_event_access: self.inner.post_event_access(),
+            attempted: self.attempted.load(Ordering::Relaxed),
+            injector_ok: self.injector_ok.load(Ordering::Relaxed),
+            injector_errors: self.injector_errors.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl InputInjector for ObservedInputInjector {
+    fn inject(&self, event: InputEvent) -> Result<(), InputError> {
+        self.attempted.fetch_add(1, Ordering::Relaxed);
+        let result = self.inner.inject(event);
+        if result.is_ok() {
+            self.injector_ok.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.injector_errors.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+    fn set_display(&self, display_id: u32) {
+        self.inner.set_display(display_id);
+    }
+    fn post_event_access(&self) -> Option<bool> {
+        self.inner.post_event_access()
+    }
 }
 
 /// Test double used in unit and browser E2E tests without requiring macOS Accessibility TCC.
@@ -83,6 +146,9 @@ impl RecordingInputSink {
 }
 
 impl InputInjector for RecordingInputSink {
+    fn post_event_access(&self) -> Option<bool> {
+        Some(true)
+    }
     fn inject(&self, event: InputEvent) -> Result<(), InputError> {
         self.events.lock().expect("poisoned lock").push(event);
         Ok(())
@@ -97,6 +163,52 @@ impl InputInjector for RecordingInputSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observed_input_reports_acceptance_and_denial_not_raw_events() {
+        struct Denied;
+        impl InputInjector for Denied {
+            fn inject(&self, _: InputEvent) -> Result<(), InputError> {
+                Err(InputError::PermissionDenied)
+            }
+            fn post_event_access(&self) -> Option<bool> {
+                Some(false)
+            }
+        }
+        let denied = ObservedInputInjector::new(Arc::new(Denied));
+        let event = InputEvent::Key {
+            code: "KeyA".into(),
+            pressed: true,
+        };
+        assert!(matches!(
+            denied.inject(event.clone()),
+            Err(InputError::PermissionDenied)
+        ));
+        let status = denied.status();
+        assert_eq!(
+            (
+                status.post_event_access,
+                status.attempted,
+                status.injector_ok,
+                status.injector_errors
+            ),
+            (Some(false), 1, 0, 1)
+        );
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(!json.contains("KeyA"));
+        let allowed = ObservedInputInjector::new(Arc::new(RecordingInputSink::default()));
+        allowed.inject(event).unwrap();
+        let status = allowed.status();
+        assert_eq!(
+            (
+                status.post_event_access,
+                status.attempted,
+                status.injector_ok,
+                status.injector_errors
+            ),
+            (Some(true), 1, 1, 0)
+        );
+    }
 
     #[test]
     fn normalized_coords_map_with_clamping_and_negative_origin() {

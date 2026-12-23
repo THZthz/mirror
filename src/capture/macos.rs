@@ -9,13 +9,14 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_core_audio_types::{AudioBuffer, AudioBufferList};
-use objc2_core_foundation::CFRetained;
+use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFType};
 use objc2_core_graphics::{
     CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsMain, CGGetActiveDisplayList,
     CGMainDisplayID,
 };
 use objc2_core_media::{
-    CMBlockBuffer, CMSampleBuffer, CMTime, kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+    CMBlockBuffer, CMSampleBuffer, CMTime,
+    kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
 };
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
@@ -24,8 +25,9 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
-    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCShareableContent, SCStream,
-    SCStreamConfiguration, SCStreamDelegate, SCStreamOutput, SCStreamOutputType,
+    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent,
+    SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput,
+    SCStreamOutputType,
 };
 use tracing::{debug, info, warn};
 
@@ -66,6 +68,7 @@ struct SharedCaptureState {
     stopped_error: Option<String>,
     closed: bool,
     started_at: Instant,
+    last_screen_status: Option<SCFrameStatus>,
 }
 
 struct PendingFrame {
@@ -95,6 +98,23 @@ define_class!(
             output_type: SCStreamOutputType,
         ) {
             if output_type == SCStreamOutputType::Screen {
+                let status = screen_frame_status(sample_buffer);
+                let (lock, _) = &*self.ivars().state;
+                {
+                    let mut guard = lock.lock().expect("capture state lock poisoned");
+                    if status != guard.last_screen_status {
+                        // Idle/complete can alternate frequently on a normal desktop; only log unusual states.
+                        if status.is_some_and(|s| {
+                            s != SCFrameStatus::Complete && s != SCFrameStatus::Idle
+                        }) {
+                            info!(?status, "ScreenCaptureKit frame status changed");
+                        }
+                        guard.last_screen_status = status;
+                    }
+                }
+                if status.is_some_and(|s| s != SCFrameStatus::Complete) {
+                    return;
+                }
                 let Some(image_buf) = (unsafe { sample_buffer.image_buffer() }) else {
                     return;
                 };
@@ -148,6 +168,24 @@ define_class!(
     }
 );
 
+/// ScreenCaptureKit supplies a status number in the first sample attachment dictionary.
+fn screen_frame_status(sample: &CMSampleBuffer) -> Option<SCFrameStatus> {
+    // SAFETY: The retained sample attachment array and its CF objects stay alive during access.
+    unsafe {
+        let attachments = sample.sample_attachments_array(false)?;
+        if attachments.count() == 0 {
+            return None;
+        }
+        let value = attachments.value_at_index(0).cast::<CFType>().as_ref()?;
+        let dictionary = value.downcast_ref::<CFDictionary>()?;
+        let key =
+            SCStreamFrameInfoStatus as *const objc2_foundation::NSString as *const std::ffi::c_void;
+        let value = dictionary.value(key).cast::<CFType>().as_ref()?;
+        let status = value.downcast_ref::<CFNumber>()?.as_i64()?;
+        Some(SCFrameStatus(status as _))
+    }
+}
+
 impl CaptureDelegate {
     fn new(state: Arc<(Mutex<SharedCaptureState>, Condvar)>) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputIvars { state });
@@ -192,8 +230,8 @@ fn extract_interleaved_stereo_f32(sample_buffer: &CMSampleBuffer) -> Option<Vec<
     };
 
     // Retain ownership of the returned CMBlockBuffer so it is released when this function exits.
-    let _retained_block = NonNull::new(raw_block_buf)
-        .map(|ptr| unsafe { CFRetained::from_raw(ptr) });
+    let _retained_block =
+        NonNull::new(raw_block_buf).map(|ptr| unsafe { CFRetained::from_raw(ptr) });
 
     if rc != 0 {
         return None;
@@ -317,7 +355,10 @@ fn display_info_for_id(display_id: u32, index: usize, hidpi: bool) -> DisplayInf
     let geom = query_display_geometry(display_id, hidpi, ResolutionScale::Native100);
     let is_main = CGDisplayIsMain(display_id);
     let name = if is_main {
-        format!("Main Display ({}x{})", geom.logical_width, geom.logical_height)
+        format!(
+            "Main Display ({}x{})",
+            geom.logical_width, geom.logical_height
+        )
     } else {
         format!(
             "Display {index} ({}x{})",
@@ -428,15 +469,7 @@ impl ScreenCaptureKitSource {
         let scale = ResolutionScale::Native100;
         let geometry = query_display_geometry(display_id, hidpi, scale);
 
-        let active = start_sc_stream(
-            display_id,
-            geometry,
-            fps,
-            hidpi,
-            false,
-            false,
-            started_at,
-        )?;
+        let active = start_sc_stream(display_id, geometry, fps, hidpi, false, false, started_at)?;
 
         Ok(Self {
             fps,
@@ -466,35 +499,31 @@ fn start_sc_stream(
     started_at: Instant,
 ) -> Result<ActiveStream, CaptureError> {
     let (tx, rx) = mpsc::sync_channel::<Result<Retained<SCDisplay>, String>>(1);
-    let completion = RcBlock::new(
-        move |content: *mut SCShareableContent, err: *mut NSError| {
-            if !err.is_null() {
-                let msg = unsafe { &*err }.localizedDescription().to_string();
-                let _ = tx.send(Err(msg));
-                return;
+    let completion = RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
+        if !err.is_null() {
+            let msg = unsafe { &*err }.localizedDescription().to_string();
+            let _ = tx.send(Err(msg));
+            return;
+        }
+        if content.is_null() {
+            let _ = tx.send(Err("SCShareableContent returned null".to_owned()));
+            return;
+        }
+        let content = unsafe { &*content };
+        let displays = unsafe { content.displays() };
+        let chosen = displays
+            .iter()
+            .find(|d| unsafe { d.displayID() } == target_display_id)
+            .or_else(|| displays.iter().next());
+        match chosen {
+            Some(display) => {
+                let _ = tx.send(Ok(display));
             }
-            if content.is_null() {
-                let _ = tx.send(Err("SCShareableContent returned null".to_owned()));
-                return;
+            None => {
+                let _ = tx.send(Err("no active displays returned by ScreenCaptureKit".into()));
             }
-            let content = unsafe { &*content };
-            let displays = unsafe { content.displays() };
-            let chosen = displays
-                .iter()
-                .find(|d| unsafe { d.displayID() } == target_display_id)
-                .or_else(|| displays.iter().next());
-            match chosen {
-                Some(display) => {
-                    let _ = tx.send(Ok(display));
-                }
-                None => {
-                    let _ = tx.send(Err(
-                        "no active displays returned by ScreenCaptureKit".into(),
-                    ));
-                }
-            }
-        },
-    );
+        }
+    });
 
     unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
@@ -556,6 +585,7 @@ fn start_sc_stream(
             stopped_error: None,
             closed: false,
             started_at,
+            last_screen_status: None,
         }),
         Condvar::new(),
     ));
@@ -755,7 +785,9 @@ impl CaptureSource for ScreenCaptureKitSource {
         }
 
         if guard.closed && guard.latest.is_none() {
-            return Err(CaptureError::StreamFailed("capture stream is closed".into()));
+            return Err(CaptureError::StreamFailed(
+                "capture stream is closed".into(),
+            ));
         }
 
         if let Some(pending) = guard.latest.take() {

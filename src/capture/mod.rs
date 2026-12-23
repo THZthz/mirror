@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -89,6 +90,71 @@ pub trait CaptureSource: Send {
     }
     fn reconfigure(&mut self, _req: CaptureReconfigure) -> Result<DisplayGeometry, CaptureError> {
         Ok(self.geometry())
+    }
+}
+
+/// Counts fresh frames without recording any pixels. Still refreshes are not fresh captures.
+#[derive(Default)]
+pub struct CaptureObservation(Mutex<CaptureCounters>);
+
+#[derive(Default)]
+struct CaptureCounters {
+    fresh_frames: u64,
+    last_fresh: Option<Instant>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CaptureStatus {
+    pub fresh_frames: u64,
+    pub last_fresh_age_ms: Option<u64>,
+}
+
+impl CaptureObservation {
+    pub fn status(&self) -> CaptureStatus {
+        let state = self.0.lock().expect("capture observation lock poisoned");
+        CaptureStatus {
+            fresh_frames: state.fresh_frames,
+            last_fresh_age_ms: state.last_fresh.map(|t| t.elapsed().as_millis() as u64),
+        }
+    }
+}
+
+pub struct ObservedCapture {
+    inner: Box<dyn CaptureSource>,
+    observation: Arc<CaptureObservation>,
+}
+
+impl ObservedCapture {
+    pub fn new(inner: Box<dyn CaptureSource>, observation: Arc<CaptureObservation>) -> Self {
+        Self { inner, observation }
+    }
+}
+
+impl CaptureSource for ObservedCapture {
+    fn geometry(&self) -> DisplayGeometry {
+        self.inner.geometry()
+    }
+    fn list_displays(&self) -> Vec<DisplayInfo> {
+        self.inner.list_displays()
+    }
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, CaptureError> {
+        let frame = self.inner.next_frame(timeout)?;
+        if frame.as_ref().is_some_and(|frame| !frame.still_refresh) {
+            let mut state = self
+                .observation
+                .0
+                .lock()
+                .expect("capture observation lock poisoned");
+            state.fresh_frames += 1;
+            state.last_fresh = Some(Instant::now());
+        }
+        Ok(frame)
+    }
+    fn drain_audio(&mut self) -> Vec<CapturedAudioPcm> {
+        self.inner.drain_audio()
+    }
+    fn reconfigure(&mut self, req: CaptureReconfigure) -> Result<DisplayGeometry, CaptureError> {
+        self.inner.reconfigure(req)
     }
 }
 
@@ -208,14 +274,22 @@ impl CaptureSource for SyntheticFrameSource {
 
         // Draw a moving gradient and crisp high-contrast bar so WebCodecs tests can assert non-blank frames.
         let shift = ((self.seq * 5) % w.max(1) as u64) as u32;
-        let alt_tint = if self.geometry.display_id == 2 { 0x80 } else { 0x30 };
+        let alt_tint = if self.geometry.display_id == 2 {
+            0x80
+        } else {
+            0x30
+        };
         for y in 0..h {
             let row_offset = (y * stride) as usize;
             let g = ((y * 255) / h.max(1)) as u8;
             for x in 0..w {
                 let idx = row_offset + (x * 4) as usize;
                 let bar = (x.wrapping_add(shift)) % 64 < 16;
-                data[idx] = if bar { 0xF0 } else { ((x * 255) / w.max(1)) as u8 };
+                data[idx] = if bar {
+                    0xF0
+                } else {
+                    ((x * 255) / w.max(1)) as u8
+                };
                 data[idx + 1] = if bar { 0xA0 } else { g };
                 data[idx + 2] = if bar { 0x20 } else { alt_tint };
                 data[idx + 3] = 0xFF;

@@ -13,10 +13,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
 use tracing::{info, warn};
 
-use crate::capture::{CaptureError, CaptureSource, SyntheticFrameSource};
+use crate::capture::{
+    CaptureError, CaptureObservation, CaptureSource, CaptureStatus, ObservedCapture,
+    SyntheticFrameSource,
+};
 use crate::clipboard::{ClipboardProvider, InMemoryClipboard};
 use crate::config::Config;
-use crate::input::{InputInjector, RecordingInputSink};
+use crate::input::{InputInjector, ObservedInputInjector, RecordingInputSink};
 use crate::transport::{SessionParams, run_wss_session};
 
 pub mod auth;
@@ -163,12 +166,14 @@ struct ActiveSession {
     id: u64,
     cancel_tx: watch::Sender<bool>,
     done_rx: watch::Receiver<bool>,
+    capture_observation: Arc<CaptureObservation>,
 }
 
 pub struct AppState {
     pub config: Config,
     pub auth: AuthManager,
     pub backend: Arc<dyn SessionBackend>,
+    observed_input: Arc<ObservedInputInjector>,
     active_session: Mutex<Option<ActiveSession>>,
     next_session_id: std::sync::atomic::AtomicU64,
 }
@@ -176,10 +181,13 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: Config, backend: Arc<dyn SessionBackend>) -> Arc<Self> {
         let auth = AuthManager::new(&config.password, !config.no_tls);
+        let observed_input = Arc::new(ObservedInputInjector::new(backend.input_injector()));
+        info!(post_event_access = ?observed_input.post_event_access(), "host input permission preflight");
         Arc::new(Self {
             config,
             auth,
             backend,
+            observed_input,
             active_session: Mutex::new(None),
             next_session_id: std::sync::atomic::AtomicU64::new(1),
         })
@@ -187,7 +195,14 @@ impl AppState {
 
     /// Preempts any currently active streaming session, holding the session lock across the
     /// entire preempt-wait-register sequence so concurrent connectors cannot overlap.
-    async fn register_session(&self) -> (u64, watch::Receiver<bool>, watch::Sender<bool>) {
+    async fn register_session(
+        &self,
+    ) -> (
+        u64,
+        watch::Receiver<bool>,
+        watch::Sender<bool>,
+        Arc<CaptureObservation>,
+    ) {
         let mut guard = self.active_session.lock().await;
 
         if let Some(mut prev) = guard.take() {
@@ -195,8 +210,7 @@ impl AppState {
             let cancel_sent = prev.cancel_tx.send(true).is_ok();
             info!(
                 prev_session_id = prev.id,
-                cancel_sent,
-                "preempting existing active streaming session"
+                cancel_sent, "preempting existing active streaming session"
             );
             let wait_result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 while !*prev.done_rx.borrow() {
@@ -210,8 +224,7 @@ impl AppState {
             match wait_result {
                 Ok(()) => info!(
                     prev_session_id = prev.id,
-                    waited_ms,
-                    "previous streaming session stopped before replacement"
+                    waited_ms, "previous streaming session stopped before replacement"
                 ),
                 Err(_) => warn!(
                     prev_session_id = prev.id,
@@ -226,13 +239,15 @@ impl AppState {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
+        let capture_observation = Arc::new(CaptureObservation::default());
         *guard = Some(ActiveSession {
             id: session_id,
             cancel_tx,
             done_rx,
+            capture_observation: capture_observation.clone(),
         });
         info!(session_id, "registered active streaming session");
-        (session_id, cancel_rx, done_tx)
+        (session_id, cancel_rx, done_tx, capture_observation)
     }
 }
 
@@ -274,6 +289,7 @@ pub fn build_router_with_backend(config: Config, backend: Arc<dyn SessionBackend
     Router::new()
         .route("/api/health", get(health_handler))
         .route("/api/session", get(session_status_handler))
+        .route("/api/input-status", get(input_status_handler))
         .route("/api/login", post(login_handler))
         .route("/api/logout", post(logout_handler))
         .route("/api/synthetic/state", get(synthetic_state_handler))
@@ -299,6 +315,34 @@ async fn session_status_handler(
     Json(SessionStatusResponse {
         authenticated: state.auth.is_authenticated(&headers),
     })
+}
+
+async fn input_status_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !state.auth.is_authenticated(&headers) {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    #[derive(Serialize)]
+    struct ResponseBody {
+        #[serde(flatten)]
+        input: crate::input::InputStatus,
+        capture: Option<CaptureStatus>,
+    }
+    let capture = {
+        let active = state.active_session.lock().await;
+        active
+            .as_ref()
+            .filter(|session| !*session.done_rx.borrow())
+            .map(|session| session.capture_observation.status())
+    };
+    let mut response = Json(ResponseBody {
+        input: state.observed_input.status(),
+        capture,
+    })
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn synthetic_state_handler(
@@ -355,7 +399,12 @@ async fn login_handler(
     match outcome {
         LoginOutcome::Authenticated => {
             let cookie = state.auth.issue_session_cookie();
-            let mut resp = (StatusCode::OK, Json(SessionStatusResponse { authenticated: true }))
+            let mut resp = (
+                StatusCode::OK,
+                Json(SessionStatusResponse {
+                    authenticated: true,
+                }),
+            )
                 .into_response();
             if let Ok(val) = HeaderValue::from_str(&cookie) {
                 resp.headers_mut().insert(header::SET_COOKIE, val);
@@ -430,7 +479,8 @@ async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Respons
 
     let state_for_session = Arc::clone(&state);
     ws.on_upgrade(move |socket| async move {
-        let (session_id, cancel_rx, done_tx) = state_for_session.register_session().await;
+        let (session_id, cancel_rx, done_tx, capture_observation) =
+            state_for_session.register_session().await;
 
         let capture = match state_for_session
             .backend
@@ -460,17 +510,16 @@ async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Respons
             }
         };
 
-        let input = state_for_session.backend.input_injector();
+        let input: Arc<dyn InputInjector> = state_for_session.observed_input.clone();
         let clipboard = state_for_session.backend.clipboard();
         let params = SessionParams {
             fps: state_for_session.config.fps,
             bitrate_kbps: state_for_session.config.bitrate_kbps,
             max_bitrate_kbps: state_for_session.config.max_bitrate_kbps,
-            allow_software_fallback: state_for_session
-                .backend
-                .allow_software_encoder_fallback(),
+            allow_software_fallback: state_for_session.backend.allow_software_encoder_fallback(),
         };
 
+        let capture = Box::new(ObservedCapture::new(capture, capture_observation));
         run_wss_session(socket, capture, input, clipboard, params, cancel_rx).await;
         info!(session_id, "streaming session disconnected");
         let _ = done_tx.send(true);
@@ -613,6 +662,39 @@ mod tests {
             .next()
             .unwrap()
             .to_owned();
+
+        let unauthenticated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/input-status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        let diagnostics = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/input-status")
+                    .header(header::COOKIE, &cookie_header)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diagnostics.status(), StatusCode::OK);
+        assert_eq!(
+            diagnostics.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let diag = diagnostics.into_body().collect().await.unwrap().to_bytes();
+        let diag: serde_json::Value = serde_json::from_slice(&diag).unwrap();
+        assert_eq!(diag["post_event_access"], true);
+        assert_eq!(diag["attempted"], 0);
+        assert!(diag["capture"].is_null());
 
         // /api/session reports authenticated: true with cookie.
         let sess = app
@@ -806,7 +888,7 @@ mod tests {
         let backend = Arc::new(SyntheticSessionBackend::new(640, 360));
         let state = AppState::new(test_config(), backend);
 
-        let (id1, mut cancel1, done1) = state.register_session().await;
+        let (id1, mut cancel1, done1, _) = state.register_session().await;
         assert_eq!(id1, 1);
 
         let s2 = Arc::clone(&state);
@@ -819,15 +901,18 @@ mod tests {
         assert!(*cancel1.borrow());
         let _ = done1.send(true);
 
-        let (id2, mut cancel2, done2) = h2.await.unwrap();
+        let (id2, mut cancel2, done2, _) = h2.await.unwrap();
         // Release the second session promptly if the third task is preempting it.
-        let (id3, cancel3, done3) = tokio::join!(async {
+        let (id3, cancel3, done3, _) = tokio::join!(async {
             if !*cancel2.borrow() {
-                let _ = tokio::time::timeout(std::time::Duration::from_millis(200), cancel2.changed()).await;
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_millis(200), cancel2.changed())
+                        .await;
             }
             let _ = done2.send(true);
             h3.await.unwrap()
-        }).0;
+        })
+        .0;
 
         assert_ne!(id2, id3);
         assert!(id2 >= 2 && id3 >= 2);

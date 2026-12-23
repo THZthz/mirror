@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   MirrorClient,
   resolveModifierMode,
@@ -7,7 +7,7 @@ import {
   type ResolutionScaleWire,
 } from "./engine";
 import { type QualityPreset, useMirrorStore } from "./store/useMirrorStore";
-import { HudOverlay } from "./ui/HudOverlay";
+import { HudOverlay, type HostInputStatus } from "./ui/HudOverlay";
 import { LoginView } from "./ui/LoginView";
 import { SettingsDialog } from "./ui/SettingsDialog";
 
@@ -23,6 +23,7 @@ export function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const clientRef = useRef<MirrorClient | null>(null);
+  const [hostInputStatus, setHostInputStatus] = useState<HostInputStatus | null>(null);
 
   // Restore an existing authenticated cookie session on page reload.
   useEffect(() => {
@@ -46,6 +47,23 @@ export function App() {
   }, [setStatus]);
 
   const sessionActive = status === "connecting" || status === "connected";
+
+  useEffect(() => {
+    if (status !== "connected") { setHostInputStatus(null); return; }
+    let cancelled = false;
+    const controller = new AbortController();
+    async function poll() {
+      try {
+        const response = await fetch("/api/input-status", { credentials: "same-origin", cache: "no-store", signal: controller.signal });
+        if (!response.ok || cancelled) return;
+        const result = (await response.json()) as HostInputStatus;
+        if (!cancelled) setHostInputStatus(result);
+      } catch { /* Older servers or transient loss of connectivity don't interrupt playback. */ }
+    }
+    void poll();
+    const timer = window.setInterval(() => void poll(), 2000);
+    return () => { cancelled = true; controller.abort(); window.clearInterval(timer); };
+  }, [status]);
 
   useEffect(() => {
     if (!sessionActive) {
@@ -194,6 +212,7 @@ export function App() {
         className="pointer-events-none fixed top-0 left-0 h-1 w-1 opacity-0"
       />
       <HudOverlay
+        hostInputStatus={hostInputStatus}
         onDisconnect={handleDisconnect}
         onToggleAudio={() => void handleToggleAudio()}
         onCopyRemoteClipboard={() => void handleCopyRemoteClipboard()}

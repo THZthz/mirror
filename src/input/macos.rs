@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{
     CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID,
-    CGEventTapLocation, CGEventType, CGMainDisplayID, CGMouseButton, CGScrollEventUnit,
+    CGEventTapLocation, CGEventType, CGMainDisplayID, CGMouseButton, CGPreflightPostEventAccess,
+    CGScrollEventUnit,
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::keymap::{ModifierKey, ModifierState, browser_code_to_macos_keycode};
 use super::{DisplayBounds, InputError, InputEvent, InputInjector};
@@ -30,6 +31,7 @@ struct PointerState {
 struct InjectorState {
     modifiers: ModifierState,
     pointer: PointerState,
+    post_event_access: Option<(Instant, bool)>,
 }
 
 /// CoreGraphics (`CGEvent`) input injector targeting the currently selected display.
@@ -50,6 +52,7 @@ impl CoreGraphicsInputInjector {
             state: Mutex::new(InjectorState {
                 modifiers: ModifierState::default(),
                 pointer: PointerState::default(),
+                post_event_access: None,
             }),
             target_display_id: AtomicU32::new(CGMainDisplayID()),
         }
@@ -110,10 +113,16 @@ impl CoreGraphicsInputInjector {
             CGPoint::new(point.0, point.1),
             button,
         )
-        .ok_or_else(|| InputError::InjectionFailed("CGEventCreateMouseEvent returned null".into()))?;
+        .ok_or_else(|| {
+            InputError::InjectionFailed("CGEventCreateMouseEvent returned null".into())
+        })?;
         CGEvent::set_flags(Some(&event), flags);
         if let Some(clicks) = click_state {
-            CGEvent::set_integer_value_field(Some(&event), CGEventField::MouseEventClickState, clicks);
+            CGEvent::set_integer_value_field(
+                Some(&event),
+                CGEventField::MouseEventClickState,
+                clicks,
+            );
         }
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
         Ok(())
@@ -121,9 +130,10 @@ impl CoreGraphicsInputInjector {
 
     fn post_key_event(keycode: u16, pressed: bool, flags: CGEventFlags) -> Result<(), InputError> {
         let source = Self::event_source();
-        let event = CGEvent::new_keyboard_event(source.as_deref(), keycode, pressed).ok_or_else(
-            || InputError::InjectionFailed("CGEventCreateKeyboardEvent returned null".into()),
-        )?;
+        let event =
+            CGEvent::new_keyboard_event(source.as_deref(), keycode, pressed).ok_or_else(|| {
+                InputError::InjectionFailed("CGEventCreateKeyboardEvent returned null".into())
+            })?;
         CGEvent::set_flags(Some(&event), flags);
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
         Ok(())
@@ -131,6 +141,9 @@ impl CoreGraphicsInputInjector {
 }
 
 impl InputInjector for CoreGraphicsInputInjector {
+    fn post_event_access(&self) -> Option<bool> {
+        Some(CGPreflightPostEventAccess())
+    }
     fn set_display(&self, display_id: u32) {
         let target = if display_id != 0 {
             display_id
@@ -142,6 +155,27 @@ impl InputInjector for CoreGraphicsInputInjector {
 
     fn inject(&self, event: InputEvent) -> Result<(), InputError> {
         let mut state = self.state.lock().expect("input state lock poisoned");
+        // Preflight at a bounded cadence: CGEventPost returns void even when TCC denies it.
+        let now = Instant::now();
+        if state
+            .post_event_access
+            .is_none_or(|(checked, _)| now.duration_since(checked) >= Duration::from_secs(1))
+        {
+            let allowed = CGPreflightPostEventAccess();
+            if !allowed && state.post_event_access.is_none_or(|(_, previous)| previous) {
+                warn!(
+                    "macOS denied Mirror permission to post input events; check Accessibility settings"
+                );
+            }
+            state.post_event_access = Some((now, allowed));
+        }
+        if state.post_event_access.is_some_and(|(_, allowed)| !allowed) {
+            if matches!(event, InputEvent::ReleaseAllModifiers) {
+                state.modifiers = ModifierState::default();
+                state.pointer = PointerState::default();
+            }
+            return Err(InputError::PermissionDenied);
+        }
         let bounds = self.target_display_bounds();
 
         match event {
@@ -207,9 +241,9 @@ impl InputInjector for CoreGraphicsInputInjector {
 
                 if pressed {
                     let now = Instant::now();
-                    let same_spot = (pt.0 - state.pointer.last_click_point.0).hypot(
-                        pt.1 - state.pointer.last_click_point.1,
-                    ) <= DOUBLE_CLICK_DISTANCE_PT;
+                    let same_spot = (pt.0 - state.pointer.last_click_point.0)
+                        .hypot(pt.1 - state.pointer.last_click_point.1)
+                        <= DOUBLE_CLICK_DISTANCE_PT;
                     let within_time = state
                         .pointer
                         .last_click_at
@@ -244,7 +278,9 @@ impl InputInjector for CoreGraphicsInputInjector {
                     0,
                 )
                 .ok_or_else(|| {
-                    InputError::InjectionFailed("CGEventCreateScrollWheelEvent2 returned null".into())
+                    InputError::InjectionFailed(
+                        "CGEventCreateScrollWheelEvent2 returned null".into(),
+                    )
                 })?;
                 CGEvent::set_flags(Some(&event), Self::cg_modifier_flags(&state.modifiers));
                 CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
@@ -344,7 +380,6 @@ impl InputInjector for CoreGraphicsInputInjector {
         }
     }
 }
-
 
 /// Splits UTF-8 text into UTF-16 code-unit chunks of at most `max_units` without ever
 /// splitting a surrogate pair across chunk boundaries.
