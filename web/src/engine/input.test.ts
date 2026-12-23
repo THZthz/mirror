@@ -309,4 +309,89 @@ describe("InputCaptureController client-side IME handling", () => {
 
     controller.detach();
   });
+
+  it("forwards multi-codepoint non-ASCII punctuation such as …… and —— as unicode_text", () => {
+    const events: ClientInputEvent[] = [];
+    const canvas = makeTarget() as unknown as HTMLCanvasElement;
+    const imeInput = { ...makeTarget(), value: "", style: { left: "0px", top: "0px" } };
+    const controller = new InputCaptureController({
+      canvas,
+      imeInput: imeInput as unknown as HTMLTextAreaElement,
+      onEvent: (e) => events.push(e),
+      isPaused: () => false,
+    });
+    controller.attach();
+
+    const preventDown = vi.fn();
+    const preventUp = vi.fn();
+    winTarget.dispatch("keydown", {
+      code: "Digit6",
+      key: "……",
+      shiftKey: true,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      repeat: false,
+      isComposing: false,
+      keyCode: 54,
+      preventDefault: preventDown,
+    });
+    winTarget.dispatch("keyup", {
+      code: "Digit6",
+      key: "……",
+      isComposing: false,
+      keyCode: 54,
+      preventDefault: preventUp,
+    });
+    winTarget.dispatch("keydown", {
+      code: "Minus",
+      key: "——",
+      shiftKey: true,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      repeat: false,
+      isComposing: false,
+      keyCode: 189,
+      preventDefault: preventDown,
+    });
+    winTarget.dispatch("keyup", {
+      code: "Minus",
+      key: "——",
+      isComposing: false,
+      keyCode: 189,
+      preventDefault: preventUp,
+    });
+
+    expect(preventDown).toHaveBeenCalledTimes(2);
+    expect(preventUp).toHaveBeenCalledTimes(2);
+    expect(events).toEqual([
+      { type: "unicode_text", text: "……" },
+      { type: "unicode_text", text: "——" },
+    ]);
+
+    controller.detach();
+  });
+
+  it("does not emit cancelled preedit text when compositionend has empty data", () => {
+    const events: ClientInputEvent[] = [];
+    const canvas = makeTarget() as unknown as HTMLCanvasElement;
+    const imeInput = { ...makeTarget(), value: "", style: { left: "0px", top: "0px" } };
+    const controller = new InputCaptureController({
+      canvas,
+      imeInput: imeInput as unknown as HTMLTextAreaElement,
+      onEvent: (e) => events.push(e),
+      isPaused: () => false,
+    });
+    controller.attach();
+
+    winTarget.dispatch("compositionstart", {});
+    imeInput.value = "nihao";
+    winTarget.dispatch("compositionend", { data: "" });
+
+    expect(events).toEqual([]);
+    expect(imeInput.value).toBe("");
+
+    controller.detach();
+  });
 });

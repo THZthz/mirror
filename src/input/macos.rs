@@ -34,8 +34,10 @@ unsafe extern "C" {
 /// Owned `TISInputSourceRef` released automatically on drop.
 struct OwnedInputSource(NonNull<c_void>);
 
-// SAFETY: CoreFoundation `TISInputSourceRef` objects are immutable CF references that can be
-// retained/released and passed to HIToolbox APIs across threads when synchronized by `Mutex`.
+// SAFETY: `TISInputSourceRef` is an immutable CoreFoundation reference synchronized by `Mutex`.
+// Note: Carbon HIToolbox `TIS*` functions are documented as main-thread-only; calling them from
+// Tokio worker threads relies on current macOS CLI behavior and should be dispatched to a main
+// runloop if AppKit/HIToolbox main-queue assertions are ever enabled in this process.
 unsafe impl Send for OwnedInputSource {}
 
 impl OwnedInputSource {
@@ -83,6 +85,7 @@ struct InjectorState {
     modifiers: ModifierState,
     pointer: PointerState,
     post_event_access: Option<(Instant, bool)>,
+    active_sessions: usize,
     saved_input_source: Option<OwnedInputSource>,
 }
 
@@ -105,6 +108,7 @@ impl CoreGraphicsInputInjector {
                 modifiers: ModifierState::default(),
                 pointer: PointerState::default(),
                 post_event_access: None,
+                active_sessions: 0,
                 saved_input_source: None,
             }),
             target_display_id: AtomicU32::new(CGMainDisplayID()),
@@ -205,6 +209,7 @@ impl InputInjector for CoreGraphicsInputInjector {
 
     fn on_session_start(&self) {
         let mut state = self.state.lock().expect("input state lock poisoned");
+        state.active_sessions = state.active_sessions.saturating_add(1);
         let (Some(current), Some(ascii)) = (
             OwnedInputSource::copy_current(),
             OwnedInputSource::copy_ascii_capable(),
@@ -228,6 +233,10 @@ impl InputInjector for CoreGraphicsInputInjector {
 
     fn on_session_end(&self) {
         let mut state = self.state.lock().expect("input state lock poisoned");
+        state.active_sessions = state.active_sessions.saturating_sub(1);
+        if state.active_sessions > 0 {
+            return;
+        }
         if let Some(previous) = state.saved_input_source.take() {
             let status = previous.select();
             if status == 0 {

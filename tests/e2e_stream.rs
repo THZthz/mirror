@@ -210,7 +210,12 @@ async fn end_to_end_synthetic_stream_input_and_session_preemption() {
     }
 
     let _ = ws2.close(None).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let teardown_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while input_sink.session_ends() < 2
+        && tokio::time::Instant::now() < teardown_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
     let recorded = input_sink.snapshot();
     assert!(recorded.contains(&InputEvent::MouseMove { x: 0.5, y: 0.25 }));
@@ -221,6 +226,16 @@ async fn end_to_end_synthetic_stream_input_and_session_preemption() {
     assert!(
         recorded.contains(&InputEvent::ReleaseAllModifiers),
         "preemption/disconnect must release held modifiers"
+    );
+    assert_eq!(
+        input_sink.session_starts(),
+        2,
+        "each active streaming session must invoke on_session_start"
+    );
+    assert_eq!(
+        input_sink.session_ends(),
+        2,
+        "preemption and disconnect must each invoke on_session_end"
     );
 
     handle.shutdown();

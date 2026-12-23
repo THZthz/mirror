@@ -5,6 +5,9 @@ import {
 } from "./keymap";
 import type { ClientInputEvent } from "./protocol";
 
+// Kept strictly on the client so OS IME toggling does not also toggle host state.
+// Note: CapsLock is intentionally included here for macOS CJK IME switching, so local
+// CapsLock will not toggle remote Caps Lock.
 const LOCAL_IME_SWITCH_CODES = new Set([
   "CapsLock",
   "Lang1",
@@ -21,8 +24,7 @@ const LOCAL_IME_SWITCH_CODES = new Set([
 function isDirectUnicodeKey(key: string): boolean {
   if (!key) return false;
   const chars = Array.from(key);
-  if (chars.length !== 1) return false;
-  return (chars[0].codePointAt(0) ?? 0) > 0x7f;
+  return chars.length > 0 && chars.every((c) => (c.codePointAt(0) ?? 0) > 0x7f);
 }
 
 export interface NormalizedPoint {
@@ -329,7 +331,7 @@ export class InputCaptureController {
 
   private handleCompositionEnd = (e: CompositionEvent): void => {
     this.composing = false;
-    const text = e.data || this.imeInput?.value || "";
+    const text = typeof e.data === "string" ? e.data : (this.imeInput?.value ?? "");
     if (this.imeInput) {
       this.imeInput.value = "";
     }

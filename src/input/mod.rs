@@ -142,6 +142,8 @@ impl InputInjector for ObservedInputInjector {
 pub struct RecordingInputSink {
     events: std::sync::Mutex<Vec<InputEvent>>,
     selected_display: std::sync::atomic::AtomicU32,
+    session_starts: AtomicU64,
+    session_ends: AtomicU64,
 }
 
 impl RecordingInputSink {
@@ -152,6 +154,14 @@ impl RecordingInputSink {
     pub fn selected_display(&self) -> u32 {
         self.selected_display
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn session_starts(&self) -> u64 {
+        self.session_starts.load(Ordering::Relaxed)
+    }
+
+    pub fn session_ends(&self) -> u64 {
+        self.session_ends.load(Ordering::Relaxed)
     }
 }
 
@@ -167,6 +177,14 @@ impl InputInjector for RecordingInputSink {
     fn set_display(&self, display_id: u32) {
         self.selected_display
             .store(display_id, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn on_session_start(&self) {
+        self.session_starts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_session_end(&self) {
+        self.session_ends.fetch_add(1, Ordering::Relaxed);
     }
 }
 
