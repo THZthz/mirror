@@ -10,17 +10,22 @@ pub const DEFAULT_BITRATE_KBPS: u32 = 9_000;
 /// Default peak bitrate cap (kbps) leaving ~25-30% headroom on a 24 Mbps TCP tunnel.
 pub const DEFAULT_MAX_BITRATE_KBPS: u32 = 17_000;
 pub const DEFAULT_FPS: u32 = 60;
+pub const MAX_VIDEO_KBPS: u32 = 24_000;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("--no-tls is only permitted when binding to a loopback address (got {0})")]
     InsecureNonLoopbackNoTls(SocketAddr),
-    #[error("a non-empty --password (or MIRROR_PASSWORD) is required when binding to a non-loopback address ({0})")]
+    #[error(
+        "a non-empty --password (or MIRROR_PASSWORD) is required when binding to a non-loopback address ({0})"
+    )]
     MissingPassword(SocketAddr),
     #[error("fps must be greater than 0")]
     InvalidFps,
     #[error("bitrate_kbps must be greater than 0")]
     InvalidBitrate,
+    #[error("max_bitrate_kbps must not exceed 24000")]
+    AboveLinkBudget,
     #[error("max_bitrate_kbps ({max}) must be greater than or equal to bitrate_kbps ({avg})")]
     InvalidBitrateRange { avg: u32, max: u32 },
 }
@@ -161,6 +166,9 @@ impl Config {
         if self.bitrate_kbps == 0 {
             return Err(ConfigError::InvalidBitrate);
         }
+        if self.max_bitrate_kbps > MAX_VIDEO_KBPS {
+            return Err(ConfigError::AboveLinkBudget);
+        }
         if self.max_bitrate_kbps < self.bitrate_kbps {
             return Err(ConfigError::InvalidBitrateRange {
                 avg: self.bitrate_kbps,
@@ -230,6 +238,16 @@ mod tests {
 
     #[test]
     fn rejects_zero_fps_and_invalid_bitrates() {
+        let mut capped = Config {
+            max_bitrate_kbps: 24_001,
+            ..test_config()
+        };
+        assert!(matches!(
+            capped.validate(),
+            Err(ConfigError::AboveLinkBudget)
+        ));
+        capped.max_bitrate_kbps = 24_000;
+        assert!(capped.validate().is_ok());
         let mut cfg = test_config();
         cfg.fps = 0;
         assert!(matches!(cfg.validate(), Err(ConfigError::InvalidFps)));
