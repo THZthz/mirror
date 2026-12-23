@@ -400,6 +400,17 @@ async fn logout_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     resp
 }
 
+/// Formats a concise RFC 6455 close reason (at most 123 UTF-8 bytes) for capture startup errors.
+fn format_capture_close_reason(err: &CaptureError) -> String {
+    let raw = match err {
+        CaptureError::PermissionDenied(msg) => {
+            format!("Screen Recording permission denied: {msg}. Grant access in System Settings.")
+        }
+        other => format!("Capture failed: {other}"),
+    };
+    crate::protocol::truncate_utf8_at_char_boundary(&raw, 123).to_owned()
+}
+
 async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let (mut parts, _body) = req.into_parts();
 
@@ -427,7 +438,23 @@ async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Respons
         {
             Ok(cap) => cap,
             Err(err) => {
-                warn!(error = %err, "failed to start capture source");
+                let reason = format_capture_close_reason(&err);
+                warn!(
+                    session_id,
+                    error = %err,
+                    close_reason = %reason,
+                    "failed to start capture source; closing WebSocket with error reason"
+                );
+                let mut socket = socket;
+                let frame = axum::extract::ws::CloseFrame {
+                    code: axum::extract::ws::close_code::ERROR,
+                    reason: reason.into(),
+                };
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    socket.send(axum::extract::ws::Message::Close(Some(frame))),
+                )
+                .await;
                 let _ = done_tx.send(true);
                 return;
             }
@@ -806,5 +833,17 @@ mod tests {
         assert!(id2 >= 2 && id3 >= 2);
         drop(cancel3);
         let _ = done3.send(true);
+    }
+
+    #[test]
+    fn format_capture_close_reason_stays_within_rfc6455_limit() {
+        let long_msg = "denied ".repeat(40);
+        let reason = format_capture_close_reason(&CaptureError::PermissionDenied(long_msg));
+        assert!(reason.len() <= 123);
+        assert!(reason.starts_with("Screen Recording permission denied:"));
+
+        let other = format_capture_close_reason(&CaptureError::UnsupportedPlatform);
+        assert!(other.len() <= 123);
+        assert!(other.contains("Capture failed:"));
     }
 }

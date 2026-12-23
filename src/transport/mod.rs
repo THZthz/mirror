@@ -766,7 +766,8 @@ fn run_capture_encode_loop(
     let poll_timeout = Duration::from_millis(50);
 
     while !stop_flag.load(Ordering::Relaxed) {
-        let mut needs_pipeline_reconfigure = false;
+        let mut needs_capture_reconfigure = false;
+        let mut needs_video_encoder_reconfigure = false;
         let mut display_changed = false;
 
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -803,25 +804,29 @@ fn run_capture_encode_loop(
                     let negotiated = caps.negotiate_video_codec();
                     if negotiated != desired_codec || negotiated != encoder.codec() {
                         desired_codec = negotiated;
-                        needs_pipeline_reconfigure = true;
+                        needs_capture_reconfigure = true;
+                        needs_video_encoder_reconfigure = true;
                     }
                     if audio_enabled && !client_supports_opus {
+                        info!("client does not support Opus; disabling audio without resetting video encoder");
                         audio_enabled = false;
                         audio_encoder = None;
-                        needs_pipeline_reconfigure = true;
+                        needs_capture_reconfigure = true;
                     }
                 }
                 PipelineCommand::SetResolutionScale(scale) => {
                     if scale != resolution_scale {
                         resolution_scale = scale;
-                        needs_pipeline_reconfigure = true;
+                        needs_capture_reconfigure = true;
+                        needs_video_encoder_reconfigure = true;
                     }
                 }
                 PipelineCommand::SelectDisplay(display_id) => {
                     if display_id != selected_display_id {
                         selected_display_id = display_id;
                         display_changed = true;
-                        needs_pipeline_reconfigure = true;
+                        needs_capture_reconfigure = true;
+                        needs_video_encoder_reconfigure = true;
                     }
                 }
                 PipelineCommand::SetAudioEnabled(enabled) => {
@@ -840,13 +845,24 @@ fn run_capture_encode_loop(
                         } else {
                             audio_encoder = None;
                         }
-                        needs_pipeline_reconfigure = true;
+                        needs_capture_reconfigure = true;
+                        info!(
+                            audio_enabled,
+                            "audio toggle requested capture-only reconfigure; preserving video encoder and ABR"
+                        );
+                    } else {
+                        debug!(
+                            requested = enabled,
+                            client_supports_opus,
+                            audio_enabled,
+                            "skipping audio reconfigure because effective state is unchanged"
+                        );
                     }
                 }
             }
         }
 
-        if needs_pipeline_reconfigure {
+        if needs_capture_reconfigure {
             let reconf = CaptureReconfigure {
                 display_id: Some(selected_display_id),
                 scale: resolution_scale,
@@ -872,6 +888,15 @@ fn run_capture_encode_loop(
                     selected_display_id = geometry.display_id;
                     continue;
                 }
+            }
+
+            if !needs_video_encoder_reconfigure {
+                info!(
+                    audio_enabled,
+                    display_id = geometry.display_id,
+                    "reconfigured capture audio state without rebuilding video encoder or resetting ABR"
+                );
+                continue;
             }
 
             // Restore preset target bitrates when reconfiguring codec, scale, or display so a
