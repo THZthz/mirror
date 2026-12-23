@@ -52,6 +52,12 @@ declare global {
       rerenderLastFrame: () => boolean;
       getRenderDiagnostics: () => RenderDiagnosticsSnapshot;
     };
+    __mirrorWsMetrics?: {
+      created: number;
+      closed: number;
+      keyframeRequests: number;
+    };
+    __triggerWebGpuDeviceLost?: () => boolean;
   }
 }
 
@@ -194,9 +200,9 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
       })
       .toBeGreaterThanOrEqual(5);
 
-    // Verify source resolution via HUD & renderer diagnostics, and physical canvas 16:9 alignment.
+    // Verify source resolution & GPU badge via HUD & renderer diagnostics, and physical canvas 16:9 alignment.
     await ensureHudExpanded(page);
-    await expect(page.getByText(/1280x720/)).toBeVisible();
+    await expect(page.getByText(/1280x720 .* GPU/)).toBeVisible();
     const diag = await readRenderDiagnostics(page);
     expect(diag).not.toBeNull();
     expect(diag!.backend).toBe("webgpu");
@@ -364,6 +370,17 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
       expect(diag!.backend).toBe("canvas2d");
       expect(diag!.canvasFormat).toBe("2d");
 
+      await ensureHudExpanded(page);
+      await expect(page.getByText(/1280x720/)).toBeVisible();
+      await expect(page.getByText(/1280x720 .* GPU/)).toHaveCount(0);
+
+      await page.getByRole("button", { name: "Settings" }).click();
+      await expect(page.getByText("Requires WebGPU")).toBeVisible();
+      await expect(page.getByLabel("CAS Sharpness")).toBeDisabled();
+      await expect(page.getByRole("button", { name: "Lanczos2" })).toBeDisabled();
+      await expect(page.getByTestId("pipeline-status")).toContainText(/Canvas2D \(2d\) · .* · 1280×720/);
+      await page.getByRole("button", { name: "Done" }).click();
+
       const firstSample = await sampleCanvas(page);
       expect(firstSample.nonZeroPixels).toBeGreaterThan(100);
       expect(Math.abs(firstSample.width / firstSample.height - 16 / 9)).toBeLessThan(0.02);
@@ -377,5 +394,176 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     } finally {
       await browser.close();
     }
+  });
+
+  test("persists image enhancement preferences, updates CAS without keyframe requests, and survives unrecoverable WebGPU device.lost without dropping WSS", async ({
+    page,
+  }) => {
+    await installVideoFrameLeakTracker(page);
+    await page.addInitScript(() => {
+      // Track WebSocket lifecycle and outbound KeyFrameRequest packets (type 0x03).
+      const wsMetrics = { created: 0, closed: 0, keyframeRequests: 0 };
+      window.__mirrorWsMetrics = wsMetrics;
+      const OrigWebSocket = window.WebSocket;
+      class TrackedWebSocket extends OrigWebSocket {
+        constructor(url: string | URL, protocols?: string | string[]) {
+          super(url, protocols);
+          wsMetrics.created += 1;
+          this.addEventListener("close", () => {
+            wsMetrics.closed += 1;
+          });
+        }
+        send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void {
+          if (data instanceof ArrayBuffer && data.byteLength >= 2) {
+            const msgType = new DataView(data).getUint8(1);
+            if (msgType === 0x03) {
+              wsMetrics.keyframeRequests += 1;
+            }
+          }
+          super.send(data);
+        }
+      }
+      window.WebSocket = TrackedWebSocket as typeof WebSocket;
+
+      // Wrap WebGPU adapter/device so the test can trigger an unrecoverable device.lost on demand.
+      interface FakeLostInfo {
+        reason: string;
+        message: string;
+      }
+      interface MinimalGpuAdapter {
+        requestDevice: (desc?: unknown) => Promise<Record<string, unknown>>;
+      }
+      interface MinimalGpu {
+        requestAdapter: (options?: unknown) => Promise<MinimalGpuAdapter | null>;
+      }
+      const gpu = (navigator as unknown as { gpu?: MinimalGpu }).gpu;
+      if (gpu) {
+        let failSubsequentGpu = false;
+        let triggerLost: ((info: FakeLostInfo) => void) | null = null;
+        const origRequestAdapter = gpu.requestAdapter.bind(gpu);
+        gpu.requestAdapter = async (options?: unknown) => {
+          if (failSubsequentGpu) {
+            return null;
+          }
+          const adapter = await origRequestAdapter(options);
+          if (!adapter) return null;
+          const origRequestDevice = adapter.requestDevice.bind(adapter);
+          adapter.requestDevice = async (desc?: unknown) => {
+            if (failSubsequentGpu) {
+              throw new Error("Simulated GPU unavailable after device.lost");
+            }
+            const device = await origRequestDevice(desc);
+            const controlledLost = new Promise<FakeLostInfo>((resolve) => {
+              triggerLost = resolve;
+            });
+            Object.defineProperty(device, "lost", {
+              value: controlledLost,
+              configurable: true,
+            });
+            return device;
+          };
+          return adapter;
+        };
+
+        window.__triggerWebGpuDeviceLost = () => {
+          if (!triggerLost) return false;
+          failSubsequentGpu = true;
+          const resolve = triggerLost;
+          triggerLost = null;
+          resolve({
+            reason: "unknown",
+            message: "Simulated unrecoverable WebGPU device loss",
+          });
+          return true;
+        };
+      }
+    });
+
+    await login(page);
+    await expect(page.locator("canvas")).toBeVisible();
+    await expect
+      .poll(async () => (await readFrameLeakMetrics(page)).decodedFrames)
+      .toBeGreaterThanOrEqual(5);
+
+    await ensureHudExpanded(page);
+    await expect(page.getByText(/1280x720 .* GPU/)).toBeVisible();
+
+    // Open Settings and verify Pipeline Status + Image Enhancement controls.
+    await page.getByRole("button", { name: "Settings" }).click();
+    await expect(page.getByTestId("pipeline-status")).toContainText(/WebGPU \(.+\) · .* · 1280×720 →/);
+
+    // Adjusting CAS sharpness must re-render locally with zero KeyFrameRequest packets.
+    const kfBeforeCas = await page.evaluate(() => window.__mirrorWsMetrics?.keyframeRequests ?? 0);
+    await page.getByRole("button", { name: "50% Crisp" }).click();
+    await page.getByRole("button", { name: "75% Strong" }).click();
+    const kfAfterCas = await page.evaluate(() => window.__mirrorWsMetrics?.keyframeRequests ?? 0);
+    expect(kfAfterCas).toBe(kfBeforeCas);
+
+    // Select Lanczos2 scaling mode, close Settings, and reload page to verify selective persistence.
+    await page.getByRole("button", { name: "Lanczos2" }).click();
+    await page.getByRole("button", { name: "Done" }).click();
+
+    const storedJson = await page.evaluate(() =>
+      localStorage.getItem("mirror.imageEnhancement.v1"),
+    );
+    expect(storedJson).not.toBeNull();
+    expect(JSON.parse(storedJson!)).toEqual({ scalingMode: "lanczos2", casSharpness: 0.75 });
+
+    // Reloading restores the authenticated session and image enhancement preferences only.
+    await page.reload();
+    await expect(page.locator("canvas")).toBeVisible();
+    await expect
+      .poll(async () => (await readFrameLeakMetrics(page)).decodedFrames)
+      .toBeGreaterThanOrEqual(5);
+
+    await ensureHudExpanded(page);
+    await page.getByRole("button", { name: "Settings" }).click();
+    await expect(page.getByLabel("CAS Sharpness")).toHaveValue("75");
+    await expect(page.getByTestId("pipeline-status")).toContainText(/WebGPU \(.+\) · .* · 1280×720 →/);
+    await page.getByRole("button", { name: "Done" }).click();
+
+    // Simulate unrecoverable WebGPU device.lost: must swap to Canvas2D without disconnecting WSS.
+    const wsBeforeLoss = await page.evaluate(() => ({ ...window.__mirrorWsMetrics! }));
+    const triggered = await page.evaluate(() => window.__triggerWebGpuDeviceLost?.() ?? false);
+    expect(triggered).toBe(true);
+
+    await expect
+      .poll(async () => (await readRenderDiagnostics(page))?.backend)
+      .toBe("canvas2d");
+
+    const wsAfterLoss = await page.evaluate(() => ({ ...window.__mirrorWsMetrics! }));
+    expect(wsAfterLoss.created).toBe(wsBeforeLoss.created);
+    expect(wsAfterLoss.closed).toBe(wsBeforeLoss.closed);
+    expect(wsAfterLoss.keyframeRequests).toBeGreaterThan(wsBeforeLoss.keyframeRequests);
+
+    // HUD drops GPU badge and Settings reflects Canvas2D fallback.
+    await ensureHudExpanded(page);
+    await expect(page.getByText(/1280x720 .* GPU/)).toHaveCount(0);
+
+    // Frames keep animating on the replacement Canvas2D element with zero VideoFrame leaks.
+    const sampleAfterFallback = await sampleCanvas(page);
+    expect(sampleAfterFallback.nonZeroPixels).toBeGreaterThan(100);
+    await expect
+      .poll(async () => (await sampleCanvas(page)).checksum)
+      .not.toBe(sampleAfterFallback.checksum);
+
+    // InputCaptureController.rebindCanvas() keeps mouse and keyboard working on the new canvas.
+    const canvas = page.locator("canvas");
+    const box = await canvas.boundingBox();
+    expect(box).not.toBeNull();
+    await page.mouse.click(box!.x + box!.width * 0.5, box!.y + box!.height * 0.5);
+    await page.keyboard.press("KeyK");
+
+    await expect
+      .poll(async () => {
+        const telemetry = await fetchSyntheticTelemetry(page);
+        return telemetry.input_events.some(
+          (e) => e.type === "key" && e.code === "KeyK" && e.pressed === true,
+        );
+      })
+      .toBe(true);
+
+    const metrics = await readFrameLeakMetrics(page);
+    expect(metrics.openFrames).toBe(0);
   });
 });
