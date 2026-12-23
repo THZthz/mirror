@@ -265,9 +265,16 @@ impl InputInjector for CoreGraphicsInputInjector {
                 if text.is_empty() {
                     return Ok(());
                 }
-                let utf16: Vec<u16> = text.encode_utf16().collect();
+                let chunks = chunk_utf16_preserving_surrogates(&text, 20);
+                if chunks.len() > 1 {
+                    debug!(
+                        chunks = chunks.len(),
+                        chars = text.chars().count(),
+                        "chunking UnicodeText input across multiple CGEvent posts"
+                    );
+                }
                 let source = Self::event_source();
-                for chunk in utf16.chunks(20) {
+                for chunk in chunks {
                     let down = CGEvent::new_keyboard_event(source.as_deref(), 0, true).ok_or_else(
                         || {
                             InputError::InjectionFailed(
@@ -335,5 +342,45 @@ impl InputInjector for CoreGraphicsInputInjector {
                 Ok(())
             }
         }
+    }
+}
+
+
+/// Splits UTF-8 text into UTF-16 code-unit chunks of at most `max_units` without ever
+/// splitting a surrogate pair across chunk boundaries.
+fn chunk_utf16_preserving_surrogates(text: &str, max_units: usize) -> Vec<Vec<u16>> {
+    let limit = max_units.max(2);
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut unit_buf = [0u16; 2];
+
+    for ch in text.chars() {
+        let encoded = ch.encode_utf16(&mut unit_buf);
+        if !current.is_empty() && current.len() + encoded.len() > limit {
+            chunks.push(current);
+            current = Vec::new();
+        }
+        current.extend_from_slice(encoded);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_chunking_never_splits_surrogate_pairs() {
+        let prefix = "a".repeat(19);
+        let text = format!("{prefix}😀b");
+        let chunks = chunk_utf16_preserving_surrogates(&text, 20);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 19);
+        assert_eq!(chunks[1].len(), 3);
+        let roundtrip: Vec<u16> = chunks.into_iter().flatten().collect();
+        assert_eq!(String::from_utf16(&roundtrip).unwrap(), text);
     }
 }

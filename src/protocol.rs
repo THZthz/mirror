@@ -311,6 +311,15 @@ pub enum WireMessage {
     HeartbeatPong { timestamp_ms: u64 },
 }
 
+/// Truncates `text` to at most `max_bytes` without splitting a multi-byte UTF-8 character.
+pub fn truncate_utf8_at_char_boundary(text: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 impl WireMessage {
     pub fn encode(&self) -> Bytes {
         match self {
@@ -411,8 +420,16 @@ impl WireMessage {
                 buf.freeze()
             }
             Self::ClipboardText(text) => {
-                let bytes = text.as_bytes();
-                let capped = &bytes[..bytes.len().min(MAX_CLIPBOARD_BYTES)];
+                let capped_str = truncate_utf8_at_char_boundary(text, MAX_CLIPBOARD_BYTES);
+                if capped_str.len() < text.len() {
+                    tracing::warn!(
+                        original_bytes = text.len(),
+                        truncated_bytes = capped_str.len(),
+                        max_bytes = MAX_CLIPBOARD_BYTES,
+                        "truncated oversized clipboard text at UTF-8 character boundary"
+                    );
+                }
+                let capped = capped_str.as_bytes();
                 let mut buf = BytesMut::with_capacity(COMMON_HEADER_LEN + capped.len());
                 buf.put_u8(PROTOCOL_VERSION);
                 buf.put_u8(MessageType::ClipboardText as u8);
@@ -897,5 +914,17 @@ mod tests {
             preferred_codec: CodecPreference::Auto,
         };
         assert_eq!(h264_only.negotiate_video_codec(), VideoCodec::H264);
+    }
+
+    #[test]
+    fn truncates_clipboard_text_at_utf8_char_boundary() {
+        let text = "a你好😀b";
+        assert_eq!(truncate_utf8_at_char_boundary(text, 0), "");
+        assert_eq!(truncate_utf8_at_char_boundary(text, 1), "a");
+        assert_eq!(truncate_utf8_at_char_boundary(text, 2), "a");
+        assert_eq!(truncate_utf8_at_char_boundary(text, 4), "a你");
+        assert_eq!(truncate_utf8_at_char_boundary(text, 9), "a你好");
+        assert_eq!(truncate_utf8_at_char_boundary(text, 11), "a你好😀");
+        assert_eq!(truncate_utf8_at_char_boundary(text, 100), text);
     }
 }

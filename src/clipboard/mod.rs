@@ -57,26 +57,35 @@ impl Default for MacOsClipboard {
 #[cfg(target_os = "macos")]
 impl ClipboardProvider for MacOsClipboard {
     fn change_count(&self) -> i64 {
+        use objc2::rc::autoreleasepool;
         use objc2_app_kit::NSPasteboard;
-        let pb = NSPasteboard::generalPasteboard();
-        pb.changeCount() as i64
+        autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            pb.changeCount() as i64
+        })
     }
 
     fn read_text(&self) -> Option<String> {
+        use objc2::rc::autoreleasepool;
         use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-        let pb = NSPasteboard::generalPasteboard();
-        let data_type = unsafe { NSPasteboardTypeString };
-        pb.stringForType(data_type).map(|s| s.to_string())
+        autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            let data_type = unsafe { NSPasteboardTypeString };
+            pb.stringForType(data_type).map(|s| s.to_string())
+        })
     }
 
     fn write_text(&self, text: &str) -> bool {
+        use objc2::rc::autoreleasepool;
         use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
         use objc2_foundation::NSString;
-        let pb = NSPasteboard::generalPasteboard();
-        pb.clearContents();
-        let ns_str = NSString::from_str(text);
-        let data_type = unsafe { NSPasteboardTypeString };
-        pb.setString_forType(&ns_str, data_type)
+        autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            pb.clearContents();
+            let ns_str = NSString::from_str(text);
+            let data_type = unsafe { NSPasteboardTypeString };
+            pb.setString_forType(&ns_str, data_type)
+        })
     }
 }
 

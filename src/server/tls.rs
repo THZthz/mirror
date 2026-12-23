@@ -9,7 +9,7 @@ use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use socket2::SockRef;
 use thiserror::Error;
 use tokio::net::TcpStream;
-use tracing::info;
+use tracing::{debug, info, warn};
 
 const CERT_FILENAME: &str = "cert.pem";
 const KEY_FILENAME: &str = "key.pem";
@@ -94,15 +94,13 @@ pub fn ensure_persisted_self_signed_cert(
         path: cert_path.clone(),
         source,
     })?;
-    fs::write(&key_path, key_pair.serialize_pem()).map_err(|source| TlsError::Io {
-        path: key_path.clone(),
-        source,
+    write_private_key_file(&key_path, key_pair.serialize_pem().as_bytes()).map_err(|source| {
+        warn!(path = %key_path.display(), error = %source, "failed to write TLS private key with restricted permissions");
+        TlsError::Io {
+            path: key_path.clone(),
+            source,
+        }
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
-    }
     fs::write(&sans_path, format!("{sans_marker}\n")).map_err(|source| TlsError::Io {
         path: sans_path,
         source,
@@ -119,6 +117,25 @@ pub fn ensure_persisted_self_signed_cert(
         key_path,
         regenerated: true,
     })
+}
+
+fn write_private_key_file(path: &Path, pem: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(pem)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 pub async fn load_or_generate_rustls_config(
@@ -141,7 +158,9 @@ impl LowLatencyTcpAcceptor {
         stream.set_nodelay(true)?;
         // Best-effort bounded send buffer to limit TCP queue buildup over single-port tunnels.
         let sock = SockRef::from(stream);
-        let _ = sock.set_send_buffer_size(BOUNDED_TCP_SEND_BUF_BYTES);
+        if let Err(err) = sock.set_send_buffer_size(BOUNDED_TCP_SEND_BUF_BYTES) {
+            debug!(error = %err, bytes = BOUNDED_TCP_SEND_BUF_BYTES, "failed to cap TCP send buffer size");
+        }
         Ok(())
     }
 }

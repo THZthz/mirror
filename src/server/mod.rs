@@ -331,7 +331,28 @@ async fn login_handler(
         })
         .unwrap_or_else(|| "local".to_owned());
 
-    match state.auth.verify_login(&client_key, &body.password) {
+    let auth_state = Arc::clone(&state);
+    let auth_client_key = client_key.clone();
+    let password = body.password;
+    let outcome = match tokio::task::spawn_blocking(move || {
+        auth_state.auth.verify_login(&auth_client_key, &password)
+    })
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            warn!(error = %err, "blocking login verification task failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "authentication service error".to_owned(),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    match outcome {
         LoginOutcome::Authenticated => {
             let cookie = state.auth.issue_session_cookie();
             let mut resp = (StatusCode::OK, Json(SessionStatusResponse { authenticated: true }))
