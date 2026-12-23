@@ -92,8 +92,11 @@ impl SessionBackend for LiveSessionBackend {
     fn create_capture(&self, config: &Config) -> Result<Box<dyn CaptureSource>, CaptureError> {
         #[cfg(target_os = "macos")]
         {
-            let source =
-                crate::capture::macos::ScreenCaptureKitSource::start(config.fps, config.hidpi)?;
+            let source = crate::capture::macos::ScreenCaptureKitSource::start(
+                config.fps,
+                config.hidpi,
+                config.color_range,
+            )?;
             Ok(Box::new(source))
         }
         #[cfg(not(target_os = "macos"))]
@@ -725,6 +728,7 @@ mod tests {
             bitrate_kbps: 9_000,
             max_bitrate_kbps: 17_000,
             hidpi: true,
+            color_range: crate::config::ColorRange::Full,
             tls_sans: vec!["localhost".into()],
             data_dir: None,
             no_tls: true,

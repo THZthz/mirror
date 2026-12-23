@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use clap::{ArgAction, Parser};
+use clap::{ArgAction, Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -107,6 +107,17 @@ impl ResolutionScale {
     }
 }
 
+/// Luma/chroma range preference for ScreenCaptureKit capture formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorRange {
+    /// Full-range YCbCr (`0..255` / `0..1023`) to preserve desktop shadow detail.
+    #[default]
+    Full,
+    /// Video-range (limited) YCbCr (`16..235` / `64..940`) for compatibility fallback.
+    Video,
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "mirror",
@@ -137,6 +148,10 @@ pub struct Config {
     /// Capture main display at native 2x HiDPI pixel resolution (pass `--hidpi false` to disable)
     #[arg(long, env = "MIRROR_HIDPI", default_value_t = true, action = ArgAction::Set)]
     pub hidpi: bool,
+
+    /// Preferred YCbCr color range for capture (`full` or `video`)
+    #[arg(long, env = "MIRROR_COLOR_RANGE", value_enum, default_value_t = ColorRange::Full)]
+    pub color_range: ColorRange,
 
     /// Comma-separated Subject Alternative Names for persisted self-signed TLS cert
     #[arg(
@@ -210,6 +225,7 @@ mod tests {
             bitrate_kbps: DEFAULT_BITRATE_KBPS,
             max_bitrate_kbps: DEFAULT_MAX_BITRATE_KBPS,
             hidpi: true,
+            color_range: ColorRange::Full,
             tls_sans: vec!["localhost".into()],
             data_dir: None,
             no_tls: true,
@@ -271,6 +287,18 @@ mod tests {
 
         let cfg = Config::try_parse_from(["mirror"]).unwrap();
         assert!(cfg.hidpi);
+    }
+
+    #[test]
+    fn cli_parses_color_range() {
+        let default_cfg = Config::try_parse_from(["mirror"]).unwrap();
+        assert_eq!(default_cfg.color_range, ColorRange::Full);
+
+        let full_cfg = Config::try_parse_from(["mirror", "--color-range", "full"]).unwrap();
+        assert_eq!(full_cfg.color_range, ColorRange::Full);
+
+        let video_cfg = Config::try_parse_from(["mirror", "--color-range", "video"]).unwrap();
+        assert_eq!(video_cfg.color_range, ColorRange::Video);
     }
 
     #[test]

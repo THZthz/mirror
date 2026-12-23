@@ -10,7 +10,7 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
 
 use mirror::clipboard::ClipboardProvider;
-use mirror::config::{Config, QualityPreset, ResolutionScale};
+use mirror::config::{ColorRange, Config, QualityPreset, ResolutionScale};
 use mirror::encode::{CodecPreference, VideoCodec};
 use mirror::input::InputEvent;
 use mirror::protocol::{ClientCapabilitiesPacket, DecodeAckPacket, WireMessage};
@@ -25,6 +25,7 @@ fn test_config(addr: SocketAddr) -> Config {
         bitrate_kbps: 4_000,
         max_bitrate_kbps: 8_000,
         hidpi: false,
+        color_range: ColorRange::Full,
         tls_sans: vec!["localhost".into(), "127.0.0.1".into()],
         data_dir: None,
         no_tls: true,

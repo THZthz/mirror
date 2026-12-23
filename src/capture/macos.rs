@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -9,19 +10,22 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_core_audio_types::{AudioBuffer, AudioBufferList};
-use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFType};
+use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_graphics::{
     CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsMain, CGGetActiveDisplayList,
-    CGMainDisplayID,
+    CGMainDisplayID, kCGColorSpaceSRGB, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2,
 };
 use objc2_core_media::{
     CMBlockBuffer, CMSampleBuffer, CMTime,
     kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
 };
 use objc2_core_video::{
-    CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth,
+    CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
+    kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey,
+    kCVImageBufferYCbCrMatrixKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+    kCVPixelFormatType_444YpCbCr10BiPlanarFullRange, kCVPixelFormatType_ARGB2101010LEPacked,
 };
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
@@ -36,7 +40,7 @@ use super::{
     CaptureError, CaptureReconfigure, CaptureSource, CapturedAudioPcm, CapturedFrame,
     DisplayGeometry, DisplayInfo, FrameBuffer,
 };
-use crate::config::ResolutionScale;
+use crate::config::{ColorRange, ResolutionScale};
 
 /// Debounce after the last live screen update before emitting a still-frame quality refresh.
 const STILL_REFRESH_DELAY: Duration = Duration::from_millis(600);
@@ -86,6 +90,7 @@ struct PendingFrame {
 
 struct OutputIvars {
     state: Arc<(Mutex<SharedCaptureState>, Condvar)>,
+    logged_first_frame_color: AtomicBool,
 }
 
 define_class!(
@@ -128,6 +133,30 @@ define_class!(
                 let height = CVPixelBufferGetHeight(&image_buf) as u32;
                 if width == 0 || height == 0 {
                     return;
+                }
+
+                if !self
+                    .ivars()
+                    .logged_first_frame_color
+                    .swap(true, Ordering::Relaxed)
+                {
+                    let actual_format = CVPixelBufferGetPixelFormatType(&image_buf);
+                    let primaries = unsafe {
+                        cv_buffer_string_attachment(&image_buf, kCVImageBufferColorPrimariesKey)
+                    };
+                    let transfer = unsafe {
+                        cv_buffer_string_attachment(&image_buf, kCVImageBufferTransferFunctionKey)
+                    };
+                    let ycbcr_matrix = unsafe {
+                        cv_buffer_string_attachment(&image_buf, kCVImageBufferYCbCrMatrixKey)
+                    };
+                    info!(
+                        pixel_format = %fourcc_to_string(actual_format),
+                        primaries = primaries.as_deref().unwrap_or("<unset>"),
+                        transfer = transfer.as_deref().unwrap_or("<unset>"),
+                        ycbcr_matrix = ycbcr_matrix.as_deref().unwrap_or("<unset>"),
+                        "ScreenCaptureKit first frame CVPixelBuffer color attachments"
+                    );
                 }
 
                 let ivars = self.ivars();
@@ -174,6 +203,11 @@ define_class!(
     }
 );
 
+fn cv_buffer_string_attachment(image_buf: &CVPixelBuffer, key: &CFString) -> Option<String> {
+    let value = unsafe { image_buf.attachment(key, std::ptr::null_mut()) }?;
+    value.downcast_ref::<CFString>().map(|s| s.to_string())
+}
+
 /// ScreenCaptureKit supplies a status number in the first sample attachment dictionary.
 fn screen_frame_status(sample: &CMSampleBuffer) -> Option<SCFrameStatus> {
     // SAFETY: The retained sample attachment array and its CF objects stay alive during access.
@@ -194,7 +228,10 @@ fn screen_frame_status(sample: &CMSampleBuffer) -> Option<SCFrameStatus> {
 
 impl CaptureDelegate {
     fn new(state: Arc<(Mutex<SharedCaptureState>, Condvar)>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(OutputIvars { state });
+        let this = Self::alloc().set_ivars(OutputIvars {
+            state,
+            logged_first_frame_color: AtomicBool::new(false),
+        });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -411,12 +448,56 @@ impl ActiveStream {
     }
 }
 
+/// Returns the ordered ScreenCaptureKit pixel format candidates for the requested chroma depth and range.
+fn candidate_pixel_formats(high_chroma_10bit: bool, color_range: ColorRange) -> &'static [u32] {
+    match (high_chroma_10bit, color_range) {
+        (true, ColorRange::Full) => &[
+            kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+            kCVPixelFormatType_ARGB2101010LEPacked,
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        ],
+        (true, ColorRange::Video) => &[
+            kCVPixelFormatType_ARGB2101010LEPacked,
+            kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        ],
+        (false, ColorRange::Full) => &[
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        ],
+        (false, ColorRange::Video) => &[kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange],
+    }
+}
+
+fn is_high_chroma_10bit_format(pixel_format: u32) -> bool {
+    pixel_format == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+        || pixel_format == kCVPixelFormatType_ARGB2101010LEPacked
+        || pixel_format == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+}
+
+fn uses_ycbcr_color_matrix_override(pixel_format: u32) -> bool {
+    pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        || pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+}
+
+fn fourcc_to_string(code: u32) -> String {
+    let bytes = code.to_be_bytes();
+    if bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        format!("0x{code:08x}")
+    }
+}
+
 /// Native macOS ScreenCaptureKit capture source supporting multi-display, scaling, and system audio.
 pub struct ScreenCaptureKitSource {
     fps: u32,
     hidpi: bool,
+    color_range: ColorRange,
     scale: ResolutionScale,
     high_chroma_10bit: bool,
+    active_pixel_format: u32,
     capture_audio: bool,
     geometry: DisplayGeometry,
     active: ActiveStream,
@@ -441,6 +522,7 @@ impl ScreenCaptureKitSource {
             width = self.geometry.pixel_width,
             height = self.geometry.pixel_height,
             high_chroma_10bit = self.high_chroma_10bit,
+            color_range = ?self.color_range,
             capture_audio = self.capture_audio,
             "capture reconfigure failed; attempting to restore previous ScreenCaptureKit stream"
         );
@@ -450,13 +532,17 @@ impl ScreenCaptureKitSource {
             self.fps,
             self.hidpi,
             self.high_chroma_10bit,
+            self.color_range,
             self.capture_audio,
             self.started_at,
         ) {
-            Ok(restored) => {
+            Ok((restored, pixel_format)) => {
                 self.active = restored;
+                self.active_pixel_format = pixel_format;
+                self.high_chroma_10bit = is_high_chroma_10bit_format(pixel_format);
                 info!(
                     display_id = self.geometry.display_id,
+                    pixel_format = %fourcc_to_string(pixel_format),
                     "restored previous ScreenCaptureKit stream after reconfigure error"
                 );
             }
@@ -469,20 +555,31 @@ impl ScreenCaptureKitSource {
         }
     }
 
-    pub fn start(fps: u32, hidpi: bool) -> Result<Self, CaptureError> {
+    pub fn start(fps: u32, hidpi: bool, color_range: ColorRange) -> Result<Self, CaptureError> {
         let wake_guard = DisplayWakeGuard::acquire("Mirror remote desktop streaming session");
         let started_at = Instant::now();
         let display_id = CGMainDisplayID();
         let scale = ResolutionScale::Native100;
         let geometry = query_display_geometry(display_id, hidpi, scale);
 
-        let active = start_sc_stream(display_id, geometry, fps, hidpi, false, false, started_at)?;
+        let (active, active_pixel_format) = start_sc_stream(
+            display_id,
+            geometry,
+            fps,
+            hidpi,
+            false,
+            color_range,
+            false,
+            started_at,
+        )?;
 
         Ok(Self {
             fps,
             hidpi,
+            color_range,
             scale,
-            high_chroma_10bit: false,
+            high_chroma_10bit: is_high_chroma_10bit_format(active_pixel_format),
+            active_pixel_format,
             capture_audio: false,
             geometry,
             active,
@@ -497,15 +594,17 @@ impl ScreenCaptureKitSource {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_sc_stream(
     target_display_id: u32,
     geometry: DisplayGeometry,
     fps: u32,
     hidpi: bool,
     high_chroma_10bit: bool,
+    color_range: ColorRange,
     capture_audio: bool,
     started_at: Instant,
-) -> Result<ActiveStream, CaptureError> {
+) -> Result<(ActiveStream, u32), CaptureError> {
     let (tx, rx) = mpsc::sync_channel::<Result<Retained<SCDisplay>, String>>(1);
     let completion = RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
         if !err.is_null() {
@@ -555,130 +654,187 @@ fn start_sc_stream(
         )
     };
 
-    let config = unsafe { SCStreamConfiguration::new() };
-    let pixel_format = if high_chroma_10bit {
-        kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
-    } else {
-        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-    };
-    unsafe {
-        config.setWidth(geometry.pixel_width as usize);
-        config.setHeight(geometry.pixel_height as usize);
-        config.setMinimumFrameInterval(CMTime {
-            value: 1,
-            timescale: fps.max(1) as i32,
-            flags: objc2_core_media::CMTimeFlags(1),
-            epoch: 0,
-        });
-        config.setPixelFormat(pixel_format);
-        config.setShowsCursor(true);
-        config.setCapturesAudio(capture_audio);
-        if capture_audio {
-            config.setSampleRate(AUDIO_SAMPLE_RATE as isize);
-            config.setChannelCount(AUDIO_CHANNELS as isize);
-            config.setExcludesCurrentProcessAudio(true);
-        }
-        config.setQueueDepth(3);
-        config.setCaptureResolution(if hidpi {
-            SCCaptureResolutionType::Best
-        } else {
-            SCCaptureResolutionType::Nominal
-        });
-    }
+    let candidates = candidate_pixel_formats(high_chroma_10bit, color_range);
+    let mut last_error: Option<CaptureError> = None;
 
-    let state = Arc::new((
-        Mutex::new(SharedCaptureState {
-            latest: None,
-            audio_chunks: VecDeque::new(),
-            stopped_error: None,
-            closed: false,
-            started_at,
-            last_screen_status: None,
-        }),
-        Condvar::new(),
-    ));
-    let delegate = CaptureDelegate::new(Arc::clone(&state));
-    let stream_delegate = ProtocolObject::from_ref(&*delegate);
-    let stream_output = ProtocolObject::from_ref(&*delegate);
-
-    let stream = unsafe {
-        SCStream::initWithFilter_configuration_delegate(
-            SCStream::alloc(),
-            &filter,
-            &config,
-            Some(stream_delegate),
-        )
-    };
-
-    let video_queue = DispatchQueue::new("dev.mirror.screencapture", DispatchQueueAttr::SERIAL);
-    unsafe {
-        stream
-            .addStreamOutput_type_sampleHandlerQueue_error(
-                stream_output,
-                SCStreamOutputType::Screen,
-                Some(&video_queue),
-            )
-            .map_err(|err| CaptureError::StreamFailed(err.localizedDescription().to_string()))?;
-    }
-
-    let audio_queue = if capture_audio {
-        let q = DispatchQueue::new("dev.mirror.screencapture.audio", DispatchQueueAttr::SERIAL);
+    for (idx, &pixel_format) in candidates.iter().enumerate() {
+        let config = unsafe { SCStreamConfiguration::new() };
         unsafe {
+            config.setWidth(geometry.pixel_width as usize);
+            config.setHeight(geometry.pixel_height as usize);
+            config.setMinimumFrameInterval(CMTime {
+                value: 1,
+                timescale: fps.max(1) as i32,
+                flags: objc2_core_media::CMTimeFlags(1),
+                epoch: 0,
+            });
+            config.setPixelFormat(pixel_format);
+            // Map the captured desktop into sRGB; only static global CFString constants may be
+            // passed to ScreenCaptureKit's unretained color space/matrix setters.
+            config.setColorSpaceName(kCGColorSpaceSRGB);
+            if uses_ycbcr_color_matrix_override(pixel_format) {
+                config.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
+            }
+            config.setShowsCursor(true);
+            config.setCapturesAudio(capture_audio);
+            if capture_audio {
+                config.setSampleRate(AUDIO_SAMPLE_RATE as isize);
+                config.setChannelCount(AUDIO_CHANNELS as isize);
+                config.setExcludesCurrentProcessAudio(true);
+            }
+            config.setQueueDepth(3);
+            config.setCaptureResolution(if hidpi {
+                SCCaptureResolutionType::Best
+            } else {
+                SCCaptureResolutionType::Nominal
+            });
+        }
+
+        let state = Arc::new((
+            Mutex::new(SharedCaptureState {
+                latest: None,
+                audio_chunks: VecDeque::new(),
+                stopped_error: None,
+                closed: false,
+                started_at,
+                last_screen_status: None,
+            }),
+            Condvar::new(),
+        ));
+        let delegate = CaptureDelegate::new(Arc::clone(&state));
+        let stream_delegate = ProtocolObject::from_ref(&*delegate);
+        let stream_output = ProtocolObject::from_ref(&*delegate);
+
+        let stream = unsafe {
+            SCStream::initWithFilter_configuration_delegate(
+                SCStream::alloc(),
+                &filter,
+                &config,
+                Some(stream_delegate),
+            )
+        };
+
+        let video_queue = DispatchQueue::new("dev.mirror.screencapture", DispatchQueueAttr::SERIAL);
+        let add_video_res = unsafe {
             stream
                 .addStreamOutput_type_sampleHandlerQueue_error(
                     stream_output,
-                    SCStreamOutputType::Audio,
-                    Some(&q),
+                    SCStreamOutputType::Screen,
+                    Some(&video_queue),
                 )
-                .map_err(|err| {
-                    CaptureError::StreamFailed(err.localizedDescription().to_string())
-                })?;
+                .map_err(|err| CaptureError::StreamFailed(err.localizedDescription().to_string()))
+        };
+        if let Err(err) = add_video_res {
+            if idx + 1 < candidates.len() {
+                warn!(
+                    pixel_format = %fourcc_to_string(pixel_format),
+                    error = %err,
+                    "ScreenCaptureKit rejected screen output for pixel format; trying fallback"
+                );
+                last_error = Some(err);
+                continue;
+            }
+            return Err(err);
         }
-        Some(q)
-    } else {
-        None
-    };
 
-    let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), (isize, String)>>(1);
-    let start_block = RcBlock::new(move |err: *mut NSError| {
-        if err.is_null() {
-            let _ = start_tx.send(Ok(()));
+        let audio_queue = if capture_audio {
+            let q = DispatchQueue::new("dev.mirror.screencapture.audio", DispatchQueueAttr::SERIAL);
+            let add_audio_res = unsafe {
+                stream
+                    .addStreamOutput_type_sampleHandlerQueue_error(
+                        stream_output,
+                        SCStreamOutputType::Audio,
+                        Some(&q),
+                    )
+                    .map_err(|err| {
+                        CaptureError::StreamFailed(err.localizedDescription().to_string())
+                    })
+            };
+            if let Err(err) = add_audio_res {
+                if idx + 1 < candidates.len() {
+                    warn!(
+                        pixel_format = %fourcc_to_string(pixel_format),
+                        error = %err,
+                        "ScreenCaptureKit rejected audio output for pixel format; trying fallback"
+                    );
+                    last_error = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+            Some(q)
         } else {
-            let ns_err = unsafe { &*err };
-            let code = ns_err.code();
-            let msg = ns_err.localizedDescription().to_string();
-            let _ = start_tx.send(Err((code, msg)));
+            None
+        };
+
+        let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), (isize, String)>>(1);
+        let start_block = RcBlock::new(move |err: *mut NSError| {
+            if err.is_null() {
+                let _ = start_tx.send(Ok(()));
+            } else {
+                let ns_err = unsafe { &*err };
+                let code = ns_err.code();
+                let msg = ns_err.localizedDescription().to_string();
+                let _ = start_tx.send(Err((code, msg)));
+            }
+        });
+        unsafe {
+            stream.startCaptureWithCompletionHandler(Some(&start_block));
         }
-    });
-    unsafe {
-        stream.startCaptureWithCompletionHandler(Some(&start_block));
+
+        let start_res = start_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| CaptureError::StreamFailed("timed out starting SCStream".into()))
+            .and_then(|res| res.map_err(|(code, msg)| classify_sc_start_error(code, msg)));
+
+        match start_res {
+            Ok(()) => {
+                let active_high_chroma = is_high_chroma_10bit_format(pixel_format);
+                info!(
+                    display_id = target_display_id,
+                    pixel_width = geometry.pixel_width,
+                    pixel_height = geometry.pixel_height,
+                    logical_width = geometry.logical_width,
+                    logical_height = geometry.logical_height,
+                    scale_factor = geometry.scale_factor,
+                    pixel_format = %fourcc_to_string(pixel_format),
+                    color_range = ?color_range,
+                    high_chroma_10bit = active_high_chroma,
+                    capture_audio,
+                    fps,
+                    "ScreenCaptureKit capture started"
+                );
+                return Ok((
+                    ActiveStream {
+                        stream,
+                        _delegate: delegate,
+                        _video_queue: video_queue,
+                        _audio_queue: audio_queue,
+                        state,
+                    },
+                    pixel_format,
+                ));
+            }
+            Err(err @ CaptureError::PermissionDenied(_)) => {
+                return Err(err);
+            }
+            Err(err) => {
+                if idx + 1 < candidates.len() {
+                    warn!(
+                        pixel_format = %fourcc_to_string(pixel_format),
+                        error = %err,
+                        "ScreenCaptureKit failed to start with pixel format; trying fallback"
+                    );
+                    last_error = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
     }
 
-    start_rx
-        .recv_timeout(Duration::from_secs(10))
-        .map_err(|_| CaptureError::StreamFailed("timed out starting SCStream".into()))?
-        .map_err(|(code, msg)| classify_sc_start_error(code, msg))?;
-
-    info!(
-        display_id = target_display_id,
-        pixel_width = geometry.pixel_width,
-        pixel_height = geometry.pixel_height,
-        logical_width = geometry.logical_width,
-        logical_height = geometry.logical_height,
-        scale_factor = geometry.scale_factor,
-        high_chroma_10bit,
-        capture_audio,
-        fps,
-        "ScreenCaptureKit capture started"
-    );
-
-    Ok(ActiveStream {
-        stream,
-        _delegate: delegate,
-        _video_queue: video_queue,
-        _audio_queue: audio_queue,
-        state,
-    })
+    Err(last_error
+        .unwrap_or_else(|| CaptureError::StreamFailed("no capture pixel formats available".into())))
 }
 
 impl CaptureSource for ScreenCaptureKitSource {
@@ -713,45 +869,23 @@ impl CaptureSource for ScreenCaptureKitSource {
             height = next_geometry.pixel_height,
             scale = ?req.scale,
             high_chroma_10bit = req.high_chroma_10bit,
+            color_range = ?self.color_range,
             capture_audio = req.capture_audio,
             "reconfiguring ScreenCaptureKit stream"
         );
 
-        // Fall back to 8-bit 4:2:0 capture if 10-bit 4:2:2 stream creation is rejected.
-        let mut effective_high_chroma = req.high_chroma_10bit;
         self.active.stop();
-        let next_stream = match start_sc_stream(
+        let (next_stream, active_pixel_format) = match start_sc_stream(
             next_display,
             next_geometry,
             self.fps,
             self.hidpi,
-            effective_high_chroma,
+            req.high_chroma_10bit,
+            self.color_range,
             req.capture_audio,
             self.started_at,
         ) {
-            Ok(s) => s,
-            Err(err) if effective_high_chroma => {
-                warn!(
-                    error = %err,
-                    "10-bit 4:2:2 capture unsupported on this display; falling back to 8-bit 4:2:0"
-                );
-                effective_high_chroma = false;
-                match start_sc_stream(
-                    next_display,
-                    next_geometry,
-                    self.fps,
-                    self.hidpi,
-                    false,
-                    req.capture_audio,
-                    self.started_at,
-                ) {
-                    Ok(s) => s,
-                    Err(fallback_err) => {
-                        self.try_restore_previous_stream(&fallback_err);
-                        return Err(fallback_err);
-                    }
-                }
-            }
+            Ok(started) => started,
             Err(err) => {
                 self.try_restore_previous_stream(&err);
                 return Err(err);
@@ -759,9 +893,10 @@ impl CaptureSource for ScreenCaptureKitSource {
         };
 
         self.active = next_stream;
+        self.active_pixel_format = active_pixel_format;
         self.geometry = next_geometry;
         self.scale = req.scale;
-        self.high_chroma_10bit = effective_high_chroma;
+        self.high_chroma_10bit = is_high_chroma_10bit_format(active_pixel_format);
         self.capture_audio = req.capture_audio;
         self.last_sent_buffer = None;
         self.still_refresh_pending = false;
@@ -942,6 +1077,84 @@ mod tests {
             Some(t0),
             t0 + STILL_REFRESH_COOLDOWN + Duration::from_secs(2),
             STILL_REFRESH_COOLDOWN
+        ));
+    }
+
+    #[test]
+    fn candidate_pixel_formats_match_chroma_depth_and_color_range() {
+        assert_eq!(
+            candidate_pixel_formats(true, ColorRange::Full),
+            &[
+                kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+                kCVPixelFormatType_ARGB2101010LEPacked,
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            ]
+        );
+        assert_eq!(
+            candidate_pixel_formats(true, ColorRange::Video),
+            &[
+                kCVPixelFormatType_ARGB2101010LEPacked,
+                kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            ]
+        );
+        assert_eq!(
+            candidate_pixel_formats(false, ColorRange::Full),
+            &[
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            ]
+        );
+        assert_eq!(
+            candidate_pixel_formats(false, ColorRange::Video),
+            &[kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+        );
+    }
+
+    #[test]
+    fn pixel_format_helpers_classify_fourcc_and_matrix_override() {
+        assert_eq!(
+            fourcc_to_string(kCVPixelFormatType_444YpCbCr10BiPlanarFullRange),
+            "xf44"
+        );
+        assert_eq!(
+            fourcc_to_string(kCVPixelFormatType_ARGB2101010LEPacked),
+            "l10r"
+        );
+        assert_eq!(
+            fourcc_to_string(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+            "420f"
+        );
+        assert_eq!(
+            fourcc_to_string(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+            "420v"
+        );
+
+        assert!(is_high_chroma_10bit_format(
+            kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+        ));
+        assert!(is_high_chroma_10bit_format(
+            kCVPixelFormatType_ARGB2101010LEPacked
+        ));
+        assert!(!is_high_chroma_10bit_format(
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        ));
+        assert!(!is_high_chroma_10bit_format(
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        ));
+
+        assert!(uses_ycbcr_color_matrix_override(
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        ));
+        assert!(uses_ycbcr_color_matrix_override(
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        ));
+        assert!(!uses_ycbcr_color_matrix_override(
+            kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+        ));
+        assert!(!uses_ycbcr_color_matrix_override(
+            kCVPixelFormatType_ARGB2101010LEPacked
         ));
     }
 }

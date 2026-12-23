@@ -8,6 +8,7 @@ mod macos_smoke {
     use mirror::capture::CaptureSource;
     use mirror::capture::macos::ScreenCaptureKitSource;
     use mirror::capture::power::DisplayWakeGuard;
+    use mirror::config::ColorRange;
     use mirror::encode::videotoolbox::VideoToolboxEncoder;
     use mirror::encode::{EncoderConfig, VideoEncoder};
 
@@ -22,8 +23,8 @@ mod macos_smoke {
     #[test]
     #[ignore = "requires macOS Screen Recording TCC permission"]
     fn live_capture_and_hardware_encode_benchmark_5s() {
-        let mut capture =
-            ScreenCaptureKitSource::start(60, true).expect("start ScreenCaptureKit main display");
+        let mut capture = ScreenCaptureKitSource::start(60, true, ColorRange::Full)
+            .expect("start ScreenCaptureKit main display");
         let geom = capture.geometry();
         println!(
             "Capturing main display: {}x{} px ({}x{} pt @ {}x)",
