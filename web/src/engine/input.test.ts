@@ -530,4 +530,46 @@ describe("InputCaptureController client-side IME handling", () => {
 
     controller.detach();
   });
+
+  it("rebinds pointer listeners to a new canvas while preserving window keyboard listeners", () => {
+    const events: ClientInputEvent[] = [];
+    const oldCanvasTarget = {
+      ...makeTarget(),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+    };
+    const newCanvasTarget = {
+      ...makeTarget(),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 200, height: 100 }),
+    };
+    const controller = new InputCaptureController({
+      canvas: oldCanvasTarget as unknown as HTMLCanvasElement,
+      onEvent: (e) => events.push(e),
+      isPaused: () => false,
+    });
+    controller.attach();
+
+    controller.rebindCanvas(newCanvasTarget as unknown as HTMLCanvasElement);
+
+    // Old canvas events must no longer be received.
+    oldCanvasTarget.dispatch("pointermove", { clientX: 50, clientY: 50 });
+    expect(events).toEqual([]);
+
+    // New canvas events must normalize against the new canvas rect.
+    newCanvasTarget.dispatch("pointermove", { clientX: 100, clientY: 50 });
+    // Window keyboard events must remain active without re-attaching.
+    winTarget.dispatch("keydown", {
+      code: "KeyA",
+      key: "a",
+      isComposing: false,
+      repeat: false,
+      preventDefault: vi.fn(),
+    });
+
+    expect(events).toEqual([
+      { type: "mouse_move", x: 0.5, y: 0.5 },
+      { type: "key", code: "KeyA", pressed: true },
+    ]);
+
+    controller.detach();
+  });
 });

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MirrorAudioPlayer } from "./audio";
 import { MirrorClient, RECONNECT_BACKOFF_MS, shouldAutoReconnect } from "./client";
 import { MirrorVideoDecoder, selectHevcProbeCodecs } from "./decoder";
+import { selectActiveFilter, WebGpuVideoRenderer } from "./renderer";
 import {
   CAP_FLAG_HEVC_420,
   CAP_FLAG_HEVC_422,
@@ -625,5 +626,171 @@ describe("MirrorClient HEVC RExt probing, refinement debounce, and backpressure 
 
     autoClient.disconnect();
     explicitClient.disconnect();
+  });
+});
+
+describe("WebGPU renderer filter selection, init gating, and lossless canvas rebind", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("selects passthrough, catmull-rom, or lanczos2 based on scale ratio and manual override", () => {
+    expect(selectActiveFilter(1920, 1080, 1920, 1080, "auto")).toBe("passthrough");
+    expect(selectActiveFilter(3840, 2160, 1920, 1080, "auto")).toBe("lanczos2");
+    expect(selectActiveFilter(2560, 1440, 1920, 1080, "auto")).toBe("catmull-rom");
+    expect(selectActiveFilter(1280, 720, 2560, 1440, "auto")).toBe("catmull-rom");
+    expect(selectActiveFilter(1920, 1080, 1920, 1080, "bilinear")).toBe("bilinear");
+    expect(selectActiveFilter(1920, 1080, 1920, 1080, "lanczos2")).toBe("lanczos2");
+    expect(selectActiveFilter(3840, 2160, 1920, 1080, "catmull-rom")).toBe("catmull-rom");
+  });
+
+  it("gates decoder.configure until WebGPU init completes without blocking capability probing, then requests a keyframe", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    let resolveInit!: () => void;
+    const initPromise = new Promise<void>((resolve) => {
+      resolveInit = resolve;
+    });
+    vi.spyOn(WebGpuVideoRenderer, "isSupported").mockReturnValue(true);
+    vi.spyOn(WebGpuVideoRenderer.prototype, "init").mockReturnValue(initPromise);
+
+    const sockets: FakeSocket[] = [];
+    class FakeSocket {
+      static OPEN = 1;
+      static CONNECTING = 0;
+      readyState = FakeSocket.CONNECTING;
+      binaryType = "arraybuffer";
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: ArrayBuffer }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: ((event: { code: number; reason: string; wasClean: boolean }) => void) | null = null;
+      send = vi.fn();
+      close = vi.fn();
+      constructor(public url: string) {
+        sockets.push(this);
+      }
+      open(): void {
+        this.readyState = FakeSocket.OPEN;
+        this.onopen?.();
+      }
+    }
+
+    const configuredConfigs: VideoDecoderConfig[] = [];
+    class FakeVideoDecoder {
+      state: CodecState = "unconfigured";
+      decodeQueueSize = 0;
+      static isConfigSupported = vi.fn().mockResolvedValue({ supported: true });
+      configure(config: VideoDecoderConfig): void {
+        this.state = "configured";
+        configuredConfigs.push(config);
+      }
+      decode(): void {}
+      close(): void {
+        this.state = "closed";
+      }
+    }
+
+    const fakeWindow = {
+      location: { protocol: "https:", host: "127.0.0.1:8443" },
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      setInterval: globalThis.setInterval.bind(globalThis),
+      clearInterval: globalThis.clearInterval.bind(globalThis),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    const fakeDocument = {
+      hidden: false,
+      hasFocus: () => false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    vi.stubGlobal("window", fakeWindow);
+    vi.stubGlobal("document", fakeDocument);
+    vi.stubGlobal("WebSocket", FakeSocket);
+    vi.stubGlobal("VideoDecoder", FakeVideoDecoder);
+
+    const probeVideoSpy = vi
+      .spyOn(MirrorVideoDecoder, "probeVideoCapabilities")
+      .mockResolvedValue({ h264: true, hevc420: true, hevc422: true });
+    vi.spyOn(MirrorAudioPlayer, "probeOpusSupport").mockResolvedValue(true);
+
+    const canvas = {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      focus: vi.fn(),
+      setPointerCapture: vi.fn(),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+      getContext: () => null,
+    } as unknown as HTMLCanvasElement;
+
+    const client = new MirrorClient({
+      canvas,
+      wsUrl: "wss://127.0.0.1:8443/ws",
+      isInputPaused: () => false,
+    });
+    client.connect();
+    const ws = sockets[0];
+    ws.open();
+
+    // First StreamInfo arrives while WebGPU init is still pending.
+    ws.onmessage?.({
+      data: makeStreamInfoPacket({
+        codecId: 2,
+        width: 3840,
+        height: 2160,
+        codecString: "hvc1.4.10.L153.BD.8",
+      }),
+    });
+    // Refined StreamInfo arrives before init completes.
+    ws.onmessage?.({
+      data: makeStreamInfoPacket({
+        codecId: 2,
+        width: 3840,
+        height: 2160,
+        codecString: "hvc1.4.10.L153.B0.8",
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Capability probing must NOT wait for renderer.init(), while decoder.configure() IS gated.
+    expect(probeVideoSpy).toHaveBeenCalledWith(3840, 2160);
+    expect(configuredConfigs).toHaveLength(0);
+
+    // Complete renderer.init() -> configures with latest pendingStreamInfo and requests a keyframe.
+    resolveInit();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(configuredConfigs).toHaveLength(1);
+    expect(configuredConfigs[0].codec).toBe("hvc1.4.10.L153.B0.8");
+    const sentTypes = ws.send.mock.calls.map(([arg]) =>
+      arg instanceof ArrayBuffer ? new DataView(arg).getUint8(1) : -1,
+    );
+    expect(sentTypes).toContain(MessageType.KeyFrameRequest);
+
+    // Rebinding to a fresh Canvas2D element keeps WebSocket open and requests a keyframe.
+    const nextCanvas = {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      focus: vi.fn(),
+      setPointerCapture: vi.fn(),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 200, height: 100 }),
+      getContext: () => null,
+    } as unknown as HTMLCanvasElement;
+
+    ws.send.mockClear();
+    client.rebindCanvas(nextCanvas);
+    expect(ws.close).not.toHaveBeenCalled();
+    expect(client.getRenderDiagnostics().backend).toBe("canvas2d");
+    const rebindTypes = ws.send.mock.calls.map(([arg]) =>
+      arg instanceof ArrayBuffer ? new DataView(arg).getUint8(1) : -1,
+    );
+    expect(rebindTypes).toContain(MessageType.KeyFrameRequest);
+
+    client.disconnect();
   });
 });

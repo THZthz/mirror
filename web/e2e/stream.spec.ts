@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { chromium, expect, test, type Page } from "@playwright/test";
 
 const E2E_PASSWORD = process.env.MIRROR_E2E_PASSWORD ?? "mirror-e2e-secret";
 
@@ -34,11 +34,23 @@ interface CanvasSample {
   checksum: number;
 }
 
+interface RenderDiagnosticsSnapshot {
+  backend: "webgpu" | "canvas2d";
+  canvasFormat: string;
+  sourceSize: { width: number; height: number };
+  outputPhysicalSize: { width: number; height: number };
+  activeFilter: string;
+}
+
 declare global {
   interface Window {
     __mirrorFrameMetrics?: {
       decodedFrames: number;
       closedFrames: number;
+    };
+    __mirrorDebug?: {
+      rerenderLastFrame: () => boolean;
+      getRenderDiagnostics: () => RenderDiagnosticsSnapshot;
     };
   }
 }
@@ -89,12 +101,20 @@ async function readFrameLeakMetrics(page: Page): Promise<FrameLeakMetrics> {
   });
 }
 
+async function readRenderDiagnostics(page: Page): Promise<RenderDiagnosticsSnapshot | null> {
+  return page.evaluate(() => window.__mirrorDebug?.getRenderDiagnostics() ?? null);
+}
+
 async function sampleCanvas(page: Page): Promise<CanvasSample> {
   return page.evaluate(() => {
     const canvas = document.querySelector("canvas");
     if (!canvas || canvas.width === 0 || canvas.height === 0) {
       return { width: 0, height: 0, nonZeroPixels: 0, uniqueColors: 0, checksum: 0 };
     }
+    // Synchronously re-render the last frame into the WebGPU swapchain in the same JS task
+    // before drawImage() so Metal/WebGPU swapchain presentation does not read back blank.
+    window.__mirrorDebug?.rerenderLastFrame();
+
     const scratch = document.createElement("canvas");
     scratch.width = canvas.width;
     scratch.height = canvas.height;
@@ -174,9 +194,18 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
       })
       .toBeGreaterThanOrEqual(5);
 
+    // Verify source resolution via HUD & renderer diagnostics, and physical canvas 16:9 alignment.
+    await ensureHudExpanded(page);
+    await expect(page.getByText(/1280x720/)).toBeVisible();
+    const diag = await readRenderDiagnostics(page);
+    expect(diag).not.toBeNull();
+    expect(diag!.backend).toBe("webgpu");
+    expect(diag!.sourceSize).toEqual({ width: 1280, height: 720 });
+
     const firstSample = await sampleCanvas(page);
-    expect(firstSample.width).toBe(1280);
-    expect(firstSample.height).toBe(720);
+    expect(firstSample.width).toBeGreaterThan(0);
+    expect(firstSample.height).toBeGreaterThan(0);
+    expect(Math.abs(firstSample.width / firstSample.height - 16 / 9)).toBeLessThan(0.02);
     expect(firstSample.nonZeroPixels).toBeGreaterThan(100);
     expect(firstSample.uniqueColors).toBeGreaterThan(8);
 
@@ -275,15 +304,19 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await page.getByRole("button", { name: "Low" }).click();
     await page.getByRole("button", { name: "Done" }).click();
 
-    // Canvas should re-render at 640x360 on H.264 and backend should target display 2.
+    // Source resolution should become 640x360 on H.264 while physical canvas keeps 16:9 alignment.
     await ensureHudExpanded(page);
     await expect(page.getByText(/640x360 .* H\.264/)).toBeVisible();
     await expect
       .poll(async () => {
-        const sample = await sampleCanvas(page);
-        return `${sample.width}x${sample.height}`;
+        const diag = await readRenderDiagnostics(page);
+        return diag ? `${diag.sourceSize.width}x${diag.sourceSize.height}` : "";
       })
       .toBe("640x360");
+
+    const scaledSample = await sampleCanvas(page);
+    expect(Math.abs(scaledSample.width / scaledSample.height - 16 / 9)).toBeLessThan(0.02);
+    expect(scaledSample.nonZeroPixels).toBeGreaterThan(100);
 
     const framesAfterSwitch = (await readFrameLeakMetrics(page)).decodedFrames;
     await expect
@@ -301,5 +334,48 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await ensureHudExpanded(page);
     await page.getByRole("button", { name: "Disconnect" }).click();
     await expect(page.getByRole("button", { name: "Connect" })).toBeVisible();
+  });
+
+  test("falls back cleanly to Canvas2D when WebGPU is unavailable (--disable-gpu)", async ({
+    baseURL,
+  }) => {
+    const channel = process.env.MIRROR_E2E_CHANNEL ?? "chrome";
+    const browser = await chromium.launch({
+      channel,
+      headless: true,
+      args: ["--disable-gpu"],
+    });
+    try {
+      const context = await browser.newContext({
+        baseURL,
+        viewport: { width: 1280, height: 800 },
+      });
+      const page = await context.newPage();
+      await installVideoFrameLeakTracker(page);
+      await login(page);
+
+      await expect(page.locator("canvas")).toBeVisible();
+      await expect
+        .poll(async () => (await readFrameLeakMetrics(page)).decodedFrames)
+        .toBeGreaterThanOrEqual(5);
+
+      const diag = await readRenderDiagnostics(page);
+      expect(diag).not.toBeNull();
+      expect(diag!.backend).toBe("canvas2d");
+      expect(diag!.canvasFormat).toBe("2d");
+
+      const firstSample = await sampleCanvas(page);
+      expect(firstSample.nonZeroPixels).toBeGreaterThan(100);
+      expect(Math.abs(firstSample.width / firstSample.height - 16 / 9)).toBeLessThan(0.02);
+
+      await expect
+        .poll(async () => (await sampleCanvas(page)).checksum)
+        .not.toBe(firstSample.checksum);
+
+      const metrics = await readFrameLeakMetrics(page);
+      expect(metrics.openFrames).toBe(0);
+    } finally {
+      await browser.close();
+    }
   });
 });
