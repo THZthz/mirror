@@ -1,3 +1,5 @@
+use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -16,6 +18,55 @@ use super::{DisplayBounds, InputError, InputEvent, InputInjector};
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(500);
 const DOUBLE_CLICK_DISTANCE_PT: f64 = 6.0;
 
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn TISCopyCurrentKeyboardInputSource() -> *mut c_void;
+    fn TISCopyCurrentASCIICapableKeyboardInputSource() -> *mut c_void;
+    fn TISSelectInputSource(input_source: *mut c_void) -> i32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFEqual(cf1: *const c_void, cf2: *const c_void) -> u8;
+    fn CFRelease(cf: *const c_void);
+}
+
+/// Owned `TISInputSourceRef` released automatically on drop.
+struct OwnedInputSource(NonNull<c_void>);
+
+// SAFETY: CoreFoundation `TISInputSourceRef` objects are immutable CF references that can be
+// retained/released and passed to HIToolbox APIs across threads when synchronized by `Mutex`.
+unsafe impl Send for OwnedInputSource {}
+
+impl OwnedInputSource {
+    fn copy_current() -> Option<Self> {
+        // SAFETY: Returns a newly retained `TISInputSourceRef` or null.
+        NonNull::new(unsafe { TISCopyCurrentKeyboardInputSource() }).map(Self)
+    }
+
+    fn copy_ascii_capable() -> Option<Self> {
+        // SAFETY: Returns a newly retained `TISInputSourceRef` or null.
+        NonNull::new(unsafe { TISCopyCurrentASCIICapableKeyboardInputSource() }).map(Self)
+    }
+
+    fn equals(&self, other: &Self) -> bool {
+        // SAFETY: Both pointers are valid non-null CFTypeRefs.
+        unsafe { CFEqual(self.0.as_ptr(), other.0.as_ptr()) != 0 }
+    }
+
+    fn select(&self) -> i32 {
+        // SAFETY: Pointer is a valid non-null `TISInputSourceRef`.
+        unsafe { TISSelectInputSource(self.0.as_ptr()) }
+    }
+}
+
+impl Drop for OwnedInputSource {
+    fn drop(&mut self) {
+        // SAFETY: Matches the retain from `TISCopy*`.
+        unsafe { CFRelease(self.0.as_ptr()) };
+    }
+}
+
 #[derive(Default)]
 struct PointerState {
     last_point: (f64, f64),
@@ -32,6 +83,7 @@ struct InjectorState {
     modifiers: ModifierState,
     pointer: PointerState,
     post_event_access: Option<(Instant, bool)>,
+    saved_input_source: Option<OwnedInputSource>,
 }
 
 /// CoreGraphics (`CGEvent`) input injector targeting the currently selected display.
@@ -53,6 +105,7 @@ impl CoreGraphicsInputInjector {
                 modifiers: ModifierState::default(),
                 pointer: PointerState::default(),
                 post_event_access: None,
+                saved_input_source: None,
             }),
             target_display_id: AtomicU32::new(CGMainDisplayID()),
         }
@@ -88,9 +141,6 @@ impl CoreGraphicsInputInjector {
         }
         if modifiers.meta() {
             flags |= CGEventFlags::MaskCommand;
-        }
-        if modifiers.caps_lock {
-            flags |= CGEventFlags::MaskAlphaShift;
         }
         flags
     }
@@ -151,6 +201,41 @@ impl InputInjector for CoreGraphicsInputInjector {
             CGMainDisplayID()
         };
         self.target_display_id.store(target, Ordering::Relaxed);
+    }
+
+    fn on_session_start(&self) {
+        let mut state = self.state.lock().expect("input state lock poisoned");
+        let (Some(current), Some(ascii)) = (
+            OwnedInputSource::copy_current(),
+            OwnedInputSource::copy_ascii_capable(),
+        ) else {
+            debug!("unable to query macOS keyboard input sources on session start");
+            return;
+        };
+        if current.equals(&ascii) {
+            return;
+        }
+        let status = ascii.select();
+        if status == 0 {
+            if state.saved_input_source.is_none() {
+                state.saved_input_source = Some(current);
+            }
+            debug!("switched macOS input source to ASCII-capable layout for client IME session");
+        } else {
+            warn!(status, "failed to switch macOS input source to ASCII-capable layout");
+        }
+    }
+
+    fn on_session_end(&self) {
+        let mut state = self.state.lock().expect("input state lock poisoned");
+        if let Some(previous) = state.saved_input_source.take() {
+            let status = previous.select();
+            if status == 0 {
+                debug!("restored previous macOS input source on session end");
+            } else {
+                warn!(status, "failed to restore previous macOS input source on session end");
+            }
+        }
     }
 
     fn inject(&self, event: InputEvent) -> Result<(), InputError> {
@@ -318,6 +403,7 @@ impl InputInjector for CoreGraphicsInputInjector {
                             )
                         },
                     )?;
+                    CGEvent::set_flags(Some(&down), CGEventFlags::empty());
                     unsafe {
                         CGEvent::keyboard_set_unicode_string(
                             Some(&down),
@@ -334,6 +420,7 @@ impl InputInjector for CoreGraphicsInputInjector {
                             )
                         },
                     )?;
+                    CGEvent::set_flags(Some(&up), CGEventFlags::empty());
                     CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&up));
                 }
                 Ok(())

@@ -67,6 +67,10 @@ pub enum InputEvent {
 pub trait InputInjector: Send + Sync {
     fn inject(&self, event: InputEvent) -> Result<(), InputError>;
     fn set_display(&self, _display_id: u32) {}
+    /// Called when an active streaming session begins.
+    fn on_session_start(&self) {}
+    /// Called when an active streaming session ends.
+    fn on_session_end(&self) {}
     /// Whether the platform permits event posting; this is not delivery confirmation.
     fn post_event_access(&self) -> Option<bool> {
         None
@@ -121,6 +125,12 @@ impl InputInjector for ObservedInputInjector {
     }
     fn set_display(&self, display_id: u32) {
         self.inner.set_display(display_id);
+    }
+    fn on_session_start(&self) {
+        self.inner.on_session_start();
+    }
+    fn on_session_end(&self) {
+        self.inner.on_session_end();
     }
     fn post_event_access(&self) -> Option<bool> {
         self.inner.post_event_access()

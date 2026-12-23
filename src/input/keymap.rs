@@ -141,7 +141,6 @@ pub enum ModifierKey {
     AltRight,
     MetaLeft,
     MetaRight,
-    CapsLock,
 }
 
 impl ModifierKey {
@@ -155,7 +154,6 @@ impl ModifierKey {
             "AltRight" => Some(Self::AltRight),
             "MetaLeft" => Some(Self::MetaLeft),
             "MetaRight" => Some(Self::MetaRight),
-            "CapsLock" => Some(Self::CapsLock),
             _ => None,
         }
     }
@@ -170,7 +168,6 @@ impl ModifierKey {
             Self::AltRight => 0x3D,
             Self::MetaLeft => 0x37,
             Self::MetaRight => 0x36,
-            Self::CapsLock => 0x39,
         }
     }
 }
@@ -186,7 +183,6 @@ pub struct ModifierState {
     pub alt_right: bool,
     pub meta_left: bool,
     pub meta_right: bool,
-    pub caps_lock: bool,
 }
 
 impl ModifierState {
@@ -200,11 +196,6 @@ impl ModifierState {
             ModifierKey::AltRight => self.alt_right = pressed,
             ModifierKey::MetaLeft => self.meta_left = pressed,
             ModifierKey::MetaRight => self.meta_right = pressed,
-            ModifierKey::CapsLock => {
-                if pressed {
-                    self.caps_lock = !self.caps_lock;
-                }
-            }
         }
     }
 

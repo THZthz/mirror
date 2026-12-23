@@ -5,6 +5,26 @@ import {
 } from "./keymap";
 import type { ClientInputEvent } from "./protocol";
 
+const LOCAL_IME_SWITCH_CODES = new Set([
+  "CapsLock",
+  "Lang1",
+  "Lang2",
+  "Convert",
+  "NonConvert",
+  "KanaMode",
+  "Alphanumeric",
+  "Hiragana",
+  "Katakana",
+  "ZenkakuHankaku",
+]);
+
+function isDirectUnicodeKey(key: string): boolean {
+  if (!key) return false;
+  const chars = Array.from(key);
+  if (chars.length !== 1) return false;
+  return (chars[0].codePointAt(0) ?? 0) > 0x7f;
+}
+
 export interface NormalizedPoint {
   x: number;
   y: number;
@@ -34,8 +54,9 @@ export interface InputCaptureOptions {
 }
 
 /**
- * Framework-free DOM input listener for mouse, wheel, remapped keyboard, IME composition,
- * paste-triggered clipboard sync, and blur/visibility modifier reset.
+ * Framework-free DOM input listener for mouse, wheel, remapped keyboard, client-side IME
+ * composition and Unicode punctuation forwarding, paste-triggered clipboard sync, and
+ * blur/visibility modifier reset.
  */
 export class InputCaptureController {
   private readonly canvas: HTMLCanvasElement;
@@ -47,6 +68,7 @@ export class InputCaptureController {
   private readonly onFocusSyncClipboard?: () => void;
   private readonly activeRemappedKeys = new Map<string, string>();
   private readonly pendingPasteKeys = new Map<string, { mapped: string; releaseQueued: boolean }>();
+  private readonly suppressedKeyUps = new Set<string>();
   private composing = false;
   private attached = false;
 
@@ -69,6 +91,7 @@ export class InputCaptureController {
     this.canvas.addEventListener("pointerup", this.handlePointerUp);
     this.canvas.addEventListener("wheel", this.handleWheel, { passive: false });
     this.canvas.addEventListener("contextmenu", this.handleContextMenu);
+    this.imeInput?.addEventListener("input", this.handleImeInput);
     window.addEventListener("keydown", this.handleKeyDown);
     window.addEventListener("keyup", this.handleKeyUp);
     window.addEventListener("compositionstart", this.handleCompositionStart);
@@ -89,6 +112,7 @@ export class InputCaptureController {
     this.canvas.removeEventListener("pointerup", this.handlePointerUp);
     this.canvas.removeEventListener("wheel", this.handleWheel);
     this.canvas.removeEventListener("contextmenu", this.handleContextMenu);
+    this.imeInput?.removeEventListener("input", this.handleImeInput);
     window.removeEventListener("keydown", this.handleKeyDown);
     window.removeEventListener("keyup", this.handleKeyUp);
     window.removeEventListener("compositionstart", this.handleCompositionStart);
@@ -100,6 +124,7 @@ export class InputCaptureController {
 
   releaseAll(): void {
     this.activeRemappedKeys.clear();
+    this.suppressedKeyUps.clear();
     if (this.pendingPasteKeys.size > 0) {
       console.debug("[mirror-input] clearing pending paste keys on modifier release");
       this.pendingPasteKeys.clear();
@@ -117,6 +142,22 @@ export class InputCaptureController {
     } else {
       this.canvas.focus({ preventScroll: true });
     }
+  }
+
+  private positionImeInput(clientX: number, clientY: number): void {
+    if (!this.imeInput || !this.imeInput.style) return;
+    const maxX =
+      typeof window !== "undefined" && typeof window.innerWidth === "number"
+        ? Math.max(0, window.innerWidth - 4)
+        : clientX;
+    const maxY =
+      typeof window !== "undefined" && typeof window.innerHeight === "number"
+        ? Math.max(0, window.innerHeight - 4)
+        : clientY;
+    const x = Math.min(maxX, Math.max(0, Math.round(clientX)));
+    const y = Math.min(maxY, Math.max(0, Math.round(clientY)));
+    this.imeInput.style.left = `${x}px`;
+    this.imeInput.style.top = `${y}px`;
   }
 
   private getPoint(e: PointerEvent): NormalizedPoint {
@@ -141,6 +182,7 @@ export class InputCaptureController {
   private handlePointerDown = (e: PointerEvent): void => {
     if (this.isPaused()) return;
     e.preventDefault();
+    this.positionImeInput(e.clientX, e.clientY);
     this.focusInputTarget();
     try {
       this.canvas.setPointerCapture(e.pointerId);
@@ -187,8 +229,33 @@ export class InputCaptureController {
 
   private handleKeyDown = (e: KeyboardEvent): void => {
     if (this.isPaused()) return;
-    // Allow OS IME composition to run inside the hidden textarea without forwarding raw keys.
-    if (this.composing || e.isComposing || e.key === "Process" || e.keyCode === 229) {
+    // Keep local IME toggle keys and active OS IME composition on the client.
+    if (
+      LOCAL_IME_SWITCH_CODES.has(e.code) ||
+      this.composing ||
+      e.isComposing ||
+      e.key === "Process" ||
+      e.key === "Dead" ||
+      e.keyCode === 229
+    ) {
+      return;
+    }
+
+    // Forward direct non-ASCII characters (such as CJK punctuation emitted without composition)
+    // as Unicode text so the host ASCII layout does not convert them into Latin keys.
+    if (
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      !this.isRemoteCommandHeld() &&
+      isDirectUnicodeKey(e.key)
+    ) {
+      e.preventDefault();
+      this.suppressedKeyUps.add(e.code);
+      if (this.imeInput) {
+        this.imeInput.value = "";
+      }
+      this.onEvent({ type: "unicode_text", text: e.key });
       return;
     }
 
@@ -224,7 +291,19 @@ export class InputCaptureController {
 
   private handleKeyUp = (e: KeyboardEvent): void => {
     if (this.isPaused()) return;
-    if (this.composing || e.isComposing || e.key === "Process" || e.keyCode === 229) {
+    if (
+      LOCAL_IME_SWITCH_CODES.has(e.code) ||
+      this.composing ||
+      e.isComposing ||
+      e.key === "Process" ||
+      e.key === "Dead" ||
+      e.keyCode === 229
+    ) {
+      return;
+    }
+
+    if (this.suppressedKeyUps.delete(e.code)) {
+      e.preventDefault();
       return;
     }
 
@@ -250,13 +329,24 @@ export class InputCaptureController {
 
   private handleCompositionEnd = (e: CompositionEvent): void => {
     this.composing = false;
+    const text = e.data || this.imeInput?.value || "";
     if (this.imeInput) {
       this.imeInput.value = "";
     }
-    if (this.isPaused()) return;
-    if (e.data) {
-      this.onEvent({ type: "unicode_text", text: e.data });
+    if (this.isPaused() || !text) return;
+    this.onEvent({ type: "unicode_text", text });
+  };
+
+  private handleImeInput = (): void => {
+    if (this.composing || !this.imeInput) {
+      return;
     }
+    const text = this.imeInput.value;
+    this.imeInput.value = "";
+    if (this.isPaused() || !text) {
+      return;
+    }
+    this.onEvent({ type: "unicode_text", text });
   };
 
   private handleBlur = (): void => {

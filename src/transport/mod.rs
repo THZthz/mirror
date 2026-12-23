@@ -406,6 +406,15 @@ pub async fn run_wss_session(
         }
     };
 
+    struct SessionInputGuard(Arc<dyn InputInjector>);
+    impl Drop for SessionInputGuard {
+        fn drop(&mut self) {
+            self.0.on_session_end();
+        }
+    }
+    input.on_session_start();
+    let _input_session_guard = SessionInputGuard(Arc::clone(&input));
+
     let initial_info = build_stream_info(
         encoder.codec(),
         geometry,

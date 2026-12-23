@@ -150,3 +150,163 @@ describe("InputCaptureController Cmd+V async paste ordering", () => {
     controller.detach();
   });
 });
+
+describe("InputCaptureController client-side IME handling", () => {
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  let winTarget: ReturnType<typeof makeTarget> & { innerWidth: number; innerHeight: number };
+  let docTarget: ReturnType<typeof makeTarget> & { hidden: boolean };
+
+  beforeEach(() => {
+    winTarget = { ...makeTarget(), innerWidth: 1280, innerHeight: 800 };
+    docTarget = { ...makeTarget(), hidden: false };
+    vi.stubGlobal("window", winTarget);
+    vi.stubGlobal("document", docTarget);
+  });
+
+  afterEach(() => {
+    vi.stubGlobal("window", origWindow);
+    vi.stubGlobal("document", origDocument);
+  });
+
+  it("does not forward or prevent local IME toggle keys such as CapsLock and Lang1", () => {
+    const events: ClientInputEvent[] = [];
+    const canvas = makeTarget() as unknown as HTMLCanvasElement;
+    const controller = new InputCaptureController({
+      canvas,
+      onEvent: (e) => events.push(e),
+      isPaused: () => false,
+    });
+    controller.attach();
+
+    const preventCaps = vi.fn();
+    const preventLang = vi.fn();
+    winTarget.dispatch("keydown", {
+      code: "CapsLock",
+      key: "CapsLock",
+      repeat: false,
+      isComposing: false,
+      keyCode: 20,
+      preventDefault: preventCaps,
+    });
+    winTarget.dispatch("keyup", {
+      code: "CapsLock",
+      key: "CapsLock",
+      isComposing: false,
+      keyCode: 20,
+      preventDefault: preventCaps,
+    });
+    winTarget.dispatch("keydown", {
+      code: "Lang1",
+      key: "HangulMode",
+      repeat: false,
+      isComposing: false,
+      keyCode: 21,
+      preventDefault: preventLang,
+    });
+
+    expect(preventCaps).not.toHaveBeenCalled();
+    expect(preventLang).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+
+    controller.detach();
+  });
+
+  it("forwards non-ASCII punctuation as unicode_text and suppresses its matching keyup", () => {
+    const events: ClientInputEvent[] = [];
+    const canvas = makeTarget() as unknown as HTMLCanvasElement;
+    const imeInput = { ...makeTarget(), value: "", style: { left: "0px", top: "0px" } };
+    const controller = new InputCaptureController({
+      canvas,
+      imeInput: imeInput as unknown as HTMLTextAreaElement,
+      onEvent: (e) => events.push(e),
+      isPaused: () => false,
+    });
+    controller.attach();
+
+    const preventDown = vi.fn();
+    const preventUp = vi.fn();
+    winTarget.dispatch("keydown", {
+      code: "Comma",
+      key: "，",
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      repeat: false,
+      isComposing: false,
+      keyCode: 188,
+      preventDefault: preventDown,
+    });
+    winTarget.dispatch("keyup", {
+      code: "Comma",
+      key: "，",
+      isComposing: false,
+      keyCode: 188,
+      preventDefault: preventUp,
+    });
+
+    expect(preventDown).toHaveBeenCalledTimes(1);
+    expect(preventUp).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([{ type: "unicode_text", text: "，" }]);
+
+    controller.detach();
+  });
+
+  it("sends composed text once on compositionend and falls back to input events outside composition", () => {
+    const events: ClientInputEvent[] = [];
+    const canvas = makeTarget() as unknown as HTMLCanvasElement;
+    const imeInput = { ...makeTarget(), value: "", style: { left: "0px", top: "0px" } };
+    const controller = new InputCaptureController({
+      canvas,
+      imeInput: imeInput as unknown as HTMLTextAreaElement,
+      onEvent: (e) => events.push(e),
+      isPaused: () => false,
+    });
+    controller.attach();
+
+    // Composition flow followed by trailing input event should not duplicate.
+    winTarget.dispatch("compositionstart", {});
+    imeInput.value = "你好";
+    imeInput.dispatch("input", {});
+    winTarget.dispatch("compositionend", { data: "你好" });
+    imeInput.dispatch("input", {});
+
+    // Direct non-composition IME commit into textarea.
+    imeInput.value = "世界";
+    imeInput.dispatch("input", {});
+
+    expect(events).toEqual([
+      { type: "unicode_text", text: "你好" },
+      { type: "unicode_text", text: "世界" },
+    ]);
+    expect(imeInput.value).toBe("");
+
+    controller.detach();
+  });
+
+  it("repositions the hidden IME textarea near pointerdown coordinates", () => {
+    const events: ClientInputEvent[] = [];
+    const canvas = makeTarget();
+    const imeInput = { ...makeTarget(), value: "", style: { left: "0px", top: "0px" } };
+    const controller = new InputCaptureController({
+      canvas: canvas as unknown as HTMLCanvasElement,
+      imeInput: imeInput as unknown as HTMLTextAreaElement,
+      onEvent: (e) => events.push(e),
+      isPaused: () => false,
+    });
+    controller.attach();
+
+    canvas.dispatch("pointerdown", {
+      button: 0,
+      clientX: 320.4,
+      clientY: 240.6,
+      pointerId: 1,
+      preventDefault: vi.fn(),
+    });
+
+    expect(imeInput.style.left).toBe("320px");
+    expect(imeInput.style.top).toBe("241px");
+
+    controller.detach();
+  });
+});
