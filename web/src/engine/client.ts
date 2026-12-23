@@ -47,6 +47,7 @@ export interface MirrorClientOptions {
   isInputPaused: () => boolean;
   getModifierMode?: () => EffectiveModifierMode;
   onConnected?: () => void;
+  onReconnecting?: (attempt: number, delayMs: number, reason: string) => void;
   onDisconnected?: (reason: string) => void;
   onStats?: (stats: ClientStatsSnapshot) => void;
   onStreamInfo?: (info: StreamInfoPacket) => void;
@@ -61,6 +62,27 @@ const HEARTBEAT_PING_INTERVAL_MS = 5_000;
 const PASTE_SYNC_TIMEOUT_MS = 1500;
 const MAX_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
 
+export const RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000] as const;
+
+export function shouldAutoReconnect(code: number, reason: string, userClosed: boolean): boolean {
+  if (userClosed || code === 1000) return false;
+  const lower = reason.toLowerCase();
+  if (
+    code === 1008 ||
+    code === 4001 ||
+    code === 4003 ||
+    lower.includes("auth") ||
+    lower.includes("unauthorized") ||
+    lower.includes("forbidden") ||
+    lower.includes("permission") ||
+    lower.includes("declined") ||
+    lower.includes("screen recording")
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Framework-free streaming session client driving Binary WSS, WebCodecs video/audio decode,
  * capability negotiation, clipboard sync, and raw input/IME capture.
@@ -73,6 +95,8 @@ export class MirrorClient {
   private ws: WebSocket | null = null;
   private statsTimer: number | null = null;
   private pingTimer: number | null = null;
+  private reconnectTimer: number | null = null;
+  private reconnectAttempt = 0;
   private closed = false;
 
   private framesInWindow = 0;
@@ -158,6 +182,8 @@ export class MirrorClient {
 
     ws.onopen = () => {
       console.info("[mirror-engine] WebSocket connected", { url });
+      this.reconnectAttempt = 0;
+      this.clearReconnectTimer();
       this.lastStatsAt = performance.now();
       this.inputCapture.attach();
       this.startTimers();
@@ -191,6 +217,27 @@ export class MirrorClient {
         const displayReason = event.reason
           ? `${event.reason} (code ${event.code})`
           : `closed (code ${event.code})`;
+        if (
+          shouldAutoReconnect(event.code, event.reason ?? "", this.closed) &&
+          this.reconnectAttempt < RECONNECT_BACKOFF_MS.length
+        ) {
+          const delayMs = RECONNECT_BACKOFF_MS[this.reconnectAttempt];
+          this.reconnectAttempt += 1;
+          console.info("[mirror-engine] scheduling auto-reconnect", {
+            attempt: this.reconnectAttempt,
+            delayMs,
+            reason: displayReason,
+          });
+          this.options.onReconnecting?.(this.reconnectAttempt, delayMs, displayReason);
+          this.clearReconnectTimer();
+          this.reconnectTimer = window.setTimeout(() => {
+            this.reconnectTimer = null;
+            if (!this.closed) {
+              this.connect();
+            }
+          }, delayMs);
+          return;
+        }
         this.options.onDisconnected?.(displayReason);
       }
     };
@@ -364,8 +411,17 @@ export class MirrorClient {
     this.sendBinary(encodeKeyFrameRequest());
   }
 
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
   disconnect(): void {
     this.closed = true;
+    this.clearReconnectTimer();
+    this.reconnectAttempt = 0;
     this.stopTimers();
     this.inputCapture.detach();
     if (

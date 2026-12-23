@@ -91,6 +91,11 @@ export function App() {
         clientRef.current?.setQualityPreset(qualityPreset);
         clientRef.current?.setResolutionScale(resolutionScale);
       },
+      onReconnecting: (attempt, _delayMs, reason) => {
+        setAudioEnabled(false);
+        setLastError(`Connection lost (${reason}). Reconnecting (attempt ${attempt})…`);
+        setStatus("connecting");
+      },
       onDisconnected: (reason) => {
         setAudioEnabled(false);
         setLastError(`Session ended: ${reason}`);

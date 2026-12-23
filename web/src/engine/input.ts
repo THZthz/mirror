@@ -69,7 +69,11 @@ export class InputCaptureController {
   private readonly onBeforePaste?: () => Promise<void>;
   private readonly onFocusSyncClipboard?: () => void;
   private readonly activeRemappedKeys = new Map<string, string>();
-  private readonly pendingPasteKeys = new Map<string, { mapped: string; releaseQueued: boolean }>();
+  private readonly pendingPasteKeys = new Map<
+    string,
+    { mapped: string; token: number; releaseQueued: boolean; queuedModifierKeyUps: string[] }
+  >();
+  private nextPasteToken = 1;
   private readonly suppressedKeyUps = new Set<string>();
   private composing = false;
   private attached = false;
@@ -269,12 +273,18 @@ export class InputCaptureController {
     // KeyV keydown/keyup strictly ordered even if the user releases V during the async sync.
     if (!e.repeat && mapped === "KeyV" && this.isRemoteCommandHeld() && this.onBeforePaste) {
       this.activeRemappedKeys.set(e.code, mapped);
-      this.pendingPasteKeys.set(e.code, { mapped, releaseQueued: false });
+      const token = this.nextPasteToken++;
+      this.pendingPasteKeys.set(e.code, {
+        mapped,
+        token,
+        releaseQueued: false,
+        queuedModifierKeyUps: [],
+      });
       console.debug("[mirror-input] deferring Cmd+V keydown until clipboard sync completes");
       void this.onBeforePaste().finally(() => {
         const pending = this.pendingPasteKeys.get(e.code);
-        if (!pending) {
-          console.debug("[mirror-input] skipping deferred Cmd+V keydown after releaseAll");
+        if (!pending || pending.token !== token) {
+          console.debug("[mirror-input] skipping stale or cleared deferred Cmd+V keydown");
           return;
         }
         this.pendingPasteKeys.delete(e.code);
@@ -282,6 +292,10 @@ export class InputCaptureController {
         if (pending.releaseQueued) {
           console.debug("[mirror-input] flushing queued Cmd+V keyup after delayed keydown");
           this.onEvent({ type: "key", code: pending.mapped, pressed: false });
+        }
+        for (const modCode of pending.queuedModifierKeyUps) {
+          console.debug("[mirror-input] flushing queued Command keyup after delayed Cmd+V");
+          this.onEvent({ type: "key", code: modCode, pressed: false });
         }
       });
       return;
@@ -320,6 +334,24 @@ export class InputCaptureController {
 
     const mapped =
       this.activeRemappedKeys.get(e.code) ?? remapKeyboardCode(e.code, this.getModifierMode());
+
+    if (this.pendingPasteKeys.size > 0 && isRemoteCommandCode(mapped)) {
+      let latestPending:
+        | { mapped: string; token: number; releaseQueued: boolean; queuedModifierKeyUps: string[] }
+        | undefined;
+      for (const entry of this.pendingPasteKeys.values()) {
+        if (!latestPending || entry.token > latestPending.token) {
+          latestPending = entry;
+        }
+      }
+      if (latestPending && !latestPending.queuedModifierKeyUps.includes(mapped)) {
+        latestPending.queuedModifierKeyUps.push(mapped);
+      }
+      this.activeRemappedKeys.delete(e.code);
+      e.preventDefault();
+      console.debug("[mirror-input] queueing Command keyup behind deferred Cmd+V");
+      return;
+    }
     this.activeRemappedKeys.delete(e.code);
     e.preventDefault();
     this.onEvent({ type: "key", code: mapped, pressed: false });
