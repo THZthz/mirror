@@ -28,6 +28,7 @@ fn test_config(addr: SocketAddr) -> Config {
         tls_sans: vec!["localhost".into(), "127.0.0.1".into()],
         data_dir: None,
         no_tls: true,
+        trust_proxy: false,
         synthetic: true,
     }
 }

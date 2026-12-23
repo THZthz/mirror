@@ -142,6 +142,10 @@ pub struct Config {
     #[arg(long, env = "MIRROR_NO_TLS", default_value_t = false)]
     pub no_tls: bool,
 
+    /// Trust X-Forwarded-For from loopback reverse proxies when resolving login client IPs
+    #[arg(long, env = "MIRROR_TRUST_PROXY", default_value_t = false)]
+    pub trust_proxy: bool,
+
     /// Use an in-memory synthetic frame source and recording input sink (no macOS TCC required)
     #[arg(long, env = "MIRROR_SYNTHETIC", default_value_t = false)]
     pub synthetic: bool,
@@ -196,6 +200,7 @@ mod tests {
             tls_sans: vec!["localhost".into()],
             data_dir: None,
             no_tls: true,
+            trust_proxy: false,
             synthetic: false,
         }
     }

@@ -254,6 +254,13 @@ impl AppState {
         info!(session_id, "registered active streaming session");
         (session_id, cancel_rx, done_tx, capture_observation)
     }
+
+    async fn clear_session(&self, session_id: u64) {
+        let mut guard = self.active_session.lock().await;
+        if guard.as_ref().is_some_and(|session| session.id == session_id) {
+            *guard = None;
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -478,22 +485,39 @@ async fn synthetic_state_handler(
     Json(telemetry).into_response()
 }
 
+fn forwarded_client_ip(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_string())
+}
+
+fn resolve_login_client_key(
+    headers: &HeaderMap,
+    peer_ip: Option<std::net::IpAddr>,
+    trust_proxy: bool,
+) -> String {
+    match peer_ip {
+        Some(ip) if trust_proxy && ip.is_loopback() => {
+            forwarded_client_ip(headers).unwrap_or_else(|| ip.to_string())
+        }
+        Some(ip) => ip.to_string(),
+        None if trust_proxy => forwarded_client_ip(headers).unwrap_or_else(|| "local".to_owned()),
+        None => "local".to_owned(),
+    }
+}
+
 async fn login_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<LoginRequest>,
 ) -> Response {
-    let client_key = connect_info
-        .map(|Extension(ci)| ci.0.ip().to_string())
-        .or_else(|| {
-            headers
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next())
-                .map(|s| s.trim().to_owned())
-        })
-        .unwrap_or_else(|| "local".to_owned());
+    let peer_ip = connect_info.map(|Extension(ci)| ci.0.ip());
+    let client_key = resolve_login_client_key(&headers, peer_ip, state.config.trust_proxy);
 
     let auth_state = Arc::clone(&state);
     let auth_client_key = client_key.clone();
@@ -626,6 +650,7 @@ async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Respons
                 )
                 .await;
                 let _ = done_tx.send(true);
+                state_for_session.clear_session(session_id).await;
                 return;
             }
         };
@@ -644,6 +669,7 @@ async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Respons
         run_wss_session(socket, capture, input, clipboard, clipboard_images, params, cancel_rx).await;
         info!(session_id, "streaming session disconnected");
         let _ = done_tx.send(true);
+        state_for_session.clear_session(session_id).await;
     })
 }
 
@@ -700,6 +726,7 @@ mod tests {
             tls_sans: vec!["localhost".into()],
             data_dir: None,
             no_tls: true,
+            trust_proxy: false,
             synthetic: true,
         }
     }
@@ -1051,5 +1078,61 @@ mod tests {
         let other = format_capture_close_reason(&CaptureError::UnsupportedPlatform);
         assert!(other.len() <= 123);
         assert!(other.contains("Capture failed:"));
+    }
+
+    #[test]
+    fn resolve_login_client_key_trusts_forwarded_ip_only_from_loopback_proxy() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.10, 10.0.0.1"),
+        );
+
+        let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let remote: std::net::IpAddr = "198.51.100.5".parse().unwrap();
+
+        assert_eq!(
+            resolve_login_client_key(&headers, Some(loopback), true),
+            "203.0.113.10"
+        );
+        assert_eq!(
+            resolve_login_client_key(&headers, Some(loopback), false),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            resolve_login_client_key(&headers, Some(remote), true),
+            "198.51.100.5"
+        );
+
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert("x-forwarded-for", HeaderValue::from_static("not-an-ip"));
+        assert_eq!(
+            resolve_login_client_key(&bad_headers, Some(loopback), true),
+            "127.0.0.1"
+        );
+        assert_eq!(resolve_login_client_key(&headers, None, false), "local");
+        assert_eq!(
+            resolve_login_client_key(&headers, None, true),
+            "203.0.113.10"
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_session_only_removes_matching_session_id() {
+        let state = AppState::new(test_config(), Arc::new(SyntheticSessionBackend::new(640, 360)));
+        let (first_id, _first_cancel, first_done, _) = state.register_session().await;
+        let _ = first_done.send(true);
+        state.clear_session(first_id).await;
+        assert!(state.active_session.lock().await.is_none());
+
+        let (second_id, _second_cancel, _second_done, _) = state.register_session().await;
+        // Clearing an older id must not disturb the newer active session.
+        state.clear_session(first_id).await;
+        assert_eq!(
+            state.active_session.lock().await.as_ref().map(|s| s.id),
+            Some(second_id)
+        );
+        state.clear_session(second_id).await;
+        assert!(state.active_session.lock().await.is_none());
     }
 }
