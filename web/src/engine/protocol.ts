@@ -6,6 +6,7 @@ export const DECODE_ACK_LEN = 16;
 export const HEARTBEAT_LEN = 12;
 export const SELECT_DISPLAY_LEN = 8;
 export const STREAM_INFO_HEADER_LEN = 24;
+export const CLIPBOARD_IMAGE_READY_LEN = 16;
 
 export const FLAG_KEYFRAME = 0x01;
 export const FLAG_CODEC_CONFIG = 0x02;
@@ -38,6 +39,7 @@ export const MessageType = {
   SetAudioEnabled: 0x0a,
   AudioFrame: 0x0b,
   ClipboardText: 0x0c,
+  ClipboardImageReady: 0x0d,
   InputEvent: 0x10,
   HeartbeatPing: 0x20,
   HeartbeatPong: 0x21,
@@ -104,6 +106,7 @@ export type ServerMessage =
   | { type: "stream_info"; info: StreamInfoPacket }
   | { type: "display_list"; list: DisplayListPacket }
   | { type: "clipboard_text"; text: string }
+  | { type: "clipboard_image_ready"; imageId: bigint; byteLen: number }
   | { type: "heartbeat_ping"; timestampMs: bigint }
   | { type: "heartbeat_pong"; timestampMs: bigint };
 
@@ -232,6 +235,17 @@ export function decodeServerMessage(buffer: ArrayBuffer): ServerMessage {
       return { type: "clipboard_text", text };
     }
 
+    case MessageType.ClipboardImageReady: {
+      if (buffer.byteLength < CLIPBOARD_IMAGE_READY_LEN) {
+        throw new Error(`Truncated ClipboardImageReady: ${buffer.byteLength} bytes`);
+      }
+      return {
+        type: "clipboard_image_ready",
+        imageId: view.getBigUint64(4, false),
+        byteLen: view.getUint32(12, false),
+      };
+    }
+
     case MessageType.HeartbeatPing: {
       if (buffer.byteLength < HEARTBEAT_LEN) {
         throw new Error(`Truncated HeartbeatPing: ${buffer.byteLength} bytes`);
@@ -345,6 +359,18 @@ export function encodeClipboardText(text: string): ArrayBuffer {
   view.setUint8(2, 0);
   view.setUint8(3, 0);
   new Uint8Array(buf, COMMON_HEADER_LEN).set(encoded);
+  return buf;
+}
+
+export function encodeClipboardImageReady(imageId: bigint, byteLen: number): ArrayBuffer {
+  const buf = new ArrayBuffer(CLIPBOARD_IMAGE_READY_LEN);
+  const view = new DataView(buf);
+  view.setUint8(0, PROTOCOL_VERSION);
+  view.setUint8(1, MessageType.ClipboardImageReady);
+  view.setUint8(2, 0);
+  view.setUint8(3, 0);
+  view.setBigUint64(4, imageId, false);
+  view.setUint32(12, byteLen >>> 0, false);
   return buf;
 }
 

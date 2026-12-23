@@ -116,7 +116,10 @@ export function App() {
         });
       },
       onRemoteClipboard: (text) => {
-        setRemoteClipboard(text);
+        setRemoteClipboard(text ? { kind: "text", text } : null);
+      },
+      onRemoteClipboardImage: (info) => {
+        setRemoteClipboard({ kind: "image", imageId: info.imageId, byteLen: info.byteLen });
       },
       onStats: (stats) => {
         updateStats(stats);
@@ -184,13 +187,15 @@ export function App() {
   }, []);
 
   const handleCopyRemoteClipboard = useCallback(async () => {
-    const text = useMirrorStore.getState().remoteClipboard;
-    if (text && navigator.clipboard?.writeText) {
+    const remote = useMirrorStore.getState().remoteClipboard;
+    if (remote?.kind === "text" && navigator.clipboard?.writeText) {
       try {
-        await navigator.clipboard.writeText(text);
-      } catch {
-        // Ignore clipboard denial.
+        await navigator.clipboard.writeText(remote.text);
+      } catch (err) {
+        console.warn("[mirror-ui] failed to copy remote clipboard text", err);
       }
+    } else if (remote?.kind === "image") {
+      await clientRef.current?.copyRemoteClipboardImage(remote.imageId);
     }
     clientRef.current?.focusInput();
   }, []);

@@ -53,11 +53,13 @@ export interface MirrorClientOptions {
   onDisplayList?: (list: DisplayListPacket) => void;
   onCapabilitiesProbed?: (caps: ClientCapabilitiesSnapshot) => void;
   onRemoteClipboard?: (text: string) => void;
+  onRemoteClipboardImage?: (info: { imageId: string; byteLen: number }) => void;
 }
 
 const STATS_INTERVAL_MS = 500;
 const HEARTBEAT_PING_INTERVAL_MS = 5_000;
-const PASTE_SYNC_TIMEOUT_MS = 80;
+const PASTE_SYNC_TIMEOUT_MS = 1500;
+const MAX_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
 
 /**
  * Framework-free streaming session client driving Binary WSS, WebCodecs video/audio decode,
@@ -93,6 +95,7 @@ export class MirrorClient {
   private preferredCodec: CodecPreferenceWire;
   private consecutiveDecodeErrors = 0;
   private lastSyncedClipboard = "";
+  private lastSyncedImageFingerprint = "";
   private readonly pendingAckSeqs = new Map<number, { seq: number; timestampUs: bigint }>();
 
   constructor(options: MirrorClientOptions) {
@@ -228,11 +231,113 @@ export class MirrorClient {
   sendClipboardText(text: string): void {
     if (!text) return;
     this.lastSyncedClipboard = text;
+    this.lastSyncedImageFingerprint = "";
     this.sendBinary(encodeClipboardText(text));
   }
 
+  async uploadClipboardImage(pngBytes: Uint8Array, fingerprint?: string): Promise<boolean> {
+    if (pngBytes.byteLength === 0) {
+      return false;
+    }
+    if (pngBytes.byteLength > MAX_CLIPBOARD_IMAGE_BYTES) {
+      console.warn(
+        `[mirror-engine] skipped clipboard image upload: ${pngBytes.byteLength} bytes exceeds ${MAX_CLIPBOARD_IMAGE_BYTES}-byte limit`,
+      );
+      return false;
+    }
+    const fp = fingerprint ?? (await fingerprintBytes(pngBytes));
+    if (fp === this.lastSyncedImageFingerprint) {
+      return false;
+    }
+    try {
+      const resp = await fetch("/api/clipboard/image", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "image/png" },
+        body: toArrayBuffer(pngBytes),
+      });
+      if (!resp.ok) {
+        console.warn(`[mirror-engine] clipboard image upload failed with HTTP ${resp.status}`);
+        return false;
+      }
+      this.lastSyncedImageFingerprint = fp;
+      this.lastSyncedClipboard = "";
+      return true;
+    } catch (err) {
+      console.warn("[mirror-engine] clipboard image upload failed", err);
+      return false;
+    }
+  }
+
+  async copyRemoteClipboardImage(imageId: string): Promise<boolean> {
+    if (
+      typeof navigator === "undefined" ||
+      typeof ClipboardItem === "undefined" ||
+      !navigator.clipboard?.write
+    ) {
+      console.warn("[mirror-engine] browser does not support writing clipboard images");
+      return false;
+    }
+    try {
+      const imagePromise = fetch(
+        `/api/clipboard/image?id=${encodeURIComponent(imageId)}`,
+        { credentials: "same-origin", cache: "no-store" },
+      ).then(async (resp) => {
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        const buf = await resp.arrayBuffer();
+        const fp = await fingerprintBytes(new Uint8Array(buf));
+        this.lastSyncedImageFingerprint = fp;
+        this.lastSyncedClipboard = "";
+        return new Blob([buf], { type: "image/png" });
+      });
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": imagePromise })]);
+      return true;
+    } catch (err) {
+      console.warn("[mirror-engine] failed to copy remote clipboard image", err);
+      return false;
+    }
+  }
+
   async syncClipboardFromBrowser(): Promise<boolean> {
-    if (typeof navigator === "undefined" || !navigator.clipboard?.readText) {
+    if (typeof navigator === "undefined" || !navigator.clipboard) {
+      return false;
+    }
+
+    if (typeof navigator.clipboard.read === "function") {
+      try {
+        const items = await navigator.clipboard.read();
+        for (const item of items) {
+          const pngBlob = await extractPngFromClipboardItem(item);
+          if (pngBlob) {
+            if (pngBlob.size > MAX_CLIPBOARD_IMAGE_BYTES) {
+              console.warn(
+                `[mirror-engine] skipped browser clipboard image: ${pngBlob.size} bytes exceeds ${MAX_CLIPBOARD_IMAGE_BYTES}-byte limit`,
+              );
+              return false;
+            }
+            const bytes = new Uint8Array(await pngBlob.arrayBuffer());
+            return await this.uploadClipboardImage(bytes);
+          }
+        }
+        for (const item of items) {
+          if (item.types.includes("text/plain")) {
+            const text = await (await item.getType("text/plain")).text();
+            if (text && text !== this.lastSyncedClipboard) {
+              this.sendClipboardText(text);
+              return true;
+            }
+            return false;
+          }
+        }
+        return false;
+      } catch {
+        // Fall through to readText if rich clipboard read is denied or unsupported.
+      }
+    }
+
+    if (!navigator.clipboard.readText) {
       return false;
     }
     try {
@@ -342,12 +447,23 @@ export class MirrorClient {
 
       case "clipboard_text": {
         this.lastSyncedClipboard = msg.text;
+        this.lastSyncedImageFingerprint = "";
         this.options.onRemoteClipboard?.(msg.text);
         if (document.hasFocus() && navigator.clipboard?.writeText) {
           void navigator.clipboard.writeText(msg.text).catch(() => {
             // Browser may require a user gesture; HUD provides 1-click copy fallback.
           });
         }
+        break;
+      }
+
+      case "clipboard_image_ready": {
+        this.lastSyncedClipboard = "";
+        this.lastSyncedImageFingerprint = "";
+        this.options.onRemoteClipboardImage?.({
+          imageId: msg.imageId.toString(),
+          byteLen: msg.byteLen,
+        });
         break;
       }
 
@@ -489,4 +605,72 @@ export class MirrorClient {
 function defaultWebSocketUrl(): string {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${protocol}//${window.location.host}/ws`;
+}
+
+async function extractPngFromClipboardItem(item: ClipboardItem): Promise<Blob | null> {
+  if (item.types.includes("image/png")) {
+    return await item.getType("image/png");
+  }
+  const otherImageType = item.types.find((t) => t.startsWith("image/"));
+  if (!otherImageType) {
+    return null;
+  }
+  const rawBlob = await item.getType(otherImageType);
+  return await convertBlobToPng(rawBlob);
+}
+
+async function convertBlobToPng(blob: Blob): Promise<Blob | null> {
+  if (typeof createImageBitmap !== "function") {
+    return null;
+  }
+  let bitmap: ImageBitmap | null = null;
+  try {
+    bitmap = await createImageBitmap(blob);
+    if (typeof OffscreenCanvas !== "undefined") {
+      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(bitmap, 0, 0);
+      return await canvas.convertToBlob({ type: "image/png" });
+    }
+    if (typeof document !== "undefined") {
+      const canvas = document.createElement("canvas");
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(bitmap, 0, 0);
+      return await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+    }
+    return null;
+  } catch (err) {
+    console.warn("[mirror-engine] failed to convert clipboard image to PNG", err);
+    return null;
+  } finally {
+    bitmap?.close();
+  }
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer;
+  }
+  return bytes.slice().buffer;
+}
+
+async function fingerprintBytes(bytes: Uint8Array): Promise<string> {
+  if (typeof crypto !== "undefined" && crypto.subtle?.digest) {
+    const digest = await crypto.subtle.digest("SHA-256", toArrayBuffer(bytes));
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  let hash = 2166136261;
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    hash ^= bytes[i];
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${bytes.byteLength}:${hash >>> 0}`;
 }

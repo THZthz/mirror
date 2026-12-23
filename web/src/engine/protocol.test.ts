@@ -8,6 +8,7 @@ import {
   decodeServerMessage,
   decodeVideoFramePacket,
   encodeClientCapabilities,
+  encodeClipboardImageReady,
   encodeClipboardText,
   encodeDecodeAck,
   encodeHeartbeatPing,
@@ -129,6 +130,14 @@ describe("mirror engine protocol", () => {
     // ClipboardText roundtrip
     const clipMsg = decodeServerMessage(encodeClipboardText("hello 你好"));
     expect(clipMsg).toEqual({ type: "clipboard_text", text: "hello 你好" });
+
+    // ClipboardImageReady roundtrip
+    const clipImgMsg = decodeServerMessage(encodeClipboardImageReady(7n, 65536));
+    expect(clipImgMsg).toEqual({
+      type: "clipboard_image_ready",
+      imageId: 7n,
+      byteLen: 65536,
+    });
 
     const ping = decodeServerMessage(encodeHeartbeatPing(999_123n));
     expect(ping).toEqual({ type: "heartbeat_ping", timestampMs: 999_123n });

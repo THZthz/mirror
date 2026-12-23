@@ -340,8 +340,16 @@ export function HudOverlay({
                 type="button"
                 onMouseDown={preventPointerFocus}
                 onClick={onCopyRemoteClipboard}
-                aria-label="Copy Mac Clipboard"
-                title="Copy latest Mac clipboard text to local clipboard"
+                aria-label={
+                  remoteClipboard.kind === "image"
+                    ? "Copy Mac Clipboard Image"
+                    : "Copy Mac Clipboard"
+                }
+                title={
+                  remoteClipboard.kind === "image"
+                    ? "Copy latest Mac clipboard image to local clipboard"
+                    : "Copy latest Mac clipboard text to local clipboard"
+                }
                 className={iconButtonBase}
               >
                 <ClipboardCopy className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />

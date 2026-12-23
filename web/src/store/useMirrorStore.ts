@@ -22,6 +22,10 @@ export interface StreamStats {
   videoCodec: VideoCodecWire;
 }
 
+export type RemoteClipboardItem =
+  | { kind: "text"; text: string }
+  | { kind: "image"; imageId: string; byteLen: number };
+
 export interface ProbedCapabilities {
   hevc420: boolean;
   hevc422: boolean;
@@ -41,7 +45,7 @@ interface MirrorState {
   audioEnabled: boolean;
   displays: DisplayInfo[];
   activeDisplayIndex: number;
-  remoteClipboard: string;
+  remoteClipboard: RemoteClipboardItem | null;
   capabilities: ProbedCapabilities;
   stats: StreamStats;
   setStatus: (status: ConnectionStatus) => void;
@@ -55,7 +59,7 @@ interface MirrorState {
   setKeyboardLocked: (locked: boolean) => void;
   setAudioEnabled: (enabled: boolean) => void;
   setDisplayList: (displays: DisplayInfo[], activeIndex: number) => void;
-  setRemoteClipboard: (text: string) => void;
+  setRemoteClipboard: (item: RemoteClipboardItem | null) => void;
   setCapabilities: (caps: ProbedCapabilities) => void;
   updateStats: (stats: Partial<StreamStats>) => void;
 }
@@ -73,7 +77,7 @@ export const useMirrorStore = create<MirrorState>((set) => ({
   audioEnabled: false,
   displays: [],
   activeDisplayIndex: 0,
-  remoteClipboard: "",
+  remoteClipboard: null,
   capabilities: {
     hevc420: false,
     hevc422: false,

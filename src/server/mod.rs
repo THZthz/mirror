@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Json, Router,
-    extract::{ConnectInfo, FromRequestParts, Request, State, WebSocketUpgrade},
+    body::Bytes,
+    extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Query, Request, State, WebSocketUpgrade},
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -17,7 +18,7 @@ use crate::capture::{
     CaptureError, CaptureObservation, CaptureSource, CaptureStatus, ObservedCapture,
     SyntheticFrameSource,
 };
-use crate::clipboard::{ClipboardProvider, InMemoryClipboard};
+use crate::clipboard::{ClipboardImageStore, ClipboardProvider, InMemoryClipboard, MAX_CLIPBOARD_IMAGE_BYTES, is_valid_png};
 use crate::config::Config;
 use crate::input::{InputInjector, ObservedInputInjector, RecordingInputSink};
 use crate::transport::{SessionParams, run_wss_session};
@@ -38,6 +39,7 @@ pub struct SyntheticTelemetry {
     pub selected_display: u32,
     pub input_events: Vec<crate::input::InputEvent>,
     pub clipboard_text: Option<String>,
+    pub clipboard_image_bytes: Option<usize>,
 }
 
 /// Factory for creating per-session capture sources and input injectors.
@@ -158,6 +160,7 @@ impl SessionBackend for SyntheticSessionBackend {
             selected_display: self.input_sink.selected_display(),
             input_events: self.input_sink.snapshot(),
             clipboard_text: self.clipboard.read_text(),
+            clipboard_image_bytes: self.clipboard.read_image_png().map(|b| b.len()),
         })
     }
 }
@@ -174,6 +177,7 @@ pub struct AppState {
     pub auth: AuthManager,
     pub backend: Arc<dyn SessionBackend>,
     observed_input: Arc<ObservedInputInjector>,
+    clipboard_images: Arc<ClipboardImageStore>,
     active_session: Mutex<Option<ActiveSession>>,
     next_session_id: std::sync::atomic::AtomicU64,
 }
@@ -188,6 +192,7 @@ impl AppState {
             auth,
             backend,
             observed_input,
+            clipboard_images: Arc::new(ClipboardImageStore::new()),
             active_session: Mutex::new(None),
             next_session_id: std::sync::atomic::AtomicU64::new(1),
         })
@@ -292,6 +297,12 @@ pub fn build_router_with_backend(config: Config, backend: Arc<dyn SessionBackend
         .route("/api/input-status", get(input_status_handler))
         .route("/api/login", post(login_handler))
         .route("/api/logout", post(logout_handler))
+        .route(
+            "/api/clipboard/image",
+            get(get_clipboard_image_handler)
+                .post(post_clipboard_image_handler)
+                .layer(DefaultBodyLimit::max(MAX_CLIPBOARD_IMAGE_BYTES)),
+        )
         .route("/api/synthetic/state", get(synthetic_state_handler))
         .route("/ws", get(ws_handler))
         .fallback(serve_embedded_asset)
@@ -339,6 +350,115 @@ async fn input_status_handler(State(state): State<Arc<AppState>>, headers: Heade
         capture,
     })
     .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+#[derive(Debug, Deserialize)]
+struct ClipboardImageQuery {
+    id: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ClipboardImageUploadResponse {
+    image_id: u64,
+    byte_len: usize,
+}
+
+async fn get_clipboard_image_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ClipboardImageQuery>,
+) -> Response {
+    if !state.auth.is_authenticated(&headers) {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+
+    let cached = if let Some(cached) = state.clipboard_images.get(query.id) {
+        Some((cached.id, cached.png))
+    } else if query.id.is_none() {
+        let clipboard = state.backend.clipboard();
+        let host_png = tokio::task::spawn_blocking(move || clipboard.read_image_png())
+            .await
+            .ok()
+            .flatten();
+        host_png.map(|png| {
+            let bytes = Bytes::from(png);
+            let id = state
+                .clipboard_images
+                .store_host_image(bytes.clone())
+                .map(|(id, _)| id)
+                .or_else(|| state.clipboard_images.get(None).map(|c| c.id))
+                .unwrap_or(0);
+            (id, bytes)
+        })
+    } else {
+        None
+    };
+
+    let Some((id, png)) = cached else {
+        return (StatusCode::NOT_FOUND, "no clipboard image available").into_response();
+    };
+
+    let mut response = (StatusCode::OK, png).into_response();
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(val) = HeaderValue::from_str(&id.to_string()) {
+        response.headers_mut().insert("x-clipboard-image-id", val);
+    }
+    response
+}
+
+async fn post_clipboard_image_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !state.auth.is_authenticated(&headers) {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    if body.is_empty() || body.len() > MAX_CLIPBOARD_IMAGE_BYTES || !is_valid_png(&body) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "invalid or oversized PNG clipboard image".to_owned(),
+            }),
+        )
+            .into_response();
+    }
+
+    let pending_digest = state.clipboard_images.mark_client_upload_digest(&body);
+    let clipboard = state.backend.clipboard();
+    let payload_for_write = body.clone();
+    let wrote = tokio::task::spawn_blocking(move || clipboard.write_image_png(&payload_for_write))
+        .await
+        .unwrap_or(false);
+    if !wrote {
+        state
+            .clipboard_images
+            .clear_client_upload_digest(pending_digest);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: "failed to write image to host clipboard".to_owned(),
+            }),
+        )
+            .into_response();
+    }
+
+    let byte_len = body.len();
+    let image_id = state.clipboard_images.record_client_upload(body);
+    let mut response = (
+        StatusCode::OK,
+        Json(ClipboardImageUploadResponse { image_id, byte_len }),
+    )
+        .into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -520,7 +640,8 @@ async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Respons
         };
 
         let capture = Box::new(ObservedCapture::new(capture, capture_observation));
-        run_wss_session(socket, capture, input, clipboard, params, cancel_rx).await;
+        let clipboard_images = Arc::clone(&state_for_session.clipboard_images);
+        run_wss_session(socket, capture, input, clipboard, clipboard_images, params, cancel_rx).await;
         info!(session_id, "streaming session disconnected");
         let _ = done_tx.send(true);
     })

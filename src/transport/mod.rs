@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 
 use crate::audio::{AudioEncoder, create_platform_opus_encoder};
 use crate::capture::{CaptureReconfigure, CaptureSource, DisplayGeometry};
-use crate::clipboard::ClipboardProvider;
+use crate::clipboard::{ClipboardContent, ClipboardImageStore, ClipboardProvider};
 use crate::config::ResolutionScale;
 use crate::encode::{
     EncoderConfig, VideoCodec, VideoEncoder, create_platform_encoder_with_fallback,
@@ -260,35 +260,100 @@ pub struct SessionParams {
     pub allow_software_fallback: bool,
 }
 
+enum HostClipboardUpdate {
+    Text(String),
+    ImageReady { image_id: u64, byte_len: u32 },
+}
+
+struct ClipboardPollOutcome {
+    epoch: u64,
+    new_change_count: i64,
+    new_synced_text: Option<String>,
+    update: Option<HostClipboardUpdate>,
+}
+
 struct ClipboardSyncState {
     provider: Arc<dyn ClipboardProvider>,
+    image_store: Arc<ClipboardImageStore>,
     last_change_count: i64,
     last_synced_text: Option<String>,
+    client_write_epoch: u64,
 }
 
 impl ClipboardSyncState {
-    fn new(provider: Arc<dyn ClipboardProvider>) -> Self {
+    fn new(provider: Arc<dyn ClipboardProvider>, image_store: Arc<ClipboardImageStore>) -> Self {
         let initial_count = provider.change_count();
         let initial_text = provider.read_text();
         Self {
             provider,
+            image_store,
             last_change_count: initial_count,
             last_synced_text: initial_text,
+            client_write_epoch: 0,
         }
     }
 
-    fn poll_host_change(&mut self) -> Option<String> {
-        let count = self.provider.change_count();
-        if count == self.last_change_count {
+    fn spawn_poll_host_change(&self) -> tokio::task::JoinHandle<Option<ClipboardPollOutcome>> {
+        let provider = Arc::clone(&self.provider);
+        let image_store = Arc::clone(&self.image_store);
+        let last_change_count = self.last_change_count;
+        let last_synced_text = self.last_synced_text.clone();
+        let epoch = self.client_write_epoch;
+
+        tokio::task::spawn_blocking(move || {
+            let count = provider.change_count();
+            if count == last_change_count {
+                return None;
+            }
+            match provider.read_content() {
+                Some(ClipboardContent::ImagePng(png)) => {
+                    let update = image_store
+                        .store_host_image(png)
+                        .map(|(image_id, byte_len)| HostClipboardUpdate::ImageReady {
+                            image_id,
+                            byte_len,
+                        });
+                    Some(ClipboardPollOutcome {
+                        epoch,
+                        new_change_count: count,
+                        new_synced_text: None,
+                        update,
+                    })
+                }
+                Some(ClipboardContent::Text(text)) => {
+                    image_store.clear_active_image();
+                    if last_synced_text.as_deref() == Some(text.as_str()) {
+                        return Some(ClipboardPollOutcome {
+                            epoch,
+                            new_change_count: count,
+                            new_synced_text: Some(text),
+                            update: None,
+                        });
+                    }
+                    Some(ClipboardPollOutcome {
+                        epoch,
+                        new_change_count: count,
+                        new_synced_text: Some(text.clone()),
+                        update: Some(HostClipboardUpdate::Text(text)),
+                    })
+                }
+                None => Some(ClipboardPollOutcome {
+                    epoch,
+                    new_change_count: count,
+                    new_synced_text: last_synced_text,
+                    update: None,
+                }),
+            }
+        })
+    }
+
+    fn apply_poll_outcome(&mut self, outcome: ClipboardPollOutcome) -> Option<HostClipboardUpdate> {
+        if outcome.epoch != self.client_write_epoch {
             return None;
         }
-        self.last_change_count = count;
-        let text = self.provider.read_text()?;
-        if self.last_synced_text.as_deref() == Some(text.as_str()) {
-            return None;
-        }
-        self.last_synced_text = Some(text.clone());
-        Some(text)
+        self.last_change_count = outcome.new_change_count;
+        self.last_synced_text = outcome.new_synced_text;
+        outcome.update
     }
 
     fn apply_from_client(&mut self, text: String) {
@@ -296,6 +361,8 @@ impl ClipboardSyncState {
             return;
         }
         if self.provider.write_text(&text) {
+            self.client_write_epoch += 1;
+            self.image_store.clear_active_image();
             self.last_synced_text = Some(text);
             self.last_change_count = self.provider.change_count();
         }
@@ -312,6 +379,7 @@ pub async fn run_wss_session(
     capture: Box<dyn CaptureSource>,
     input: Arc<dyn InputInjector>,
     clipboard: Arc<dyn ClipboardProvider>,
+    clipboard_images: Arc<ClipboardImageStore>,
     params: SessionParams,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
@@ -411,7 +479,7 @@ pub async fn run_wss_session(
     ));
 
     let mut heartbeat = HeartbeatTracker::new(HEARTBEAT_TIMEOUT);
-    let mut clipboard_sync = ClipboardSyncState::new(clipboard);
+    let mut clipboard_sync = ClipboardSyncState::new(clipboard, clipboard_images);
 
     let mut ping_interval = tokio::time::interval(HEARTBEAT_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -420,6 +488,8 @@ pub async fn run_wss_session(
     let mut clipboard_interval = tokio::time::interval(CLIPBOARD_POLL_INTERVAL);
     clipboard_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     clipboard_interval.tick().await;
+    let mut clipboard_poll_task: Option<tokio::task::JoinHandle<Option<ClipboardPollOutcome>>> =
+        None;
 
     info!(
         display_id = geometry.display_id,
@@ -458,8 +528,38 @@ pub async fn run_wss_session(
             }
 
             _ = clipboard_interval.tick() => {
-                if let Some(text) = clipboard_sync.poll_host_change() {
-                    send_control(&control_tx, WireMessage::ClipboardText(text), "clipboard_text");
+                if clipboard_poll_task.is_none() {
+                    clipboard_poll_task = Some(clipboard_sync.spawn_poll_host_change());
+                }
+            }
+
+            poll_res = async {
+                clipboard_poll_task
+                    .as_mut()
+                    .expect("clipboard poll task guarded")
+                    .await
+            }, if clipboard_poll_task.is_some() => {
+                clipboard_poll_task = None;
+                match poll_res {
+                    Ok(Some(outcome)) => {
+                        match clipboard_sync.apply_poll_outcome(outcome) {
+                            Some(HostClipboardUpdate::Text(text)) => {
+                                send_control(&control_tx, WireMessage::ClipboardText(text), "clipboard_text");
+                            }
+                            Some(HostClipboardUpdate::ImageReady { image_id, byte_len }) => {
+                                send_control(
+                                    &control_tx,
+                                    WireMessage::ClipboardImageReady { image_id, byte_len },
+                                    "clipboard_image_ready",
+                                );
+                            }
+                            None => {}
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!(error = %err, "blocking clipboard poll task failed");
+                    }
                 }
             }
 
@@ -694,7 +794,8 @@ fn handle_client_binary(
         WireMessage::VideoFrame(_)
         | WireMessage::AudioFrame(_)
         | WireMessage::StreamInfo(_)
-        | WireMessage::DisplayList(_) => {}
+        | WireMessage::DisplayList(_)
+        | WireMessage::ClipboardImageReady { .. } => {}
     }
 }
 

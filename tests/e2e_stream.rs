@@ -360,3 +360,207 @@ async fn end_to_end_hevc_scaling_multidisplay_clipboard_and_opus_audio() {
     handle.shutdown();
     let _ = timeout(Duration::from_secs(2), server_task).await;
 }
+
+fn sample_png_bytes(marker: u8) -> Vec<u8> {
+    let mut png = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    png.push(marker);
+    png
+}
+
+#[tokio::test]
+async fn end_to_end_clipboard_image_http_and_ws_notification() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let backend = Arc::new(SyntheticSessionBackend::new(320, 180));
+    let clipboard = Arc::clone(&backend.clipboard);
+    let app = build_router_with_backend(test_config(addr), backend);
+
+    // Unauthenticated requests must be rejected.
+    let unauth_get = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri("/api/clipboard/image")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_get.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+    // Login to obtain a valid session cookie.
+    let login_resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/login")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"password":"integration-secret-password"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), axum::http::StatusCode::OK);
+    let cookie = login_resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // Non-PNG upload must be rejected with 400.
+    let bad_post = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/clipboard/image")
+                .header("cookie", &cookie)
+                .header("content-type", "image/png")
+                .body(axum::body::Body::from("not a png"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_post.status(), axum::http::StatusCode::BAD_REQUEST);
+
+    // Valid PNG upload writes to host clipboard.
+    let client_png = sample_png_bytes(1);
+    let ok_post = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/clipboard/image")
+                .header("cookie", &cookie)
+                .header("content-type", "image/png")
+                .body(axum::body::Body::from(client_png.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_post.status(), axum::http::StatusCode::OK);
+    assert_eq!(clipboard.read_image_png(), Some(client_png));
+
+    // Start live TCP server so we can verify host image -> WS ClipboardImageReady -> HTTP GET.
+    let handle = axum_server::Handle::new();
+    let server_handle = handle.clone();
+    let server_app = app.clone();
+    let server_task = tokio::spawn(async move {
+        let _ = axum_server::from_tcp(listener)
+            .unwrap()
+            .acceptor(LowLatencyTcpAcceptor)
+            .handle(server_handle)
+            .serve(server_app.into_make_service_with_connect_info::<SocketAddr>())
+            .await;
+    });
+
+    let mut ws = connect_ws(addr, &cookie).await;
+
+    // Host copies a new PNG image.
+    let host_png = sample_png_bytes(2);
+    assert!(clipboard.write_image_png(&host_png));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut ready_id: Option<u64> = None;
+    while ready_id.is_none() {
+        let remaining = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .expect("timed out waiting for ClipboardImageReady");
+        let msg = timeout(remaining, ws.next())
+            .await
+            .expect("WS recv timeout")
+            .expect("WS open")
+            .expect("WS ok");
+        if let WsMessage::Binary(data) = msg
+            && let Ok(WireMessage::ClipboardImageReady { image_id, byte_len }) =
+                WireMessage::decode(data)
+        {
+            assert_eq!(byte_len as usize, host_png.len());
+            ready_id = Some(image_id);
+        }
+    }
+
+    let image_id = ready_id.unwrap();
+    let get_resp = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri(format!("/api/clipboard/image?id={image_id}"))
+                .header("cookie", &cookie)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), axum::http::StatusCode::OK);
+    assert_eq!(
+        get_resp.headers().get("content-type").unwrap().to_str().unwrap(),
+        "image/png"
+    );
+    let body = get_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.as_ref(), host_png.as_slice());
+
+    // Host switches to text, then copies the same PNG again: WS must re-announce ClipboardImageReady.
+    assert!(clipboard.write_text("between images"));
+    let text_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_text = false;
+    while !saw_text {
+        let remaining = text_deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .expect("timed out waiting for ClipboardText");
+        let msg = timeout(remaining, ws.next())
+            .await
+            .expect("WS recv timeout")
+            .expect("WS open")
+            .expect("WS ok");
+        if let WsMessage::Binary(data) = msg
+            && let Ok(WireMessage::ClipboardText(text)) = WireMessage::decode(data)
+            && text == "between images"
+        {
+            saw_text = true;
+        }
+    }
+
+    assert!(clipboard.write_image_png(&host_png));
+    let reannounce_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut second_ready_id: Option<u64> = None;
+    while second_ready_id.is_none() {
+        let remaining = reannounce_deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .expect("timed out waiting for second ClipboardImageReady");
+        let msg = timeout(remaining, ws.next())
+            .await
+            .expect("WS recv timeout")
+            .expect("WS open")
+            .expect("WS ok");
+        if let WsMessage::Binary(data) = msg
+            && let Ok(WireMessage::ClipboardImageReady { image_id: id2, byte_len }) =
+                WireMessage::decode(data)
+        {
+            assert!(id2 > image_id);
+            assert_eq!(byte_len as usize, host_png.len());
+            second_ready_id = Some(id2);
+        }
+    }
+
+    let _ = ws.close(None).await;
+    handle.shutdown();
+    let _ = timeout(Duration::from_secs(2), server_task).await;
+}

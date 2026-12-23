@@ -35,6 +35,9 @@ pub const STREAM_INFO_HEADER_LEN: usize = 24;
 /// Upper bound on clipboard text payload size (1 MiB) to guard session memory.
 pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
+/// Fixed packet length for ClipboardImageReady notifications: common header (4) + image_id (8) + byte_len (4) = 16 bytes.
+pub const CLIPBOARD_IMAGE_READY_LEN: usize = 16;
+
 pub const FLAG_KEYFRAME: u8 = 0x01;
 pub const FLAG_CODEC_CONFIG: u8 = 0x02;
 
@@ -66,6 +69,7 @@ pub enum MessageType {
     SetAudioEnabled = 0x0A,
     AudioFrame = 0x0B,
     ClipboardText = 0x0C,
+    ClipboardImageReady = 0x0D,
     InputEvent = 0x10,
     HeartbeatPing = 0x20,
     HeartbeatPong = 0x21,
@@ -88,6 +92,7 @@ impl TryFrom<u8> for MessageType {
             0x0A => Ok(Self::SetAudioEnabled),
             0x0B => Ok(Self::AudioFrame),
             0x0C => Ok(Self::ClipboardText),
+            0x0D => Ok(Self::ClipboardImageReady),
             0x10 => Ok(Self::InputEvent),
             0x20 => Ok(Self::HeartbeatPing),
             0x21 => Ok(Self::HeartbeatPong),
@@ -306,6 +311,7 @@ pub enum WireMessage {
     SetAudioEnabled(bool),
     AudioFrame(AudioFramePacket),
     ClipboardText(String),
+    ClipboardImageReady { image_id: u64, byte_len: u32 },
     InputEvent(InputEvent),
     HeartbeatPing { timestamp_ms: u64 },
     HeartbeatPong { timestamp_ms: u64 },
@@ -438,6 +444,16 @@ impl WireMessage {
                 buf.put_slice(capped);
                 buf.freeze()
             }
+            Self::ClipboardImageReady { image_id, byte_len } => {
+                let mut buf = BytesMut::with_capacity(CLIPBOARD_IMAGE_READY_LEN);
+                buf.put_u8(PROTOCOL_VERSION);
+                buf.put_u8(MessageType::ClipboardImageReady as u8);
+                buf.put_u8(0);
+                buf.put_u8(0);
+                buf.put_u64(*image_id);
+                buf.put_u32(*byte_len);
+                buf.freeze()
+            }
             Self::InputEvent(event) => encode_input_event(event),
             Self::HeartbeatPing { timestamp_ms } => {
                 encode_heartbeat(MessageType::HeartbeatPing, *timestamp_ms)
@@ -565,6 +581,18 @@ impl WireMessage {
                     .map_err(|_| ProtocolError::InvalidUtf8)?
                     .to_owned();
                 Ok(Self::ClipboardText(text))
+            }
+            MessageType::ClipboardImageReady => {
+                if data.len() < CLIPBOARD_IMAGE_READY_LEN {
+                    return Err(ProtocolError::Truncated {
+                        expected: CLIPBOARD_IMAGE_READY_LEN,
+                        actual: data.len(),
+                    });
+                }
+                data.advance(COMMON_HEADER_LEN);
+                let image_id = data.get_u64();
+                let byte_len = data.get_u32();
+                Ok(Self::ClipboardImageReady { image_id, byte_len })
             }
             MessageType::InputEvent => decode_input_event(data).map(Self::InputEvent),
             MessageType::HeartbeatPing => {
@@ -847,6 +875,10 @@ mod tests {
             WireMessage::SetAudioEnabled(true),
             WireMessage::SetAudioEnabled(false),
             WireMessage::ClipboardText("fn main() { println!(\"你好\"); }".into()),
+            WireMessage::ClipboardImageReady {
+                image_id: 42,
+                byte_len: 123_456,
+            },
             WireMessage::StreamInfo(StreamInfoPacket {
                 codec: VideoCodec::Hevc422,
                 scale_factor: 2,
