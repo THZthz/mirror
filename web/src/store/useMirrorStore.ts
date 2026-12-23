@@ -1,14 +1,90 @@
 import { create } from "zustand";
-import type {
-  CodecPreferenceWire,
-  DisplayInfo,
-  ModifierMapSetting,
-  ResolutionScaleWire,
-  VideoCodecWire,
+import {
+  DEFAULT_RENDERER_OPTIONS,
+  renderDiagnosticsEqual,
+  type CodecPreferenceWire,
+  type DisplayInfo,
+  type ModifierMapSetting,
+  type RenderDiagnostics,
+  type ResolutionScaleWire,
+  type ScalingMode,
+  type VideoCodecWire,
 } from "../engine";
 
 export type ConnectionStatus = "disconnected" | "authenticating" | "connecting" | "connected";
 export type QualityPreset = "low" | "medium" | "high";
+
+export const IMAGE_ENHANCEMENT_STORAGE_KEY = "mirror.imageEnhancement.v1";
+
+const VALID_SCALING_MODES: ReadonlySet<ScalingMode> = new Set([
+  "auto",
+  "catmull-rom",
+  "lanczos2",
+  "bilinear",
+]);
+
+export interface ImageEnhancementPreferences {
+  scalingMode: ScalingMode;
+  casSharpness: number;
+}
+
+export function isValidScalingMode(value: unknown): value is ScalingMode {
+  return typeof value === "string" && VALID_SCALING_MODES.has(value as ScalingMode);
+}
+
+export function normalizeCasSharpness(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return DEFAULT_RENDERER_OPTIONS.casSharpness;
+  }
+  const clamped = Math.min(1, Math.max(0, value));
+  return Math.round(clamped * 100) / 100;
+}
+
+export function loadImageEnhancementPreferences(): ImageEnhancementPreferences {
+  const defaults: ImageEnhancementPreferences = {
+    scalingMode: DEFAULT_RENDERER_OPTIONS.scalingMode,
+    casSharpness: DEFAULT_RENDERER_OPTIONS.casSharpness,
+  };
+  if (typeof localStorage === "undefined") {
+    return defaults;
+  }
+  try {
+    const raw = localStorage.getItem(IMAGE_ENHANCEMENT_STORAGE_KEY);
+    if (!raw) {
+      return defaults;
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") {
+      return defaults;
+    }
+    const record = parsed as Record<string, unknown>;
+    return {
+      scalingMode: isValidScalingMode(record.scalingMode)
+        ? record.scalingMode
+        : defaults.scalingMode,
+      casSharpness: normalizeCasSharpness(record.casSharpness),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveImageEnhancementPreferences(prefs: ImageEnhancementPreferences): void {
+  if (typeof localStorage === "undefined") {
+    return;
+  }
+  try {
+    localStorage.setItem(
+      IMAGE_ENHANCEMENT_STORAGE_KEY,
+      JSON.stringify({
+        scalingMode: prefs.scalingMode,
+        casSharpness: prefs.casSharpness,
+      }),
+    );
+  } catch {
+    // Ignore storage quota or private browsing errors.
+  }
+}
 
 export interface StreamStats {
   fps: number;
@@ -40,6 +116,9 @@ interface MirrorState {
   resolutionScale: ResolutionScaleWire;
   codecPreference: CodecPreferenceWire;
   modifierMode: ModifierMapSetting;
+  scalingMode: ScalingMode;
+  casSharpness: number;
+  renderDiagnostics: RenderDiagnostics | null;
   settingsOpen: boolean;
   fullscreen: boolean;
   keyboardLocked: boolean;
@@ -55,6 +134,9 @@ interface MirrorState {
   setResolutionScale: (scale: ResolutionScaleWire) => void;
   setCodecPreference: (pref: CodecPreferenceWire) => void;
   setModifierMode: (mode: ModifierMapSetting) => void;
+  setScalingMode: (mode: ScalingMode) => void;
+  setCasSharpness: (sharpness: number) => void;
+  setRenderDiagnostics: (diagnostics: RenderDiagnostics | null) => void;
   setSettingsOpen: (open: boolean) => void;
   setFullscreen: (fullscreen: boolean) => void;
   setKeyboardLocked: (locked: boolean) => void;
@@ -65,6 +147,8 @@ interface MirrorState {
   updateStats: (stats: Partial<StreamStats>) => void;
 }
 
+const initialImagePrefs = loadImageEnhancementPreferences();
+
 export const useMirrorStore = create<MirrorState>((set) => ({
   status: "disconnected",
   lastError: null,
@@ -73,6 +157,9 @@ export const useMirrorStore = create<MirrorState>((set) => ({
   resolutionScale: 100,
   codecPreference: "auto",
   modifierMode: "auto",
+  scalingMode: initialImagePrefs.scalingMode,
+  casSharpness: initialImagePrefs.casSharpness,
+  renderDiagnostics: null,
   settingsOpen: false,
   fullscreen: false,
   keyboardLocked: false,
@@ -102,6 +189,36 @@ export const useMirrorStore = create<MirrorState>((set) => ({
   setResolutionScale: (resolutionScale) => set({ resolutionScale }),
   setCodecPreference: (codecPreference) => set({ codecPreference }),
   setModifierMode: (modifierMode) => set({ modifierMode }),
+  setScalingMode: (mode) =>
+    set((state) => {
+      if (!isValidScalingMode(mode)) {
+        return state;
+      }
+      saveImageEnhancementPreferences({
+        scalingMode: mode,
+        casSharpness: state.casSharpness,
+      });
+      return { scalingMode: mode };
+    }),
+  setCasSharpness: (sharpness) =>
+    set((state) => {
+      const normalized = normalizeCasSharpness(sharpness);
+      saveImageEnhancementPreferences({
+        scalingMode: state.scalingMode,
+        casSharpness: normalized,
+      });
+      return { casSharpness: normalized };
+    }),
+  setRenderDiagnostics: (renderDiagnostics) =>
+    set((state) => {
+      if (renderDiagnostics === null) {
+        return state.renderDiagnostics === null ? state : { renderDiagnostics: null };
+      }
+      if (renderDiagnosticsEqual(state.renderDiagnostics, renderDiagnostics)) {
+        return state;
+      }
+      return { renderDiagnostics };
+    }),
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
   setFullscreen: (fullscreen) => set({ fullscreen }),
   setKeyboardLocked: (keyboardLocked) => set({ keyboardLocked }),

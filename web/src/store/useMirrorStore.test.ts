@@ -1,0 +1,200 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { RenderDiagnostics } from "../engine";
+import {
+  IMAGE_ENHANCEMENT_STORAGE_KEY,
+  loadImageEnhancementPreferences,
+  normalizeCasSharpness,
+  saveImageEnhancementPreferences,
+  useMirrorStore,
+} from "./useMirrorStore";
+
+function createMemoryStorage(): Storage {
+  const data = new Map<string, string>();
+  return {
+    get length() {
+      return data.size;
+    },
+    clear() {
+      data.clear();
+    },
+    getItem(key: string) {
+      return data.has(key) ? data.get(key)! : null;
+    },
+    key(index: number) {
+      return Array.from(data.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      data.delete(key);
+    },
+    setItem(key: string, value: string) {
+      data.set(key, String(value));
+    },
+  };
+}
+
+describe("useMirrorStore image enhancement persistence & diagnostics", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    useMirrorStore.setState({
+      status: "disconnected",
+      lastError: null,
+      remoteClipboard: null,
+      scalingMode: "auto",
+      casSharpness: 0.25,
+      renderDiagnostics: null,
+    });
+  });
+
+  it("initializes safely in node environment without localStorage", () => {
+    expect(typeof localStorage).toBe("undefined");
+    expect(loadImageEnhancementPreferences()).toEqual({
+      scalingMode: "auto",
+      casSharpness: 0.25,
+    });
+    expect(() =>
+      saveImageEnhancementPreferences({ scalingMode: "lanczos2", casSharpness: 0.5 }),
+    ).not.toThrow();
+    expect(useMirrorStore.getState().scalingMode).toBe("auto");
+    expect(useMirrorStore.getState().casSharpness).toBe(0.25);
+    expect(useMirrorStore.getState().renderDiagnostics).toBeNull();
+  });
+
+  it("persists only scalingMode and casSharpness, never runtime state", () => {
+    const storage = createMemoryStorage();
+    vi.stubGlobal("localStorage", storage);
+
+    const sampleDiag: RenderDiagnostics = {
+      backend: "webgpu",
+      canvasFormat: "rgba16float",
+      sourceSize: { width: 3840, height: 2160 },
+      outputPhysicalSize: { width: 2560, height: 1440 },
+      frameColorSpace: {
+        primaries: "bt709",
+        transfer: "iec61966-2-1",
+        matrix: "bt709",
+        fullRange: true,
+      },
+      activeFilter: "lanczos2",
+    };
+
+    const store = useMirrorStore.getState();
+    store.setStatus("connected");
+    store.setLastError("transient error");
+    store.setRemoteClipboard({ kind: "text", text: "secret clipboard" });
+    store.setRenderDiagnostics(sampleDiag);
+    store.setScalingMode("catmull-rom");
+    store.setCasSharpness(0.5);
+
+    expect(storage.length).toBe(1);
+    const raw = storage.getItem(IMAGE_ENHANCEMENT_STORAGE_KEY);
+    expect(raw).not.toBeNull();
+    const parsed = JSON.parse(raw!);
+    expect(Object.keys(parsed).sort()).toEqual(["casSharpness", "scalingMode"]);
+    expect(parsed).toEqual({ scalingMode: "catmull-rom", casSharpness: 0.5 });
+
+    expect(loadImageEnhancementPreferences()).toEqual({
+      scalingMode: "catmull-rom",
+      casSharpness: 0.5,
+    });
+  });
+
+  it("sanitizes corrupted or out-of-range values loaded from localStorage", () => {
+    const storage = createMemoryStorage();
+    vi.stubGlobal("localStorage", storage);
+
+    storage.setItem(IMAGE_ENHANCEMENT_STORAGE_KEY, "{not valid json");
+    expect(loadImageEnhancementPreferences()).toEqual({
+      scalingMode: "auto",
+      casSharpness: 0.25,
+    });
+
+    storage.setItem(
+      IMAGE_ENHANCEMENT_STORAGE_KEY,
+      JSON.stringify({ scalingMode: "invalid-mode", casSharpness: 4.2 }),
+    );
+    expect(loadImageEnhancementPreferences()).toEqual({
+      scalingMode: "auto",
+      casSharpness: 1,
+    });
+
+    storage.setItem(
+      IMAGE_ENHANCEMENT_STORAGE_KEY,
+      JSON.stringify({ scalingMode: "bilinear", casSharpness: -0.5 }),
+    );
+    expect(loadImageEnhancementPreferences()).toEqual({
+      scalingMode: "bilinear",
+      casSharpness: 0,
+    });
+
+    expect(normalizeCasSharpness(Number.NaN)).toBe(0.25);
+    expect(normalizeCasSharpness("0.5")).toBe(0.25);
+  });
+
+  it("survives throwing localStorage (private mode / quota exceeded)", () => {
+    const throwingStorage = {
+      getItem: () => {
+        throw new Error("SecurityError");
+      },
+      setItem: () => {
+        throw new Error("QuotaExceededError");
+      },
+    };
+    vi.stubGlobal("localStorage", throwingStorage);
+
+    expect(loadImageEnhancementPreferences()).toEqual({
+      scalingMode: "auto",
+      casSharpness: 0.25,
+    });
+    expect(() => useMirrorStore.getState().setScalingMode("lanczos2")).not.toThrow();
+    expect(() => useMirrorStore.getState().setCasSharpness(0.75)).not.toThrow();
+    expect(useMirrorStore.getState().scalingMode).toBe("lanczos2");
+    expect(useMirrorStore.getState().casSharpness).toBe(0.75);
+  });
+
+  it("deduplicates identical renderDiagnostics updates and supports resetting to null", () => {
+    const diag: RenderDiagnostics = {
+      backend: "webgpu",
+      canvasFormat: "rgba16float",
+      sourceSize: { width: 1280, height: 720 },
+      outputPhysicalSize: { width: 1280, height: 720 },
+      frameColorSpace: {
+        primaries: "bt709",
+        transfer: "iec61966-2-1",
+        matrix: "bt709",
+        fullRange: true,
+      },
+      activeFilter: "passthrough",
+    };
+
+    const listener = vi.fn();
+    const unsub = useMirrorStore.subscribe(listener);
+    try {
+      useMirrorStore.getState().setRenderDiagnostics(diag);
+      expect(listener).toHaveBeenCalledTimes(1);
+
+      // Identical values should not trigger another store notification.
+      useMirrorStore.getState().setRenderDiagnostics({
+        ...diag,
+        sourceSize: { ...diag.sourceSize },
+        outputPhysicalSize: { ...diag.outputPhysicalSize },
+        frameColorSpace: { ...diag.frameColorSpace! },
+      });
+      expect(listener).toHaveBeenCalledTimes(1);
+
+      // Changed field updates subscribers.
+      useMirrorStore.getState().setRenderDiagnostics({
+        ...diag,
+        activeFilter: "catmull-rom",
+      });
+      expect(listener).toHaveBeenCalledTimes(2);
+
+      // Resetting to null notifies once, then deduplicates.
+      useMirrorStore.getState().setRenderDiagnostics(null);
+      useMirrorStore.getState().setRenderDiagnostics(null);
+      expect(listener).toHaveBeenCalledTimes(3);
+      expect(useMirrorStore.getState().renderDiagnostics).toBeNull();
+    } finally {
+      unsub();
+    }
+  });
+});
