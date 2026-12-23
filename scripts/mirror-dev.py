@@ -64,6 +64,12 @@ class OpenTarget(str, enum.Enum):
     local = "local"
 
 
+class WebDeployMode(str, enum.Enum):
+    auto = "auto"
+    agent = "agent"
+    dev = "dev"
+
+
 def run_cmd(
     cmd: list[str],
     *,
@@ -717,16 +723,7 @@ def package(
     console.print(f"[green]Signed:[/green] {get_app_signature(APP_BUNDLE)}")
 
 
-@app.command()
-def deploy(
-    identity: Annotated[
-        str | None,
-        typer.Option("--identity", "-i", help="Override code-signing identity (use '-' for ad-hoc)."),
-    ] = None,
-) -> None:
-    """Build, sign, install /Applications/Mirror.app, and bootstrap the LaunchAgent."""
-    chosen = get_target_identity(identity)
-    validate_codesign_identity(chosen)
+def _ensure_env_ready() -> None:
     if not ENV_FILE.exists():
         console.print(f"[yellow]{ENV_FILE} not found; initializing config with a generated password...[/yellow]")
         rotate_password(restart=False)
@@ -737,9 +734,103 @@ def deploy(
                 "[yellow]Warning: MIRROR_PASSWORD in ~/.config/mirror/.env is empty or still the example placeholder. "
                 "Run `mirror-dev.py config rotate-password` to set a strong password.[/yellow]"
             )
+
+
+def _detect_web_deploy_mode() -> WebDeployMode:
+    agent = get_launchagent_info()
+    if agent["state"] == "running":
+        return WebDeployMode.agent
+    env_vals = parse_env_file()
+    sockets = get_listening_sockets(get_bind_port(env_vals))
+    if any(cmd.lower() == "mirror" for cmd, _ in sockets):
+        return WebDeployMode.dev
+    if LAUNCH_AGENT_PLIST.exists() or INSTALLED_APP.exists():
+        return WebDeployMode.agent
+    return WebDeployMode.dev
+
+
+@app.command()
+def deploy(
+    identity: Annotated[
+        str | None,
+        typer.Option("--identity", "-i", help="Override code-signing identity (use '-' for ad-hoc)."),
+    ] = None,
+) -> None:
+    """Build, sign, install /Applications/Mirror.app, and bootstrap the LaunchAgent."""
+    chosen = get_target_identity(identity)
+    validate_codesign_identity(chosen)
+    _ensure_env_ready()
     run_cmd(["just", "install-agent"], env={"MIRROR_CODESIGN_IDENTITY": chosen})
     time.sleep(1.0)
     status(show_password=False)
+
+
+@app.command("deploy-web")
+def deploy_web(
+    mode: Annotated[
+        WebDeployMode,
+        typer.Option(
+            "--mode",
+            "-m",
+            help=(
+                "Publish mode: 'auto' detects running LaunchAgent vs dev server, "
+                "'agent' rebuilds/restarts /Applications/Mirror.app, "
+                "'dev' only builds web/dist."
+            ),
+        ),
+    ] = WebDeployMode.auto,
+    identity: Annotated[
+        str | None,
+        typer.Option("--identity", "-i", help="Override code-signing identity for agent mode (use '-' for ad-hoc)."),
+    ] = None,
+    skip_checks: Annotated[
+        bool,
+        typer.Option("--skip-checks", help="Skip frontend typecheck and unit tests before publishing."),
+    ] = False,
+    open_ui: Annotated[
+        bool,
+        typer.Option("--open", help="Open the Mirror web UI in the default browser after publishing."),
+    ] = False,
+    open_target: Annotated[
+        OpenTarget,
+        typer.Option("--target", "-t", help="Browser endpoint to open when --open is set."),
+    ] = OpenTarget.tunnel,
+) -> None:
+    """Validate, build, and publish web frontend changes to the active Mirror host."""
+    if not skip_checks:
+        for cmd, label in (
+            (["npm", "--prefix", "web", "run", "typecheck"], "Frontend typecheck"),
+            (["npm", "--prefix", "web", "test", "--", "--run"], "Frontend unit tests"),
+        ):
+            console.print(f"[cyan]==> {label}[/cyan]")
+            run_cmd(cmd)
+
+    effective_mode = _detect_web_deploy_mode() if mode == WebDeployMode.auto else mode
+    source = "detected" if mode == WebDeployMode.auto else "selected"
+    console.print(f"[cyan]==> Web publish mode ({source}):[/cyan] {effective_mode.value}")
+
+    if effective_mode == WebDeployMode.dev:
+        console.print("[cyan]==> Building web UI into web/dist[/cyan]")
+        run_cmd(["npm", "--prefix", "web", "run", "build"])
+        console.print(
+            "[green]Web frontend published to web/dist.[/green] "
+            "Refresh the client webpage to load the updated UI."
+        )
+    else:
+        chosen = get_target_identity(identity)
+        validate_codesign_identity(chosen)
+        _ensure_env_ready()
+        console.print("[cyan]==> Rebuilding embedded web assets and restarting LaunchAgent[/cyan]")
+        run_cmd(["just", "install-agent"], env={"MIRROR_CODESIGN_IDENTITY": chosen})
+        time.sleep(1.0)
+        status(show_password=False)
+        console.print(
+            "[green]Web frontend published to /Applications/Mirror.app.[/green] "
+            "Refresh the client webpage to load the updated UI."
+        )
+
+    if open_ui:
+        open_browser(target=open_target)
 
 
 def _maybe_restart_loaded_service(*, warn_if_uninstalled: bool = False) -> None:
