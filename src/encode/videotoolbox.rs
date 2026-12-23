@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -9,23 +10,28 @@ use objc2_core_foundation::{
 use objc2_core_media::{
     CMFormatDescription, CMSampleBuffer, CMTime, CMTimeFlags,
     CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
-    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex, kCMVideoCodecType_H264,
-    kCMVideoCodecType_HEVC,
+    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex, kCMFormatDescriptionExtension_ColorPrimaries,
+    kCMFormatDescriptionExtension_FullRangeVideo, kCMFormatDescriptionExtension_TransferFunction,
+    kCMFormatDescriptionExtension_YCbCrMatrix, kCMVideoCodecType_H264, kCMVideoCodecType_HEVC,
 };
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
     CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferTransferFunction_ITU_R_709_2,
+    kCVImageBufferTransferFunction_sRGB, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
     kCVPixelFormatType_32BGRA,
 };
 use objc2_video_toolbox::{
     VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty,
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
-    kVTCompressionPropertyKey_DataRateLimits, kVTCompressionPropertyKey_ExpectedFrameRate,
-    kVTCompressionPropertyKey_H264EntropyMode, kVTCompressionPropertyKey_MaxFrameDelayCount,
-    kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_ProfileLevel,
-    kVTCompressionPropertyKey_RealTime, kVTEncodeFrameOptionKey_ForceKeyFrame,
-    kVTH264EntropyMode_CABAC, kVTProfileLevel_H264_High_AutoLevel,
-    kVTProfileLevel_HEVC_Main42210_AutoLevel, kVTProfileLevel_HEVC_Main_AutoLevel,
+    kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_DataRateLimits,
+    kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_H264EntropyMode,
+    kVTCompressionPropertyKey_MaxFrameDelayCount, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+    kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
+    kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_YCbCrMatrix,
+    kVTEncodeFrameOptionKey_ForceKeyFrame, kVTH264EntropyMode_CABAC,
+    kVTProfileLevel_H264_High_AutoLevel, kVTProfileLevel_HEVC_Main42210_AutoLevel,
+    kVTProfileLevel_HEVC_Main_AutoLevel,
     kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
     kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
 };
@@ -35,11 +41,34 @@ use super::{EncodeError, EncodedFrame, EncoderConfig, VideoCodec, VideoEncoder};
 use crate::capture::{CapturedFrame, FrameBuffer};
 
 const ANNEX_B_START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
+const HD_PIXEL_THRESHOLD: u64 = 1920 * 1080;
+
+fn default_codec_string_for_config(codec: VideoCodec, width: u32, height: u32) -> &'static str {
+    let high_res = u64::from(width).saturating_mul(u64::from(height)) > HD_PIXEL_THRESHOLD;
+    match codec {
+        VideoCodec::H264 => "avc1.640033",
+        VideoCodec::Hevc420 => {
+            if high_res {
+                "hvc1.1.6.L153.B0"
+            } else {
+                "hvc1.1.6.L120.B0"
+            }
+        }
+        VideoCodec::Hevc422 => {
+            if high_res {
+                "hvc1.4.10.L153.BD.8"
+            } else {
+                "hvc1.4.10.L120.BD.8"
+            }
+        }
+    }
+}
 
 struct CallbackState {
     codec: VideoCodec,
     encoded: Mutex<Vec<EncodedFrame>>,
     codec_string: Mutex<String>,
+    logged_color_metadata: AtomicBool,
 }
 
 /// Real-time Apple VideoToolbox (`VTCompressionSession`) encoder emitting Annex-B H.264 or HEVC frames.
@@ -72,16 +101,14 @@ impl VideoToolboxEncoder {
             });
         }
 
-        let default_codec_string = match config.codec {
-            VideoCodec::H264 => "avc1.640033",
-            VideoCodec::Hevc420 => "hvc1.1.6.L120.90",
-            VideoCodec::Hevc422 => "hvc1.4.10.L120.90",
-        };
+        let default_codec_string =
+            default_codec_string_for_config(config.codec, config.width, config.height);
 
         let shared_state = Arc::new(CallbackState {
             codec: config.codec,
             encoded: Mutex::new(Vec::new()),
             codec_string: Mutex::new(default_codec_string.to_owned()),
+            logged_color_metadata: AtomicBool::new(false),
         });
         let callback_state = Arc::into_raw(Arc::clone(&shared_state)).cast_mut();
 
@@ -201,6 +228,39 @@ impl VideoToolboxEncoder {
                         kVTProfileLevel_HEVC_Main42210_AutoLevel,
                     )?;
                 }
+            }
+
+            // Lock VUI color metadata to BT.709 primaries/matrix with sRGB transfer (falling back
+            // to BT.709 transfer). Software fallback encoders may treat these as read-only.
+            if let Err(err) = self.set_property(
+                kVTCompressionPropertyKey_ColorPrimaries,
+                kCVImageBufferColorPrimaries_ITU_R_709_2,
+            ) {
+                warn!(?err, "VideoToolbox ColorPrimaries property not accepted");
+            }
+            if let Err(srgb_err) = self.set_property(
+                kVTCompressionPropertyKey_TransferFunction,
+                kCVImageBufferTransferFunction_sRGB,
+            ) {
+                debug!(
+                    ?srgb_err,
+                    "VideoToolbox sRGB TransferFunction not accepted; trying ITU_R_709_2"
+                );
+                if let Err(bt709_err) = self.set_property(
+                    kVTCompressionPropertyKey_TransferFunction,
+                    kCVImageBufferTransferFunction_ITU_R_709_2,
+                ) {
+                    warn!(
+                        ?bt709_err,
+                        "VideoToolbox TransferFunction property not accepted"
+                    );
+                }
+            }
+            if let Err(err) = self.set_property(
+                kVTCompressionPropertyKey_YCbCrMatrix,
+                kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            ) {
+                warn!(?err, "VideoToolbox YCbCrMatrix property not accepted");
             }
         }
 
@@ -437,6 +497,9 @@ unsafe extern "C-unwind" fn compression_output_callback(
     let sample_buffer = unsafe { &*sample_buffer };
 
     let keyframe = is_sample_keyframe(sample_buffer);
+    if keyframe && !state.logged_color_metadata.swap(true, Ordering::Relaxed) {
+        log_format_description_color_metadata(sample_buffer, state.codec);
+    }
     let pts = unsafe { sample_buffer.presentation_time_stamp() };
     let timestamp_us = if pts.timescale > 0 && pts.value >= 0 {
         (pts.value as u128 * 1_000_000 / pts.timescale as u128) as u64
@@ -462,6 +525,30 @@ unsafe extern "C-unwind" fn compression_output_callback(
             data: annex_b,
         });
     }
+}
+
+fn log_format_description_color_metadata(sample_buffer: &CMSampleBuffer, codec: VideoCodec) {
+    let Some(format_desc) = (unsafe { sample_buffer.format_description() }) else {
+        return;
+    };
+    let primaries = unsafe { format_desc.extension(kCMFormatDescriptionExtension_ColorPrimaries) }
+        .and_then(|v| v.downcast_ref::<CFString>().map(|s| s.to_string()));
+    let transfer =
+        unsafe { format_desc.extension(kCMFormatDescriptionExtension_TransferFunction) }
+            .and_then(|v| v.downcast_ref::<CFString>().map(|s| s.to_string()));
+    let ycbcr_matrix = unsafe { format_desc.extension(kCMFormatDescriptionExtension_YCbCrMatrix) }
+        .and_then(|v| v.downcast_ref::<CFString>().map(|s| s.to_string()));
+    let full_range =
+        unsafe { format_desc.extension(kCMFormatDescriptionExtension_FullRangeVideo) }
+            .and_then(|v| v.downcast_ref::<CFBoolean>().map(|b| b.as_bool()));
+    info!(
+        ?codec,
+        primaries = primaries.as_deref().unwrap_or("<unset>"),
+        transfer = transfer.as_deref().unwrap_or("<unset>"),
+        ycbcr_matrix = ycbcr_matrix.as_deref().unwrap_or("<unset>"),
+        full_range = ?full_range,
+        "VideoToolbox first keyframe CMFormatDescription color metadata"
+    );
 }
 
 fn is_sample_keyframe(sample_buffer: &CMSampleBuffer) -> bool {
@@ -881,5 +968,29 @@ mod tests {
         assert_eq!(max_keyframe_interval_frames(60), 1_800);
         assert_eq!(max_keyframe_interval_frames(30), 900);
         assert_eq!(max_keyframe_interval_frames(0), 30);
+    }
+
+    #[test]
+    fn default_codec_string_matches_resolution_and_codec() {
+        assert_eq!(
+            default_codec_string_for_config(VideoCodec::H264, 3840, 2160),
+            "avc1.640033"
+        );
+        assert_eq!(
+            default_codec_string_for_config(VideoCodec::Hevc420, 1920, 1080),
+            "hvc1.1.6.L120.B0"
+        );
+        assert_eq!(
+            default_codec_string_for_config(VideoCodec::Hevc420, 2560, 1440),
+            "hvc1.1.6.L153.B0"
+        );
+        assert_eq!(
+            default_codec_string_for_config(VideoCodec::Hevc422, 1920, 1080),
+            "hvc1.4.10.L120.BD.8"
+        );
+        assert_eq!(
+            default_codec_string_for_config(VideoCodec::Hevc422, 3840, 2160),
+            "hvc1.4.10.L153.BD.8"
+        );
     }
 }
