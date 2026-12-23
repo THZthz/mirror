@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use thiserror::Error;
@@ -51,6 +51,27 @@ const LOG_THROTTLE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Maximum time to wait for the writer task to flush a Close frame during teardown.
 const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(750);
+
+/// RFC 6455 limit for WebSocket Close frame reason text (125-byte payload minus 2-byte code).
+const MAX_WS_CLOSE_REASON_BYTES: usize = 123;
+
+/// Truncates a UTF-8 string to at most `max_bytes` without splitting a multi-byte character.
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WriterShutdown {
+    code: u16,
+    reason: Option<String>,
+}
 
 #[derive(Debug)]
 struct QueuedVideoFrame {
@@ -446,6 +467,7 @@ pub async fn run_wss_session(
         "stream_info",
     );
 
+    let (pipeline_failed_tx, mut pipeline_failed_rx) = watch::channel(None::<String>);
     let pipeline_stop = Arc::clone(&stop_flag);
     let pipeline_generation = Arc::clone(&stream_generation);
     let pipeline_ack_tracker = Arc::clone(&ack_tracker);
@@ -465,6 +487,7 @@ pub async fn run_wss_session(
                 pipeline_control_tx,
                 cmd_rx,
                 pipeline_stop,
+                pipeline_failed_tx,
                 pipeline_generation,
                 pipeline_ack_tracker,
             );
@@ -472,8 +495,8 @@ pub async fn run_wss_session(
         .expect("failed to spawn capture/encode thread");
 
     let (ws_sink, mut ws_stream) = socket.split();
-    let (writer_cancel_tx, writer_cancel_rx) = watch::channel(false);
-    let (writer_done_tx, mut writer_done_rx) = watch::channel(None::<&'static str>);
+    let (writer_cancel_tx, writer_cancel_rx) = watch::channel(None::<WriterShutdown>);
+    let (writer_done_tx, mut writer_done_rx) = watch::channel(None::<(&'static str, Option<String>)>);
 
     let writer_generation = Arc::clone(&stream_generation);
     let mut writer_handle = tokio::spawn(run_ws_writer(
@@ -508,6 +531,8 @@ pub async fn run_wss_session(
         "WSS streaming session active"
     );
 
+    let mut exit_detail: Option<String> = None;
+    let mut close_shutdown: Option<WriterShutdown> = None;
     let reader_exit_reason = loop {
         tokio::select! {
             biased;
@@ -519,9 +544,27 @@ pub async fn run_wss_session(
                 }
             }
 
+            _ = pipeline_failed_rx.changed() => {
+                if let Some(reason) = pipeline_failed_rx.borrow().clone() {
+                    let close_reason = truncate_utf8_bytes(&reason, MAX_WS_CLOSE_REASON_BYTES);
+                    warn!(reason = %close_reason, "WSS reader exiting because capture/encode pipeline failed");
+                    exit_detail = Some(close_reason.clone());
+                    close_shutdown = Some(WriterShutdown {
+                        code: 1011,
+                        reason: Some(close_reason),
+                    });
+                    break "pipeline_failed";
+                }
+            }
+
             _ = writer_done_rx.changed() => {
-                if let Some(reason) = *writer_done_rx.borrow() {
-                    info!(writer_exit = reason, "WSS reader exiting because writer task stopped");
+                if let Some((reason, detail)) = writer_done_rx.borrow().clone() {
+                    info!(
+                        writer_exit = reason,
+                        error = detail.as_deref().unwrap_or(""),
+                        "WSS reader exiting because writer task stopped"
+                    );
+                    exit_detail = detail;
                     break "writer_stopped";
                 }
             }
@@ -606,7 +649,8 @@ pub async fn run_wss_session(
                         heartbeat.record_activity(Instant::now());
                     }
                     Some(Err(err)) => {
-                        debug!(error = %err, "WSS read error");
+                        warn!(error = %err, "WSS read error");
+                        exit_detail = Some(err.to_string());
                         break "read_error";
                     }
                 }
@@ -616,7 +660,10 @@ pub async fn run_wss_session(
 
     debug!(reason = reader_exit_reason, "WSS reader task exiting");
 
-    let _ = writer_cancel_tx.send(true);
+    let _ = writer_cancel_tx.send(Some(close_shutdown.unwrap_or(WriterShutdown {
+        code: 1000,
+        reason: None,
+    })));
     let writer_finished = tokio::time::timeout(WRITER_SHUTDOWN_TIMEOUT, &mut writer_handle).await;
     if writer_finished.is_err() {
         warn!(
@@ -632,7 +679,18 @@ pub async fn run_wss_session(
         let _ = pipeline_handle.join();
     })
     .await;
-    info!(reader_exit = reader_exit_reason, "WSS streaming session terminated cleanly");
+    if let Some(detail) = exit_detail.as_deref() {
+        info!(
+            reader_exit = reader_exit_reason,
+            error = detail,
+            "WSS streaming session terminated"
+        );
+    } else {
+        info!(
+            reader_exit = reader_exit_reason,
+            "WSS streaming session terminated cleanly"
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -642,43 +700,51 @@ async fn run_ws_writer(
     mut audio_rx: mpsc::Receiver<AudioFramePacket>,
     mut video_rx: mpsc::Receiver<QueuedVideoFrame>,
     mut ws_pong_rx: mpsc::Receiver<Bytes>,
-    mut cancel_rx: watch::Receiver<bool>,
-    done_tx: watch::Sender<Option<&'static str>>,
+    mut cancel_rx: watch::Receiver<Option<WriterShutdown>>,
+    done_tx: watch::Sender<Option<(&'static str, Option<String>)>>,
     current_generation: Arc<AtomicU64>,
 ) {
     let mut slow_send_log = ThrottledCounter::new(LOG_THROTTLE_INTERVAL);
     let mut stale_drop_log = ThrottledCounter::new(LOG_THROTTLE_INTERVAL);
 
-    let exit_reason = loop {
+    let (exit_reason, exit_error) = loop {
         tokio::select! {
             biased;
 
             _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
+                let shutdown = cancel_rx.borrow().clone();
+                if let Some(shutdown) = shutdown {
+                    let close_msg = match shutdown.reason {
+                        Some(reason) => Message::Close(Some(CloseFrame {
+                            code: shutdown.code,
+                            reason: truncate_utf8_bytes(&reason, MAX_WS_CLOSE_REASON_BYTES).into(),
+                        })),
+                        None => Message::Close(None),
+                    };
                     let _ = tokio::time::timeout(
                         Duration::from_millis(500),
-                        ws_sink.send(Message::Close(None)),
+                        ws_sink.send(close_msg),
                     )
                     .await;
-                    break "cancelled";
+                    break ("cancelled", None);
                 }
             }
 
             Some(pong_data) = ws_pong_rx.recv() => {
-                if !send_ws_frame(&mut ws_sink, Message::Pong(pong_data), "ws_pong", &mut slow_send_log).await {
-                    break "send_error";
+                if let Err(err) = send_ws_frame(&mut ws_sink, Message::Pong(pong_data), "ws_pong", &mut slow_send_log).await {
+                    break ("send_error", Some(err));
                 }
             }
 
             Some(ctrl_msg) = control_rx.recv() => {
-                if !send_ws_frame(&mut ws_sink, Message::Binary(ctrl_msg.encode()), "control", &mut slow_send_log).await {
-                    break "send_error";
+                if let Err(err) = send_ws_frame(&mut ws_sink, Message::Binary(ctrl_msg.encode()), "control", &mut slow_send_log).await {
+                    break ("send_error", Some(err));
                 }
             }
 
             Some(audio_pkt) = audio_rx.recv() => {
-                if !send_ws_frame(&mut ws_sink, Message::Binary(audio_pkt.encode()), "audio", &mut slow_send_log).await {
-                    break "send_error";
+                if let Err(err) = send_ws_frame(&mut ws_sink, Message::Binary(audio_pkt.encode()), "audio", &mut slow_send_log).await {
+                    break ("send_error", Some(err));
                 }
             }
 
@@ -696,19 +762,19 @@ async fn run_ws_writer(
                     }
                     continue;
                 }
-                if !send_ws_frame(&mut ws_sink, Message::Binary(queued.packet.encode()), "video", &mut slow_send_log).await {
-                    break "send_error";
+                if let Err(err) = send_ws_frame(&mut ws_sink, Message::Binary(queued.packet.encode()), "video", &mut slow_send_log).await {
+                    break ("send_error", Some(err));
                 }
             }
 
             else => {
-                break "channels_closed";
+                break ("channels_closed", None);
             }
         }
     };
 
-    debug!(reason = exit_reason, "WSS writer task exiting");
-    let _ = done_tx.send(Some(exit_reason));
+    debug!(reason = exit_reason, error = exit_error.as_deref().unwrap_or(""), "WSS writer task exiting");
+    let _ = done_tx.send(Some((exit_reason, exit_error)));
 }
 
 async fn send_ws_frame(
@@ -716,7 +782,7 @@ async fn send_ws_frame(
     msg: Message,
     kind: &'static str,
     slow_send_log: &mut ThrottledCounter,
-) -> bool {
+) -> Result<(), String> {
     let started = Instant::now();
     let res = ws_sink.send(msg).await;
     let elapsed = started.elapsed();
@@ -731,10 +797,10 @@ async fn send_ws_frame(
         );
     }
     if let Err(err) = res {
-        debug!(kind, error = %err, "WSS write error");
-        return false;
+        warn!(kind, error = %err, "WSS write error");
+        return Err(err.to_string());
     }
-    true
+    Ok(())
 }
 
 fn handle_client_binary(
@@ -853,6 +919,7 @@ fn run_capture_encode_loop(
     control_tx: mpsc::Sender<WireMessage>,
     cmd_rx: std::sync::mpsc::Receiver<PipelineCommand>,
     stop_flag: Arc<AtomicBool>,
+    pipeline_failed_tx: watch::Sender<Option<String>>,
     stream_generation: Arc<AtomicU64>,
     ack_tracker: Arc<Mutex<RttAckTracker>>,
 ) {
@@ -1158,7 +1225,12 @@ fn run_capture_encode_loop(
                 }
             }
             Err(err) => {
+                let reason = truncate_utf8_bytes(
+                    &format!("capture error: {err}"),
+                    MAX_WS_CLOSE_REASON_BYTES,
+                );
                 warn!(error = %err, "capture source returned error; stopping pipeline");
+                let _ = pipeline_failed_tx.send(Some(reason));
                 break;
             }
         };
@@ -1428,5 +1500,17 @@ mod tests {
         assert_eq!(counter.should_emit(t0 + Duration::from_millis(500)), None);
         assert_eq!(counter.should_emit(t0 + Duration::from_millis(1500)), None);
         assert_eq!(counter.should_emit(t0 + Duration::from_secs(2)), Some(2));
+    }
+
+    #[test]
+    fn truncate_utf8_bytes_respects_char_boundaries_and_limit() {
+        let ascii = "a".repeat(150);
+        assert_eq!(truncate_utf8_bytes(&ascii, MAX_WS_CLOSE_REASON_BYTES).len(), 123);
+
+        let multi = format!("{}é", "x".repeat(122));
+        let truncated = truncate_utf8_bytes(&multi, MAX_WS_CLOSE_REASON_BYTES);
+        assert!(truncated.len() <= MAX_WS_CLOSE_REASON_BYTES);
+        assert_eq!(truncated.len(), 122);
+        assert!(truncated.is_ascii());
     }
 }
