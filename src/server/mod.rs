@@ -487,11 +487,13 @@ async fn synthetic_state_handler(
 
 fn forwarded_client_ip(headers: &HeaderMap) -> Option<String> {
     headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
         .map(str::trim)
-        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+        .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+        .next_back()
         .map(|ip| ip.to_string())
 }
 
@@ -501,7 +503,7 @@ fn resolve_login_client_key(
     trust_proxy: bool,
 ) -> String {
     match peer_ip {
-        Some(ip) if trust_proxy && ip.is_loopback() => {
+        Some(ip) if trust_proxy && ip.to_canonical().is_loopback() => {
             forwarded_client_ip(headers).unwrap_or_else(|| ip.to_string())
         }
         Some(ip) => ip.to_string(),
@@ -1085,14 +1087,19 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-forwarded-for",
-            HeaderValue::from_static("203.0.113.10, 10.0.0.1"),
+            HeaderValue::from_static("198.51.100.99, 203.0.113.10"),
         );
 
         let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let v4_mapped_loopback: std::net::IpAddr = "::ffff:127.0.0.1".parse().unwrap();
         let remote: std::net::IpAddr = "198.51.100.5".parse().unwrap();
 
         assert_eq!(
             resolve_login_client_key(&headers, Some(loopback), true),
+            "203.0.113.10"
+        );
+        assert_eq!(
+            resolve_login_client_key(&headers, Some(v4_mapped_loopback), true),
             "203.0.113.10"
         );
         assert_eq!(
@@ -1102,6 +1109,20 @@ mod tests {
         assert_eq!(
             resolve_login_client_key(&headers, Some(remote), true),
             "198.51.100.5"
+        );
+
+        let mut multi_headers = HeaderMap::new();
+        multi_headers.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.77, 203.0.113.10"),
+        );
+        multi_headers.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.42, not-an-ip"),
+        );
+        assert_eq!(
+            resolve_login_client_key(&multi_headers, Some(loopback), true),
+            "203.0.113.42"
         );
 
         let mut bad_headers = HeaderMap::new();

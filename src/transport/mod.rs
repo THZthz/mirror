@@ -55,18 +55,6 @@ const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(750);
 /// RFC 6455 limit for WebSocket Close frame reason text (125-byte payload minus 2-byte code).
 const MAX_WS_CLOSE_REASON_BYTES: usize = 123;
 
-/// Truncates a UTF-8 string to at most `max_bytes` without splitting a multi-byte character.
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_owned()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WriterShutdown {
     code: u16,
@@ -546,7 +534,7 @@ pub async fn run_wss_session(
 
             _ = pipeline_failed_rx.changed() => {
                 if let Some(reason) = pipeline_failed_rx.borrow().clone() {
-                    let close_reason = truncate_utf8_bytes(&reason, MAX_WS_CLOSE_REASON_BYTES);
+                    let close_reason = crate::protocol::truncate_utf8_at_char_boundary(&reason, MAX_WS_CLOSE_REASON_BYTES).to_owned();
                     warn!(reason = %close_reason, "WSS reader exiting because capture/encode pipeline failed");
                     exit_detail = Some(close_reason.clone());
                     close_shutdown = Some(WriterShutdown {
@@ -717,7 +705,7 @@ async fn run_ws_writer(
                     let close_msg = match shutdown.reason {
                         Some(reason) => Message::Close(Some(CloseFrame {
                             code: shutdown.code,
-                            reason: truncate_utf8_bytes(&reason, MAX_WS_CLOSE_REASON_BYTES).into(),
+                            reason: crate::protocol::truncate_utf8_at_char_boundary(&reason, MAX_WS_CLOSE_REASON_BYTES).to_owned().into(),
                         })),
                         None => Message::Close(None),
                     };
@@ -946,6 +934,8 @@ fn run_capture_encode_loop(
         let prev_scale = resolution_scale;
         let prev_display_id = geometry.display_id;
         let prev_audio_enabled = audio_enabled;
+        let mut prev_audio_encoder: Option<Box<dyn AudioEncoder>> = None;
+        let mut audio_encoder_changed = false;
         let prev_codec = encoder.codec();
         let mut needs_capture_reconfigure = false;
         let mut needs_video_encoder_reconfigure = false;
@@ -991,7 +981,11 @@ fn run_capture_encode_loop(
                     if audio_enabled && !client_supports_opus {
                         info!("client does not support Opus; disabling audio without resetting video encoder");
                         audio_enabled = false;
-                        audio_encoder = None;
+                        let old = audio_encoder.take();
+                        if !audio_encoder_changed {
+                            prev_audio_encoder = old;
+                            audio_encoder_changed = true;
+                        }
                         needs_capture_reconfigure = true;
                     }
                 }
@@ -1016,15 +1010,29 @@ fn run_capture_encode_loop(
                         audio_enabled = next_enabled;
                         if audio_enabled {
                             match create_platform_opus_encoder() {
-                                Ok(enc) => audio_encoder = Some(enc),
+                                Ok(enc) => {
+                                    let old = audio_encoder.replace(enc);
+                                    if !audio_encoder_changed {
+                                        prev_audio_encoder = old;
+                                        audio_encoder_changed = true;
+                                    }
+                                }
                                 Err(err) => {
                                     warn!(error = %err, "failed to initialize Opus encoder");
                                     audio_enabled = false;
-                                    audio_encoder = None;
+                                    let old = audio_encoder.take();
+                                    if !audio_encoder_changed {
+                                        prev_audio_encoder = old;
+                                        audio_encoder_changed = true;
+                                    }
                                 }
                             }
                         } else {
-                            audio_encoder = None;
+                            let old = audio_encoder.take();
+                            if !audio_encoder_changed {
+                                prev_audio_encoder = old;
+                                audio_encoder_changed = true;
+                            }
                         }
                         needs_capture_reconfigure = true;
                         info!(
@@ -1076,6 +1084,9 @@ fn run_capture_encode_loop(
                     selected_display_id = prev_geometry.display_id;
                     resolution_scale = prev_scale;
                     audio_enabled = prev_audio_enabled;
+                    if audio_encoder_changed {
+                        audio_encoder = prev_audio_encoder.take();
+                    }
                     continue;
                 }
             }
@@ -1089,9 +1100,10 @@ fn run_capture_encode_loop(
                 continue;
             }
 
-            // Restore preset target bitrates when reconfiguring codec, scale, or display so a
-            // previous codec's congestion dip never makes the new stream blurry.
-            let (cur_avg, cur_max) = abr.reset_to_target();
+            // Read preset target bitrates for the new encoder so a previous codec's congestion
+            // dip never makes the new stream blurry, while deferring abr.reset_to_target() until
+            // the encoder rebuild actually succeeds.
+            let (cur_avg, cur_max) = abr.target_bitrates();
             let enc_cfg = EncoderConfig {
                 width: geometry.pixel_width,
                 height: geometry.pixel_height,
@@ -1104,6 +1116,7 @@ fn run_capture_encode_loop(
 
             match create_platform_encoder_with_fallback(enc_cfg) {
                 Ok(next_encoder) => {
+                    abr.reset_to_target();
                     let actual_codec = next_encoder.codec();
                     if desired_codec == VideoCodec::Hevc422 && actual_codec != VideoCodec::Hevc422 {
                         // Keep desired_codec aligned with the fallback encoder and drop 10-bit 4:2:2 capture.
@@ -1184,13 +1197,20 @@ fn run_capture_encode_loop(
                             resolution_scale = prev_scale;
                             desired_codec = prev_codec;
                             audio_enabled = prev_audio_enabled;
+                            if audio_encoder_changed {
+                                audio_encoder = prev_audio_encoder.take();
+                            }
                             input.set_display(geometry.display_id);
                         }
                         Err(rollback_err) => {
-                            let reason = truncate_utf8_bytes(
-                                &format!("encoder rebuild failed: {err}; rollback failed: {rollback_err}"),
-                                MAX_WS_CLOSE_REASON_BYTES,
+                            let raw_reason = format!(
+                                "encoder rebuild failed: {err}; rollback failed: {rollback_err}"
                             );
+                            let reason = crate::protocol::truncate_utf8_at_char_boundary(
+                                &raw_reason,
+                                MAX_WS_CLOSE_REASON_BYTES,
+                            )
+                            .to_owned();
                             warn!(
                                 encoder_error = %err,
                                 rollback_error = %rollback_err,
@@ -1277,10 +1297,12 @@ fn run_capture_encode_loop(
                 }
             }
             Err(err) => {
-                let reason = truncate_utf8_bytes(
-                    &format!("capture error: {err}"),
+                let raw_reason = format!("capture error: {err}");
+                let reason = crate::protocol::truncate_utf8_at_char_boundary(
+                    &raw_reason,
                     MAX_WS_CLOSE_REASON_BYTES,
-                );
+                )
+                .to_owned();
                 warn!(error = %err, "capture source returned error; stopping pipeline");
                 let _ = pipeline_failed_tx.send(Some(reason));
                 break;
@@ -1557,10 +1579,15 @@ mod tests {
     #[test]
     fn truncate_utf8_bytes_respects_char_boundaries_and_limit() {
         let ascii = "a".repeat(150);
-        assert_eq!(truncate_utf8_bytes(&ascii, MAX_WS_CLOSE_REASON_BYTES).len(), 123);
+        assert_eq!(
+            crate::protocol::truncate_utf8_at_char_boundary(&ascii, MAX_WS_CLOSE_REASON_BYTES)
+                .len(),
+            123
+        );
 
         let multi = format!("{}é", "x".repeat(122));
-        let truncated = truncate_utf8_bytes(&multi, MAX_WS_CLOSE_REASON_BYTES);
+        let truncated =
+            crate::protocol::truncate_utf8_at_char_boundary(&multi, MAX_WS_CLOSE_REASON_BYTES);
         assert!(truncated.len() <= MAX_WS_CLOSE_REASON_BYTES);
         assert_eq!(truncated.len(), 122);
         assert!(truncated.is_ascii());

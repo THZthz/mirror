@@ -861,7 +861,6 @@ fn classify_sc_start_error(code: isize, msg: String) -> CaptureError {
         || lower.contains("permission")
         || lower.contains("not authorized")
         || lower.contains("tcc")
-        || lower.contains("screen recording")
         || lower.contains("denied");
     if is_permission {
         CaptureError::PermissionDenied(msg)
@@ -886,6 +885,10 @@ mod tests {
         ));
         assert!(matches!(
             classify_sc_start_error(-3802, "failed to start stream due to invalid display".into()),
+            CaptureError::StreamFailed(_)
+        ));
+        assert!(matches!(
+            classify_sc_start_error(-3802, "screen recording stream stopped unexpectedly".into()),
             CaptureError::StreamFailed(_)
         ));
     }
