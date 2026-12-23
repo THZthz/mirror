@@ -1,4 +1,19 @@
-import { useEffect } from "react";
+import { type FocusEvent, useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ChevronDown,
+  ClipboardCopy,
+  Lock,
+  Maximize2,
+  Minimize2,
+  MousePointerClick,
+  Pin,
+  PinOff,
+  Power,
+  Settings,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import { useMirrorStore } from "../store/useMirrorStore";
 
 export interface HostInputStatus {
@@ -34,6 +49,12 @@ function codecLabel(videoCodec: "h264" | "hevc_420" | "hevc_422"): string {
   }
 }
 
+const INITIAL_COLLAPSE_DELAY_MS = 4000;
+const LEAVE_COLLAPSE_DELAY_MS = 1200;
+
+const iconButtonBase =
+  "inline-flex h-6 w-6 items-center justify-center rounded-full text-neutral-300 transition hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/30";
+
 export function HudOverlay({
   hostInputStatus,
   onDisconnect,
@@ -47,9 +68,45 @@ export function HudOverlay({
   const audioEnabled = useMirrorStore((s) => s.audioEnabled);
   const opusSupported = useMirrorStore((s) => s.capabilities.opusAudio);
   const remoteClipboard = useMirrorStore((s) => s.remoteClipboard);
+  const settingsOpen = useMirrorStore((s) => s.settingsOpen);
   const setFullscreen = useMirrorStore((s) => s.setFullscreen);
   const setKeyboardLocked = useMirrorStore((s) => s.setKeyboardLocked);
   const setSettingsOpen = useMirrorStore((s) => s.setSettingsOpen);
+
+  const [expanded, setExpanded] = useState(true);
+  const [pinned, setPinned] = useState(false);
+  const hoveredRef = useRef(false);
+  const focusedRef = useRef(false);
+  const collapseTimerRef = useRef<number | null>(null);
+
+  const clearCollapseTimer = useCallback(() => {
+    if (collapseTimerRef.current !== null) {
+      window.clearTimeout(collapseTimerRef.current);
+      collapseTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleCollapse = useCallback(
+    (delayMs: number) => {
+      clearCollapseTimer();
+      collapseTimerRef.current = window.setTimeout(() => {
+        collapseTimerRef.current = null;
+        if (!hoveredRef.current && !focusedRef.current) {
+          setExpanded(false);
+        }
+      }, delayMs);
+    },
+    [clearCollapseTimer],
+  );
+
+  // Briefly reveal the bar on connect, after closing Settings, or on stream format changes, then auto-collapse.
+  useEffect(() => {
+    if (status === "connected" && !settingsOpen) {
+      setExpanded(true);
+      scheduleCollapse(INITIAL_COLLAPSE_DELAY_MS);
+    }
+    return clearCollapseTimer;
+  }, [status, settingsOpen, stats.width, stats.height, stats.videoCodec, scheduleCollapse, clearCollapseTimer]);
 
   useEffect(() => {
     function onFullscreenChange() {
@@ -86,84 +143,236 @@ export function HudOverlay({
     }
   }
 
+  function handleMouseEnter() {
+    hoveredRef.current = true;
+    clearCollapseTimer();
+    setExpanded(true);
+  }
+
+  function handleMouseLeave() {
+    hoveredRef.current = false;
+    if (!focusedRef.current) {
+      scheduleCollapse(LEAVE_COLLAPSE_DELAY_MS);
+    }
+  }
+
+  function handleFocusCapture() {
+    focusedRef.current = true;
+    clearCollapseTimer();
+    setExpanded(true);
+  }
+
+  function handleBlurCapture(e: FocusEvent<HTMLDivElement>) {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      focusedRef.current = false;
+      if (!hoveredRef.current) {
+        scheduleCollapse(LEAVE_COLLAPSE_DELAY_MS);
+      }
+    }
+  }
+
+  function togglePinned() {
+    setPinned((prev) => {
+      const next = !prev;
+      if (next) {
+        clearCollapseTimer();
+        setExpanded(true);
+      } else if (!hoveredRef.current && !focusedRef.current) {
+        scheduleCollapse(LEAVE_COLLAPSE_DELAY_MS);
+      }
+      return next;
+    });
+  }
+
+  const forceExpanded =
+    pinned || status !== "connected" || hostInputStatus?.post_event_access === false;
+  const isExpanded = expanded || forceExpanded;
+
   const resolution =
     stats.width > 0 && stats.height > 0 ? `${stats.width}x${stats.height}` : status;
   const mbps = (stats.bitrateKbps / 1000).toFixed(1);
   const targetMbps = (stats.targetBitrateKbps / 1000).toFixed(1);
+  const staleFrameSec =
+    hostInputStatus?.capture?.last_fresh_age_ms !== null &&
+    hostInputStatus?.capture?.last_fresh_age_ms !== undefined &&
+    hostInputStatus.capture.last_fresh_age_ms >= 5000
+      ? Math.floor(hostInputStatus.capture.last_fresh_age_ms / 1000)
+      : null;
 
   return (
-    <div className="fixed top-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-neutral-800 bg-neutral-900/85 px-4 py-1.5 text-xs text-neutral-200 shadow-lg backdrop-blur-md">
-      <span className="font-mono text-neutral-400">
-        {resolution} · {codecLabel(stats.videoCodec)} · {stats.fps} fps · {mbps}/{targetMbps} Mbps
-        {" · "}
-        {stats.rttMs} ms
-      </span>
-      {hostInputStatus && (
-        <span
-          data-testid="host-input-status"
-          className={hostInputStatus.post_event_access === false ? "text-rose-300" : "text-neutral-400"}
-          title="Counts describe the host injector, not delivery to the foreground app. A still screen may have no new frames."
-        >
-          {hostInputStatus.post_event_access === false
-            ? "Input permission denied on Mac"
-            : `Input ${hostInputStatus.injector_ok}/${hostInputStatus.attempted}`}
-          {hostInputStatus.capture?.last_fresh_age_ms !== null && hostInputStatus.capture?.last_fresh_age_ms !== undefined && hostInputStatus.capture.last_fresh_age_ms >= 5000
-            ? ` · no fresh frame for ${Math.floor(hostInputStatus.capture.last_fresh_age_ms / 1000)}s`
-            : ""}
-        </span>
-      )}
-      {keyboardLocked && (
-        <span
-          title="Keyboard Lock active — hold Escape to exit fullscreen"
-          className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300"
-        >
-          Keys Locked
-        </span>
-      )}
-      {opusSupported && (
+    <div
+      className="fixed top-0 left-1/2 z-20 flex -translate-x-1/2 justify-center pt-1.5"
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
+      onFocusCapture={handleFocusCapture}
+      onBlurCapture={handleBlurCapture}
+    >
+      {!isExpanded ? (
         <button
           type="button"
-          onClick={onToggleAudio}
-          className={`rounded-full px-2.5 py-1 font-medium transition ${
-            audioEnabled
-              ? "bg-sky-500/20 text-sky-300 hover:bg-sky-500/30"
-              : "bg-neutral-800 text-neutral-300 hover:bg-neutral-700"
-          }`}
+          onClick={handleMouseEnter}
+          aria-label="Expand status bar"
+          title="Hover or click to expand status bar"
+          className="inline-flex h-5 items-center gap-1.5 rounded-full border border-white/10 bg-neutral-950/60 px-2.5 text-neutral-400 opacity-55 shadow-sm backdrop-blur-md transition hover:text-neutral-200 hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/30"
         >
-          {audioEnabled ? "Audio On" : "Audio Off"}
+          <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+          {keyboardLocked && (
+            <Lock className="h-2.5 w-2.5 text-emerald-300" strokeWidth={2} aria-hidden="true" />
+          )}
+          <ChevronDown className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
         </button>
+      ) : (
+        <div className="flex items-center gap-1 rounded-full border border-white/10 bg-neutral-950/75 px-2.5 py-1 text-[11px] text-neutral-300 shadow-sm backdrop-blur-md transition">
+          <span
+            aria-hidden="true"
+            className={`mr-0.5 h-1.5 w-1.5 shrink-0 rounded-full ${
+              status === "connected" ? "bg-emerald-400" : "animate-pulse bg-amber-400"
+            }`}
+          />
+          <span
+            className="font-mono tracking-tight whitespace-nowrap text-neutral-300/90 tabular-nums"
+            title={`Bitrate: ${mbps} / ${targetMbps} Mbps`}
+          >
+            {resolution} · {codecLabel(stats.videoCodec)} · {stats.fps}fps · {mbps}M ·{" "}
+            {stats.rttMs}ms
+          </span>
+
+          {hostInputStatus && (
+            <span
+              data-testid="host-input-status"
+              className={`ml-1 inline-flex items-center gap-1 font-mono whitespace-nowrap tabular-nums ${
+                hostInputStatus.post_event_access === false ? "text-rose-300" : "text-neutral-400"
+              }`}
+              title={
+                hostInputStatus.post_event_access === false
+                  ? "Input permission denied on Mac. Grant Accessibility permission to Mirror."
+                  : `Host injector: ${hostInputStatus.injector_ok}/${hostInputStatus.attempted}. Counts describe the host injector, not delivery to the foreground app.${
+                      staleFrameSec !== null ? ` No fresh frame for ${staleFrameSec}s.` : ""
+                    }`
+              }
+            >
+              {hostInputStatus.post_event_access === false ? (
+                <>
+                  <AlertTriangle className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                  <span>Input denied</span>
+                </>
+              ) : (
+                <>
+                  <MousePointerClick
+                    className="h-3 w-3 shrink-0 opacity-75"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    <span className="sr-only">Input </span>
+                    {hostInputStatus.injector_ok}/{hostInputStatus.attempted}
+                  </span>
+                </>
+              )}
+              {staleFrameSec !== null && (
+                <span className="text-amber-300/90">· {staleFrameSec}s</span>
+              )}
+            </span>
+          )}
+
+          {keyboardLocked && (
+            <span
+              title="Keyboard Lock active — hold Escape to exit fullscreen"
+              aria-label="Keys Locked"
+              className="ml-0.5 inline-flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-300"
+            >
+              <Lock className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+            </span>
+          )}
+
+          <span className="mx-1 h-3 w-px bg-white/10" aria-hidden="true" />
+
+          <div className="flex items-center gap-0.5">
+            {opusSupported && (
+              <button
+                type="button"
+                onClick={onToggleAudio}
+                aria-label={audioEnabled ? "Audio On" : "Audio Off"}
+                title={audioEnabled ? "Mute audio" : "Enable audio"}
+                className={`${iconButtonBase} ${
+                  audioEnabled
+                    ? "bg-sky-500/20 text-sky-300 hover:bg-sky-500/30 hover:text-sky-200"
+                    : ""
+                }`}
+              >
+                {audioEnabled ? (
+                  <Volume2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                ) : (
+                  <VolumeX className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                )}
+              </button>
+            )}
+
+            {remoteClipboard && (
+              <button
+                type="button"
+                onClick={onCopyRemoteClipboard}
+                aria-label="Copy Mac Clipboard"
+                title="Copy latest Mac clipboard text to local clipboard"
+                className={iconButtonBase}
+              >
+                <ClipboardCopy className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void toggleFullscreen()}
+              aria-label={fullscreen ? "Exit Fullscreen" : "Fullscreen"}
+              title={fullscreen ? "Exit Fullscreen" : "Fullscreen"}
+              className={iconButtonBase}
+            >
+              {fullscreen ? (
+                <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              ) : (
+                <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              aria-label="Settings"
+              title="Settings"
+              className={iconButtonBase}
+            >
+              <Settings className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              onClick={togglePinned}
+              aria-label={pinned ? "Unpin status bar" : "Pin status bar"}
+              aria-pressed={pinned}
+              title={pinned ? "Unpin status bar (enable auto-collapse)" : "Pin status bar open"}
+              className={`${iconButtonBase} ${
+                pinned ? "bg-white/15 text-white" : "text-neutral-400"
+              }`}
+            >
+              {pinned ? (
+                <PinOff className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              ) : (
+                <Pin className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={onDisconnect}
+              aria-label="Disconnect"
+              title="Disconnect"
+              className="inline-flex h-6 w-6 items-center justify-center rounded-full text-rose-400 transition hover:bg-rose-500/20 hover:text-rose-300 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-rose-400/40"
+            >
+              <Power className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
       )}
-      {remoteClipboard && (
-        <button
-          type="button"
-          onClick={onCopyRemoteClipboard}
-          title="Copy latest Mac clipboard text to local clipboard"
-          className="rounded-full bg-neutral-800 px-2.5 py-1 font-medium hover:bg-neutral-700"
-        >
-          Copy Mac Clipboard
-        </button>
-      )}
-      <button
-        type="button"
-        onClick={() => void toggleFullscreen()}
-        className="rounded-full bg-neutral-800 px-2.5 py-1 font-medium hover:bg-neutral-700"
-      >
-        {fullscreen ? "Exit Fullscreen" : "Fullscreen"}
-      </button>
-      <button
-        type="button"
-        onClick={() => setSettingsOpen(true)}
-        className="rounded-full bg-neutral-800 px-2.5 py-1 font-medium hover:bg-neutral-700"
-      >
-        Settings
-      </button>
-      <button
-        type="button"
-        onClick={onDisconnect}
-        className="rounded-full bg-rose-500/20 px-2.5 py-1 font-medium text-rose-300 hover:bg-rose-500/30"
-      >
-        Disconnect
-      </button>
     </div>
   );
 }
