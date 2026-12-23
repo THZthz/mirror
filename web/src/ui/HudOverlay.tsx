@@ -1,4 +1,4 @@
-import { type FocusEvent, useCallback, useEffect, useRef, useState } from "react";
+import { type FocusEvent, type MouseEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
@@ -149,6 +149,18 @@ export function HudOverlay({
     setExpanded(true);
   }
 
+  function handleExpandClick() {
+    // Collapsed button unmounts on expand, so clear stale focus tracking and
+    // avoid pinning hoveredRef (which never clears on touch/keyboard).
+    focusedRef.current = false;
+    setExpanded(true);
+    if (hoveredRef.current) {
+      clearCollapseTimer();
+    } else {
+      scheduleCollapse(INITIAL_COLLAPSE_DELAY_MS);
+    }
+  }
+
   function handleMouseLeave() {
     hoveredRef.current = false;
     if (!focusedRef.current) {
@@ -172,16 +184,20 @@ export function HudOverlay({
   }
 
   function togglePinned() {
-    setPinned((prev) => {
-      const next = !prev;
-      if (next) {
-        clearCollapseTimer();
-        setExpanded(true);
-      } else if (!hoveredRef.current && !focusedRef.current) {
-        scheduleCollapse(LEAVE_COLLAPSE_DELAY_MS);
-      }
-      return next;
-    });
+    const next = !pinned;
+    setPinned(next);
+    if (next) {
+      clearCollapseTimer();
+      setExpanded(true);
+    } else if (!hoveredRef.current && !focusedRef.current) {
+      scheduleCollapse(LEAVE_COLLAPSE_DELAY_MS);
+    }
+  }
+
+  // Keep pointer clicks on HUD controls from stealing focus from the hidden IME textarea
+  // (and from holding focusedRef=true), while still allowing keyboard Tab navigation.
+  function preventPointerFocus(e: MouseEvent<HTMLButtonElement>) {
+    e.preventDefault();
   }
 
   const forceExpanded =
@@ -210,12 +226,22 @@ export function HudOverlay({
       {!isExpanded ? (
         <button
           type="button"
-          onClick={handleMouseEnter}
+          onMouseDown={preventPointerFocus}
+          onClick={handleExpandClick}
           aria-label="Expand status bar"
-          title="Hover or click to expand status bar"
+          title={
+            staleFrameSec !== null
+              ? `No fresh frame for ${staleFrameSec}s — hover or click to expand status bar`
+              : "Hover or click to expand status bar"
+          }
           className="inline-flex h-5 items-center gap-1.5 rounded-full border border-white/10 bg-neutral-950/60 px-2.5 text-neutral-400 opacity-55 shadow-sm backdrop-blur-md transition hover:text-neutral-200 hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/30"
         >
-          <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+          <span
+            aria-hidden="true"
+            className={`h-1.5 w-1.5 rounded-full ${
+              staleFrameSec !== null ? "bg-amber-400" : "bg-emerald-400"
+            }`}
+          />
           {keyboardLocked && (
             <Lock className="h-2.5 w-2.5 text-emerald-300" strokeWidth={2} aria-hidden="true" />
           )}
@@ -291,6 +317,7 @@ export function HudOverlay({
             {opusSupported && (
               <button
                 type="button"
+                onMouseDown={preventPointerFocus}
                 onClick={onToggleAudio}
                 aria-label={audioEnabled ? "Audio On" : "Audio Off"}
                 title={audioEnabled ? "Mute audio" : "Enable audio"}
@@ -311,6 +338,7 @@ export function HudOverlay({
             {remoteClipboard && (
               <button
                 type="button"
+                onMouseDown={preventPointerFocus}
                 onClick={onCopyRemoteClipboard}
                 aria-label="Copy Mac Clipboard"
                 title="Copy latest Mac clipboard text to local clipboard"
@@ -322,6 +350,7 @@ export function HudOverlay({
 
             <button
               type="button"
+              onMouseDown={preventPointerFocus}
               onClick={() => void toggleFullscreen()}
               aria-label={fullscreen ? "Exit Fullscreen" : "Fullscreen"}
               title={fullscreen ? "Exit Fullscreen" : "Fullscreen"}
@@ -336,6 +365,7 @@ export function HudOverlay({
 
             <button
               type="button"
+              onMouseDown={preventPointerFocus}
               onClick={() => setSettingsOpen(true)}
               aria-label="Settings"
               title="Settings"
@@ -346,6 +376,7 @@ export function HudOverlay({
 
             <button
               type="button"
+              onMouseDown={preventPointerFocus}
               onClick={togglePinned}
               aria-label={pinned ? "Unpin status bar" : "Pin status bar"}
               aria-pressed={pinned}
@@ -363,6 +394,7 @@ export function HudOverlay({
 
             <button
               type="button"
+              onMouseDown={preventPointerFocus}
               onClick={onDisconnect}
               aria-label="Disconnect"
               title="Disconnect"

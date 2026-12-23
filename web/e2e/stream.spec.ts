@@ -137,6 +137,13 @@ async function login(page: Page, password = E2E_PASSWORD): Promise<void> {
   await page.getByRole("button", { name: "Connect" }).click();
 }
 
+async function ensureHudExpanded(page: Page): Promise<void> {
+  const expandButton = page.getByRole("button", { name: "Expand status bar" });
+  if (await expandButton.isVisible()) {
+    await expandButton.click();
+  }
+}
+
 async function fetchSyntheticTelemetry(page: Page): Promise<SyntheticTelemetry> {
   const resp = await page.request.get("/api/synthetic/state");
   expect(resp.ok()).toBeTruthy();
@@ -239,6 +246,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
         status.injector_errors === 0 && status.injector_ok === status.attempted &&
         status.capture?.fresh_frames >= 5;
     }).toBe(true);
+    await ensureHudExpanded(page);
     await expect(page.getByTestId("host-input-status")).toContainText(/Input \d+\/\d+/);
     const finalMetrics = await readFrameLeakMetrics(page);
     expect(finalMetrics.openFrames).toBe(0);
@@ -257,6 +265,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
       .toBeGreaterThanOrEqual(3);
 
     // Open Settings and switch to 50% scale, H.264, Secondary Display, and Low bitrate.
+    await ensureHudExpanded(page);
     await page.getByRole("button", { name: "Settings" }).click();
     await expect(page.getByRole("heading", { name: "Stream Settings" })).toBeVisible();
 
@@ -267,6 +276,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await page.getByRole("button", { name: "Done" }).click();
 
     // Canvas should re-render at 640x360 on H.264 and backend should target display 2.
+    await ensureHudExpanded(page);
     await expect(page.getByText(/640x360 .* H\.264/)).toBeVisible();
     await expect
       .poll(async () => {
@@ -288,6 +298,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     expect(metricsBeforeDisconnect.openFrames).toBe(0);
 
     // Disconnect cleanly and verify login screen returns.
+    await ensureHudExpanded(page);
     await page.getByRole("button", { name: "Disconnect" }).click();
     await expect(page.getByRole("button", { name: "Connect" })).toBeVisible();
   });

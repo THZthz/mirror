@@ -792,9 +792,13 @@ def deploy_web(
         typer.Option("--open", help="Open the Mirror web UI in the default browser after publishing."),
     ] = False,
     open_target: Annotated[
-        OpenTarget,
-        typer.Option("--target", "-t", help="Browser endpoint to open when --open is set."),
-    ] = OpenTarget.tunnel,
+        OpenTarget | None,
+        typer.Option(
+            "--target",
+            "-t",
+            help="Browser endpoint to open when --open is set (defaults to local for dev mode, tunnel for agent mode).",
+        ),
+    ] = None,
 ) -> None:
     """Validate, build, and publish web frontend changes to the active Mirror host."""
     if not skip_checks:
@@ -830,7 +834,10 @@ def deploy_web(
         )
 
     if open_ui:
-        open_browser(target=open_target)
+        resolved_target = open_target or (
+            OpenTarget.local if effective_mode == WebDeployMode.dev else OpenTarget.tunnel
+        )
+        open_browser(target=resolved_target)
 
 
 def _maybe_restart_loaded_service(*, warn_if_uninstalled: bool = False) -> None:
