@@ -65,6 +65,13 @@ export function App() {
       onConnected: () => {
         setLastError(null);
         setStatus("connected");
+        const { qualityPreset, resolutionScale } = useMirrorStore.getState();
+        console.info("[mirror-app] syncing saved stream preferences after connect", {
+          qualityPreset,
+          resolutionScale,
+        });
+        clientRef.current?.setQualityPreset(qualityPreset);
+        clientRef.current?.setResolutionScale(resolutionScale);
       },
       onDisconnected: (reason) => {
         setAudioEnabled(false);

@@ -154,6 +154,7 @@ export class MirrorClient {
     this.ws = ws;
 
     ws.onopen = () => {
+      console.info("[mirror-engine] WebSocket connected", { url });
       this.lastStatsAt = performance.now();
       this.inputCapture.attach();
       this.startTimers();
@@ -172,12 +173,22 @@ export class MirrorClient {
     };
 
     ws.onclose = (event) => {
+      const logFn = this.closed || event.code === 1000 ? console.info : console.warn;
+      logFn("[mirror-engine] WebSocket closed", {
+        code: event.code,
+        reason: event.reason || "(none)",
+        wasClean: event.wasClean,
+        expectedClose: this.closed,
+      });
       this.stopTimers();
       this.inputCapture.detach();
       this.decoder.close();
       this.audioPlayer.disable();
       if (!this.closed) {
-        this.options.onDisconnected?.(event.reason || `closed (${event.code})`);
+        const displayReason = event.reason
+          ? `${event.reason} (code ${event.code})`
+          : `closed (code ${event.code})`;
+        this.options.onDisconnected?.(displayReason);
       }
     };
   }
