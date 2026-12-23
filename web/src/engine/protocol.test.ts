@@ -27,7 +27,7 @@ import {
 } from "./protocol";
 import { normalizeClientPoint } from "./input";
 import { detectDefaultModifierMode, remapKeyboardCode, resolveModifierMode } from "./keymap";
-import { useMirrorStore } from "../store/useMirrorStore";
+import { getReconnectSyncPreferences, useMirrorStore } from "../store/useMirrorStore";
 
 describe("mirror engine protocol", () => {
   it("decodes a binary video frame header and payload", () => {
@@ -241,5 +241,24 @@ describe("mirror engine protocol", () => {
     expect(next.modifierMode).toBe("win_alt_to_cmd");
     expect(next.stats.fps).toBe(60);
     expect(next.stats.videoCodec).toBe("hevc_420");
+  });
+
+  it("skips syncing qualityPreset on initial connect until explicitly overridden", () => {
+    useMirrorStore.setState({
+      qualityPreset: "medium",
+      qualityPresetOverridden: false,
+      resolutionScale: 100,
+    });
+    expect(getReconnectSyncPreferences(useMirrorStore.getState())).toEqual({
+      qualityPreset: null,
+      resolutionScale: 100,
+    });
+
+    useMirrorStore.getState().setQualityPreset("medium");
+    useMirrorStore.getState().setResolutionScale(75);
+    expect(getReconnectSyncPreferences(useMirrorStore.getState())).toEqual({
+      qualityPreset: "medium",
+      resolutionScale: 75,
+    });
   });
 });

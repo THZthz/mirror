@@ -6,7 +6,7 @@ import {
   type ModifierMapSetting,
   type ResolutionScaleWire,
 } from "./engine";
-import { type QualityPreset, useMirrorStore } from "./store/useMirrorStore";
+import { getReconnectSyncPreferences, type QualityPreset, useMirrorStore } from "./store/useMirrorStore";
 import { HudOverlay, type HostInputStatus } from "./ui/HudOverlay";
 import { LoginView } from "./ui/LoginView";
 import { SettingsDialog } from "./ui/SettingsDialog";
@@ -83,13 +83,12 @@ export function App() {
       onConnected: () => {
         setLastError(null);
         setStatus("connected");
-        const { qualityPreset, resolutionScale } = useMirrorStore.getState();
-        console.info("[mirror-app] syncing saved stream preferences after connect", {
-          qualityPreset,
-          resolutionScale,
-        });
-        clientRef.current?.setQualityPreset(qualityPreset);
-        clientRef.current?.setResolutionScale(resolutionScale);
+        const sync = getReconnectSyncPreferences(useMirrorStore.getState());
+        console.info("[mirror-app] syncing saved stream preferences after connect", sync);
+        if (sync.qualityPreset !== null) {
+          clientRef.current?.setQualityPreset(sync.qualityPreset);
+        }
+        clientRef.current?.setResolutionScale(sync.resolutionScale);
       },
       onReconnecting: (attempt, _delayMs, reason) => {
         setAudioEnabled(false);

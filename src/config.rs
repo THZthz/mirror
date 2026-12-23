@@ -5,6 +5,8 @@ use clap::{ArgAction, Parser};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::encode::VideoCodec;
+
 /// Default target average bitrate (kbps) tuned for ~24 Mbps tunnels (native 2x HiDPI H.264).
 pub const DEFAULT_BITRATE_KBPS: u32 = 9_000;
 /// Default peak bitrate cap (kbps) leaving ~25-30% headroom on a 24 Mbps TCP tunnel.
@@ -35,10 +37,21 @@ pub enum QualityPreset {
 
 impl QualityPreset {
     pub fn bitrates_kbps(self) -> (u32, u32) {
-        match self {
-            Self::Low => (4_000, 8_000),
-            Self::Medium => (DEFAULT_BITRATE_KBPS, DEFAULT_MAX_BITRATE_KBPS),
-            Self::High => (14_000, 20_000),
+        self.bitrates_for_codec(VideoCodec::H264)
+    }
+
+    pub fn bitrates_for_codec(self, codec: VideoCodec) -> (u32, u32) {
+        match codec {
+            VideoCodec::Hevc420 => match self {
+                Self::Low => (2_500, 5_000),
+                Self::Medium => (5_000, 10_000),
+                Self::High => (9_000, 15_000),
+            },
+            VideoCodec::H264 | VideoCodec::Hevc422 => match self {
+                Self::Low => (4_000, 8_000),
+                Self::Medium => (DEFAULT_BITRATE_KBPS, DEFAULT_MAX_BITRATE_KBPS),
+                Self::High => (14_000, 20_000),
+            },
         }
     }
 
@@ -258,5 +271,40 @@ mod tests {
 
         let cfg = Config::try_parse_from(["mirror"]).unwrap();
         assert!(cfg.hidpi);
+    }
+
+    #[test]
+    fn quality_preset_bitrates_vary_by_codec() {
+        assert_eq!(
+            QualityPreset::Low.bitrates_for_codec(VideoCodec::Hevc420),
+            (2_500, 5_000)
+        );
+        assert_eq!(
+            QualityPreset::Medium.bitrates_for_codec(VideoCodec::Hevc420),
+            (5_000, 10_000)
+        );
+        assert_eq!(
+            QualityPreset::High.bitrates_for_codec(VideoCodec::Hevc420),
+            (9_000, 15_000)
+        );
+
+        assert_eq!(
+            QualityPreset::Low.bitrates_for_codec(VideoCodec::H264),
+            (4_000, 8_000)
+        );
+        assert_eq!(
+            QualityPreset::Medium.bitrates_for_codec(VideoCodec::H264),
+            (9_000, 17_000)
+        );
+        assert_eq!(
+            QualityPreset::High.bitrates_for_codec(VideoCodec::H264),
+            (14_000, 20_000)
+        );
+
+        assert_eq!(
+            QualityPreset::Medium.bitrates_for_codec(VideoCodec::Hevc422),
+            (9_000, 17_000)
+        );
+        assert_eq!(QualityPreset::Medium.bitrates_kbps(), (9_000, 17_000));
     }
 }

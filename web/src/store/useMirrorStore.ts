@@ -36,6 +36,7 @@ interface MirrorState {
   status: ConnectionStatus;
   lastError: string | null;
   qualityPreset: QualityPreset;
+  qualityPresetOverridden: boolean;
   resolutionScale: ResolutionScaleWire;
   codecPreference: CodecPreferenceWire;
   modifierMode: ModifierMapSetting;
@@ -68,6 +69,7 @@ export const useMirrorStore = create<MirrorState>((set) => ({
   status: "disconnected",
   lastError: null,
   qualityPreset: "medium",
+  qualityPresetOverridden: false,
   resolutionScale: 100,
   codecPreference: "auto",
   modifierMode: "auto",
@@ -96,7 +98,7 @@ export const useMirrorStore = create<MirrorState>((set) => ({
   },
   setStatus: (status) => set({ status }),
   setLastError: (lastError) => set({ lastError }),
-  setQualityPreset: (qualityPreset) => set({ qualityPreset }),
+  setQualityPreset: (qualityPreset) => set({ qualityPreset, qualityPresetOverridden: true }),
   setResolutionScale: (resolutionScale) => set({ resolutionScale }),
   setCodecPreference: (codecPreference) => set({ codecPreference }),
   setModifierMode: (modifierMode) => set({ modifierMode }),
@@ -109,3 +111,22 @@ export const useMirrorStore = create<MirrorState>((set) => ({
   setCapabilities: (capabilities) => set({ capabilities }),
   updateStats: (partial) => set((state) => ({ stats: { ...state.stats, ...partial } })),
 }));
+
+export interface ReconnectSyncPreferences {
+  qualityPreset: QualityPreset | null;
+  resolutionScale: ResolutionScaleWire;
+}
+
+/**
+ * Computes preferences to re-sync after WebSocket connect/reconnect.
+ * Only sends qualityPreset when the user explicitly overrode it in the UI so initial
+ * connects do not clobber server `.env`/CLI bitrate settings.
+ */
+export function getReconnectSyncPreferences(
+  state: Pick<MirrorState, "qualityPreset" | "qualityPresetOverridden" | "resolutionScale">,
+): ReconnectSyncPreferences {
+  return {
+    qualityPreset: state.qualityPresetOverridden ? state.qualityPreset : null,
+    resolutionScale: state.resolutionScale,
+  };
+}

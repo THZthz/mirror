@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 use crate::audio::{AudioEncoder, create_platform_opus_encoder};
 use crate::capture::{CaptureReconfigure, CaptureSource, DisplayGeometry};
 use crate::clipboard::{ClipboardContent, ClipboardImageStore, ClipboardProvider};
-use crate::config::ResolutionScale;
+use crate::config::{QualityPreset, ResolutionScale};
 use crate::encode::{
     EncoderConfig, VideoCodec, VideoEncoder, create_platform_encoder_with_fallback,
 };
@@ -254,7 +254,7 @@ impl HeartbeatTracker {
 
 enum PipelineCommand {
     RequestKeyframe,
-    UpdateBitrate { avg_kbps: u32, max_kbps: u32 },
+    SetQualityPreset(QualityPreset),
     UpdateCapabilities(ClientCapabilitiesPacket),
     SetResolutionScale(ResolutionScale),
     SelectDisplay(u32),
@@ -822,9 +822,7 @@ fn handle_client_binary(
             let _ = cmd_tx.send(PipelineCommand::RequestKeyframe);
         }
         WireMessage::SetQualityPreset(preset) => {
-            let (avg_kbps, max_kbps) = preset.bitrates_kbps();
-            info!(?preset, avg_kbps, max_kbps, "updating stream quality preset");
-            let _ = cmd_tx.send(PipelineCommand::UpdateBitrate { avg_kbps, max_kbps });
+            let _ = cmd_tx.send(PipelineCommand::SetQualityPreset(preset));
         }
         WireMessage::ClientCapabilities(caps) => {
             info!(?caps, "received client media capabilities");
@@ -922,6 +920,7 @@ fn run_capture_encode_loop(
     let mut announced_codec = encoder.codec_string();
     let mut desired_codec = encoder.codec();
     let mut resolution_scale = ResolutionScale::Native100;
+    let mut active_preset: Option<QualityPreset> = None;
     let mut selected_display_id = geometry.display_id;
     let mut audio_enabled = false;
     let mut audio_encoder: Option<Box<dyn AudioEncoder>> = None;
@@ -949,7 +948,11 @@ fn run_capture_encode_loop(
                         encoder.request_keyframe();
                     }
                 }
-                PipelineCommand::UpdateBitrate { avg_kbps, max_kbps } => {
+                PipelineCommand::SetQualityPreset(preset) => {
+                    active_preset = Some(preset);
+                    let codec = encoder.codec();
+                    let (avg_kbps, max_kbps) = preset.bitrates_for_codec(codec);
+                    info!(?preset, ?codec, avg_kbps, max_kbps, "updating stream quality preset");
                     let (cur_avg, cur_max) = abr.set_target(avg_kbps, max_kbps);
                     if let Err(err) = encoder.update_bitrate(cur_avg, cur_max) {
                         warn!(error = %err, "failed to update encoder bitrate");
@@ -975,6 +978,10 @@ fn run_capture_encode_loop(
                     let negotiated = caps.negotiate_video_codec();
                     if negotiated != desired_codec || negotiated != encoder.codec() {
                         desired_codec = negotiated;
+                        if let Some(preset) = active_preset {
+                            let (avg_kbps, max_kbps) = preset.bitrates_for_codec(desired_codec);
+                            abr.set_target(avg_kbps, max_kbps);
+                        }
                         needs_capture_reconfigure = true;
                         needs_video_encoder_reconfigure = true;
                     }
@@ -1115,12 +1122,17 @@ fn run_capture_encode_loop(
             };
 
             match create_platform_encoder_with_fallback(enc_cfg) {
-                Ok(next_encoder) => {
+                Ok(mut next_encoder) => {
                     abr.reset_to_target();
                     let actual_codec = next_encoder.codec();
                     if desired_codec == VideoCodec::Hevc422 && actual_codec != VideoCodec::Hevc422 {
                         // Keep desired_codec aligned with the fallback encoder and drop 10-bit 4:2:2 capture.
                         desired_codec = actual_codec;
+                        if let Some(preset) = active_preset {
+                            let (avg_kbps, max_kbps) = preset.bitrates_for_codec(actual_codec);
+                            let (next_avg, next_max) = abr.set_target(avg_kbps, max_kbps);
+                            let _ = next_encoder.update_bitrate(next_avg, next_max);
+                        }
                         match capture.reconfigure(CaptureReconfigure {
                             display_id: Some(selected_display_id),
                             scale: resolution_scale,
