@@ -631,13 +631,15 @@ fn start_sc_stream(
         None
     };
 
-    let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), (isize, String)>>(1);
     let start_block = RcBlock::new(move |err: *mut NSError| {
         if err.is_null() {
             let _ = start_tx.send(Ok(()));
         } else {
-            let msg = unsafe { &*err }.localizedDescription().to_string();
-            let _ = start_tx.send(Err(msg));
+            let ns_err = unsafe { &*err };
+            let code = ns_err.code();
+            let msg = ns_err.localizedDescription().to_string();
+            let _ = start_tx.send(Err((code, msg)));
         }
     });
     unsafe {
@@ -647,7 +649,7 @@ fn start_sc_stream(
     start_rx
         .recv_timeout(Duration::from_secs(10))
         .map_err(|_| CaptureError::StreamFailed("timed out starting SCStream".into()))?
-        .map_err(CaptureError::PermissionDenied)?;
+        .map_err(|(code, msg)| classify_sc_start_error(code, msg))?;
 
     info!(
         display_id = target_display_id,
@@ -844,5 +846,47 @@ impl Drop for ScreenCaptureKitSource {
     fn drop(&mut self) {
         self.active.stop();
         info!("ScreenCaptureKit capture stopped");
+    }
+}
+
+/// Classifies a ScreenCaptureKit `startCaptureWithCompletionHandler` error.
+///
+/// Code `-3801` corresponds to `SCStreamErrorUserDeclined`. Only permission/TCC errors are
+/// mapped to `CaptureError::PermissionDenied`; other failures become `CaptureError::StreamFailed`.
+fn classify_sc_start_error(code: isize, msg: String) -> CaptureError {
+    const SC_STREAM_ERROR_USER_DECLINED: isize = -3801;
+    let lower = msg.to_ascii_lowercase();
+    let is_permission = code == SC_STREAM_ERROR_USER_DECLINED
+        || lower.contains("declined")
+        || lower.contains("permission")
+        || lower.contains("not authorized")
+        || lower.contains("tcc")
+        || lower.contains("screen recording")
+        || lower.contains("denied");
+    if is_permission {
+        CaptureError::PermissionDenied(msg)
+    } else {
+        CaptureError::StreamFailed(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_sc_start_error_distinguishes_permission_from_stream_failures() {
+        assert!(matches!(
+            classify_sc_start_error(-3801, "user declined".into()),
+            CaptureError::PermissionDenied(_)
+        ));
+        assert!(matches!(
+            classify_sc_start_error(0, "Screen Recording permission required".into()),
+            CaptureError::PermissionDenied(_)
+        ));
+        assert!(matches!(
+            classify_sc_start_error(-3802, "failed to start stream due to invalid display".into()),
+            CaptureError::StreamFailed(_)
+        ));
     }
 }

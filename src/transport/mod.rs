@@ -943,6 +943,10 @@ fn run_capture_encode_loop(
     let poll_timeout = Duration::from_millis(50);
 
     while !stop_flag.load(Ordering::Relaxed) {
+        let prev_scale = resolution_scale;
+        let prev_display_id = geometry.display_id;
+        let prev_audio_enabled = audio_enabled;
+        let prev_codec = encoder.codec();
         let mut needs_capture_reconfigure = false;
         let mut needs_video_encoder_reconfigure = false;
         let mut display_changed = false;
@@ -1040,6 +1044,13 @@ fn run_capture_encode_loop(
         }
 
         if needs_capture_reconfigure {
+            let prev_geometry = geometry;
+            let prev_reconf = CaptureReconfigure {
+                display_id: Some(prev_display_id),
+                scale: prev_scale,
+                high_chroma_10bit: prev_codec == VideoCodec::Hevc422,
+                capture_audio: prev_audio_enabled,
+            };
             let reconf = CaptureReconfigure {
                 display_id: Some(selected_display_id),
                 scale: resolution_scale,
@@ -1061,8 +1072,10 @@ fn run_capture_encode_loop(
                         audio_enabled,
                         "capture reconfigure failed; skipping encoder rebuild and keeping current StreamInfo"
                     );
-                    desired_codec = encoder.codec();
-                    selected_display_id = geometry.display_id;
+                    desired_codec = prev_codec;
+                    selected_display_id = prev_geometry.display_id;
+                    resolution_scale = prev_scale;
+                    audio_enabled = prev_audio_enabled;
                     continue;
                 }
             }
@@ -1093,13 +1106,26 @@ fn run_capture_encode_loop(
                 Ok(next_encoder) => {
                     let actual_codec = next_encoder.codec();
                     if desired_codec == VideoCodec::Hevc422 && actual_codec != VideoCodec::Hevc422 {
-                        // Avoid keeping 10-bit 4:2:2 capture if VideoToolbox fell back to 8-bit 4:2:0.
-                        let _ = capture.reconfigure(CaptureReconfigure {
+                        // Keep desired_codec aligned with the fallback encoder and drop 10-bit 4:2:2 capture.
+                        desired_codec = actual_codec;
+                        match capture.reconfigure(CaptureReconfigure {
                             display_id: Some(selected_display_id),
                             scale: resolution_scale,
                             high_chroma_10bit: false,
                             capture_audio: audio_enabled,
-                        });
+                        }) {
+                            Ok(fallback_geom) => {
+                                geometry = fallback_geom;
+                                selected_display_id = geometry.display_id;
+                                input.set_display(geometry.display_id);
+                            }
+                            Err(err) => {
+                                warn!(
+                                    error = %err,
+                                    "failed to disable 10-bit 4:2:2 capture after HEVC fallback"
+                                );
+                            }
+                        }
                     }
                     encoder = next_encoder;
                     announced_codec = encoder.codec_string();
@@ -1147,7 +1173,33 @@ fn run_capture_encode_loop(
                     );
                 }
                 Err(err) => {
-                    warn!(error = %err, "failed to recreate video encoder after reconfigure");
+                    warn!(
+                        error = %err,
+                        "failed to recreate video encoder after reconfigure; rolling back capture"
+                    );
+                    match capture.reconfigure(prev_reconf) {
+                        Ok(restored_geom) => {
+                            geometry = restored_geom;
+                            selected_display_id = geometry.display_id;
+                            resolution_scale = prev_scale;
+                            desired_codec = prev_codec;
+                            audio_enabled = prev_audio_enabled;
+                            input.set_display(geometry.display_id);
+                        }
+                        Err(rollback_err) => {
+                            let reason = truncate_utf8_bytes(
+                                &format!("encoder rebuild failed: {err}; rollback failed: {rollback_err}"),
+                                MAX_WS_CLOSE_REASON_BYTES,
+                            );
+                            warn!(
+                                encoder_error = %err,
+                                rollback_error = %rollback_err,
+                                "capture rollback failed after encoder rebuild error; stopping pipeline"
+                            );
+                            let _ = pipeline_failed_tx.send(Some(reason));
+                            break;
+                        }
+                    }
                 }
             }
         }

@@ -75,6 +75,8 @@ pub fn ensure_persisted_self_signed_cert(
         && let Ok(existing_sans) = fs::read_to_string(&sans_path)
         && existing_sans.trim() == sans_marker
     {
+        #[cfg(unix)]
+        tighten_private_key_permissions(&key_path);
         return Ok(PersistedCertPaths {
             cert_path,
             key_path,
@@ -136,6 +138,33 @@ fn write_private_key_file(path: &Path, pem: &[u8]) -> io::Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn tighten_private_key_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    match fs::metadata(path) {
+        Ok(meta) => {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode != 0o600
+                && let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            {
+                warn!(
+                    path = %path.display(),
+                    mode = format!("{mode:o}"),
+                    error = %err,
+                    "failed to tighten existing TLS private key permissions to 0600"
+                );
+            }
+        }
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to inspect existing TLS private key permissions"
+            );
+        }
+    }
 }
 
 pub async fn load_or_generate_rustls_config(
@@ -219,6 +248,24 @@ mod tests {
         let cert_updated = fs::read_to_string(&third.cert_path).unwrap();
         assert_ne!(cert_before, cert_updated);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reuses_existing_key_and_tightens_permissions_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("key-perms");
+        let sans = vec!["localhost".to_owned(), "127.0.0.1".to_owned()];
+        let first = ensure_persisted_self_signed_cert(&dir, &sans).unwrap();
+        assert!(first.regenerated);
+
+        fs::set_permissions(&first.key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let reused = ensure_persisted_self_signed_cert(&dir, &sans).unwrap();
+        assert!(!reused.regenerated);
+
+        let mode = fs::metadata(&reused.key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         let _ = fs::remove_dir_all(&dir);
     }
 }
