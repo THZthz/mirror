@@ -149,6 +149,142 @@ describe("InputCaptureController Cmd+V async paste ordering", () => {
 
     controller.detach();
   });
+  it("ignores stale earlier paste token on rapid double Cmd+V and preserves latest paste ordering", async () => {
+    const events: ClientInputEvent[] = [];
+    const resolvers: Array<() => void> = [];
+    const canvas = makeTarget() as unknown as HTMLCanvasElement;
+    const controller = new InputCaptureController({
+      canvas,
+      onEvent: (e) => events.push(e),
+      isPaused: () => false,
+      onBeforePaste: () =>
+        new Promise<void>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    });
+    controller.attach();
+
+    winTarget.dispatch("keydown", {
+      code: "MetaLeft",
+      key: "Meta",
+      repeat: false,
+      preventDefault: vi.fn(),
+    });
+    // First Cmd+V
+    winTarget.dispatch("keydown", {
+      code: "KeyV",
+      key: "v",
+      metaKey: true,
+      repeat: false,
+      preventDefault: vi.fn(),
+    });
+    // Second rapid Cmd+V overrides pending token
+    winTarget.dispatch("keydown", {
+      code: "KeyV",
+      key: "v",
+      metaKey: true,
+      repeat: false,
+      preventDefault: vi.fn(),
+    });
+    winTarget.dispatch("keyup", {
+      code: "KeyV",
+      key: "v",
+      preventDefault: vi.fn(),
+    });
+    winTarget.dispatch("keyup", {
+      code: "MetaLeft",
+      key: "Meta",
+      preventDefault: vi.fn(),
+    });
+
+    // Stale first sync resolves — must not emit anything.
+    resolvers[0]();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(events).toEqual([{ type: "key", code: "MetaLeft", pressed: true }]);
+
+    // Latest sync resolves — emits KeyV down, KeyV up, MetaLeft up in order.
+    resolvers[1]();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(events).toEqual([
+      { type: "key", code: "MetaLeft", pressed: true },
+      { type: "key", code: "KeyV", pressed: true },
+      { type: "key", code: "KeyV", pressed: false },
+      { type: "key", code: "MetaLeft", pressed: false },
+    ]);
+
+    controller.detach();
+  });
+
+  it("queues ShiftLeft alongside MetaLeft for Cmd+Shift+V and keeps activeRemappedKeys until flush", async () => {
+    const events: ClientInputEvent[] = [];
+    let resolveSync: (() => void) | null = null;
+    const canvas = makeTarget() as unknown as HTMLCanvasElement;
+    const controller = new InputCaptureController({
+      canvas,
+      onEvent: (e) => events.push(e),
+      isPaused: () => false,
+      onBeforePaste: () =>
+        new Promise<void>((resolve) => {
+          resolveSync = resolve;
+        }),
+    });
+    controller.attach();
+
+    const activeMap = (
+      controller as unknown as { activeRemappedKeys: Map<string, string> }
+    ).activeRemappedKeys;
+
+    winTarget.dispatch("keydown", {
+      code: "MetaLeft",
+      key: "Meta",
+      repeat: false,
+      preventDefault: vi.fn(),
+    });
+    winTarget.dispatch("keydown", {
+      code: "ShiftLeft",
+      key: "Shift",
+      metaKey: true,
+      repeat: false,
+      preventDefault: vi.fn(),
+    });
+    winTarget.dispatch("keydown", {
+      code: "KeyV",
+      key: "V",
+      metaKey: true,
+      shiftKey: true,
+      repeat: false,
+      preventDefault: vi.fn(),
+    });
+
+    // Release V, ShiftLeft, and MetaLeft before sync completes.
+    winTarget.dispatch("keyup", { code: "KeyV", key: "V", preventDefault: vi.fn() });
+    winTarget.dispatch("keyup", { code: "ShiftLeft", key: "Shift", preventDefault: vi.fn() });
+    winTarget.dispatch("keyup", { code: "MetaLeft", key: "Meta", preventDefault: vi.fn() });
+
+    // Queued modifier entries stay tracked until flushed.
+    expect(activeMap.has("ShiftLeft")).toBe(true);
+    expect(activeMap.has("MetaLeft")).toBe(true);
+
+    resolveSync!();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(activeMap.has("ShiftLeft")).toBe(false);
+    expect(activeMap.has("MetaLeft")).toBe(false);
+    expect(events).toEqual([
+      { type: "key", code: "MetaLeft", pressed: true },
+      { type: "key", code: "ShiftLeft", pressed: true },
+      { type: "key", code: "KeyV", pressed: true },
+      { type: "key", code: "KeyV", pressed: false },
+      { type: "key", code: "ShiftLeft", pressed: false },
+      { type: "key", code: "MetaLeft", pressed: false },
+    ]);
+
+    controller.detach();
+  });
+
 });
 
 describe("InputCaptureController client-side IME handling", () => {

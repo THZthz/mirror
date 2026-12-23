@@ -71,7 +71,12 @@ export class InputCaptureController {
   private readonly activeRemappedKeys = new Map<string, string>();
   private readonly pendingPasteKeys = new Map<
     string,
-    { mapped: string; token: number; releaseQueued: boolean; queuedModifierKeyUps: string[] }
+    {
+      mapped: string;
+      token: number;
+      releaseQueued: boolean;
+      queuedModifierKeyUps: Array<{ rawCode: string; mapped: string }>;
+    }
   >();
   private nextPasteToken = 1;
   private readonly suppressedKeyUps = new Set<string>();
@@ -293,9 +298,10 @@ export class InputCaptureController {
           console.debug("[mirror-input] flushing queued Cmd+V keyup after delayed keydown");
           this.onEvent({ type: "key", code: pending.mapped, pressed: false });
         }
-        for (const modCode of pending.queuedModifierKeyUps) {
-          console.debug("[mirror-input] flushing queued Command keyup after delayed Cmd+V");
-          this.onEvent({ type: "key", code: modCode, pressed: false });
+        for (const mod of pending.queuedModifierKeyUps) {
+          console.debug("[mirror-input] flushing queued modifier keyup after delayed Cmd+V");
+          this.activeRemappedKeys.delete(mod.rawCode);
+          this.onEvent({ type: "key", code: mod.mapped, pressed: false });
         }
       });
       return;
@@ -335,21 +341,30 @@ export class InputCaptureController {
     const mapped =
       this.activeRemappedKeys.get(e.code) ?? remapKeyboardCode(e.code, this.getModifierMode());
 
-    if (this.pendingPasteKeys.size > 0 && isRemoteCommandCode(mapped)) {
+    const isQueuedPasteModifier =
+      isRemoteCommandCode(mapped) || mapped === "ShiftLeft" || mapped === "ShiftRight";
+    if (this.pendingPasteKeys.size > 0 && isQueuedPasteModifier) {
       let latestPending:
-        | { mapped: string; token: number; releaseQueued: boolean; queuedModifierKeyUps: string[] }
+        | {
+            mapped: string;
+            token: number;
+            releaseQueued: boolean;
+            queuedModifierKeyUps: Array<{ rawCode: string; mapped: string }>;
+          }
         | undefined;
       for (const entry of this.pendingPasteKeys.values()) {
         if (!latestPending || entry.token > latestPending.token) {
           latestPending = entry;
         }
       }
-      if (latestPending && !latestPending.queuedModifierKeyUps.includes(mapped)) {
-        latestPending.queuedModifierKeyUps.push(mapped);
+      if (
+        latestPending &&
+        !latestPending.queuedModifierKeyUps.some((entry) => entry.mapped === mapped)
+      ) {
+        latestPending.queuedModifierKeyUps.push({ rawCode: e.code, mapped });
       }
-      this.activeRemappedKeys.delete(e.code);
       e.preventDefault();
-      console.debug("[mirror-input] queueing Command keyup behind deferred Cmd+V");
+      console.debug("[mirror-input] queueing modifier keyup behind deferred Cmd+V");
       return;
     }
     this.activeRemappedKeys.delete(e.code);

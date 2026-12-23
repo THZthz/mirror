@@ -182,7 +182,6 @@ export class MirrorClient {
 
     ws.onopen = () => {
       console.info("[mirror-engine] WebSocket connected", { url });
-      this.reconnectAttempt = 0;
       this.clearReconnectTimer();
       this.lastStatsAt = performance.now();
       this.inputCapture.attach();
@@ -476,6 +475,7 @@ export class MirrorClient {
 
     switch (msg.type) {
       case "stream_info": {
+        this.reconnectAttempt = 0;
         const info = msg.info;
         const formatChanged =
           this.width !== info.width ||
