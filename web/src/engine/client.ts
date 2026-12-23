@@ -161,6 +161,7 @@ export class MirrorClient {
   private hevc422BackpressureTimestamps: number[] = [];
   private preferredCodec: CodecPreferenceWire;
   private consecutiveDecodeErrors = 0;
+  private h264HardwareAcceleration: HardwareAcceleration = "prefer-hardware";
   private lastSyncedClipboard = "";
   private lastSyncedImageFingerprint = "";
   private readonly pendingAckSeqs = new Map<number, { seq: number; timestampUs: bigint }>();
@@ -222,6 +223,33 @@ export class MirrorClient {
             `[mirror-engine] repeated decode errors on ${this.videoCodec}; requesting fallback codec`,
           );
           this.downgradeCodec(this.videoCodec);
+          this.decoder.reconfigure();
+          this.requestKeyframe();
+          return;
+        }
+        // On software-only browsers (e.g. --disable-gpu), hardware H.264 fails immediately;
+        // retry once with "no-preference" so software H.264 decoding can proceed.
+        if (this.videoCodec === "h264" && this.h264HardwareAcceleration === "prefer-hardware") {
+          console.warn(
+            "[mirror-engine] H.264 prefer-hardware decode failed; retrying with no-preference",
+          );
+          this.h264HardwareAcceleration = "no-preference";
+          this.configureDecoderWithFallback({
+            codec: this.videoCodec,
+            scaleFactor: 1,
+            width: this.width,
+            height: this.height,
+            fps: 60,
+            bitrateKbps: this.targetBitrateKbps,
+            maxBitrateKbps: this.targetBitrateKbps,
+            codecString: this.codecString,
+          });
+          this.requestKeyframe();
+          return;
+        }
+        // Prevent an infinite synchronous reconfigure loop if the browser cannot decode at all.
+        if (this.consecutiveDecodeErrors >= 6) {
+          return;
         }
         this.decoder.reconfigure();
         this.requestKeyframe();
@@ -1007,7 +1035,8 @@ export class MirrorClient {
       codedWidth: info.width,
       codedHeight: info.height,
       optimizeForLatency: true,
-      hardwareAcceleration: "prefer-hardware",
+      hardwareAcceleration:
+        info.codec === "h264" ? this.h264HardwareAcceleration : "prefer-hardware",
     };
 
     try {
