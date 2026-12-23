@@ -11,9 +11,23 @@ export interface ProbedVideoCapabilities {
   hevc422: boolean;
 }
 
+const HD_PIXEL_THRESHOLD = 1920 * 1080;
 const H264_PROBE_CODEC = "avc1.640033";
-const HEVC_420_PROBE_CODEC = "hvc1.1.6.L120.90";
-const HEVC_422_PROBE_CODEC = "hvc1.4.10.L120.90";
+const HEVC_420_PROBE_CODEC_HD = "hvc1.1.6.L120.B0";
+const HEVC_420_PROBE_CODEC_UHD = "hvc1.1.6.L153.B0";
+const HEVC_422_PROBE_CODEC_HD = "hvc1.4.10.L120.BD.8";
+const HEVC_422_PROBE_CODEC_UHD = "hvc1.4.10.L153.BD.8";
+
+export function selectHevcProbeCodecs(width: number, height: number): {
+  hevc420: string;
+  hevc422: string;
+} {
+  const isHighRes = width * height > HD_PIXEL_THRESHOLD;
+  return {
+    hevc420: isHighRes ? HEVC_420_PROBE_CODEC_UHD : HEVC_420_PROBE_CODEC_HD,
+    hevc422: isHighRes ? HEVC_422_PROBE_CODEC_UHD : HEVC_422_PROBE_CODEC_HD,
+  };
+}
 
 /**
  * Framework-free WebCodecs VideoDecoder wrapper.
@@ -27,6 +41,7 @@ export class MirrorVideoDecoder {
   private callbacks: DecoderCallbacks;
   private waitingForKeyframe = true;
   private activeConfig: VideoDecoderConfig | null = null;
+  private lastLoggedColorSpaceKey: string | null = null;
 
   constructor(canvas: HTMLCanvasElement, callbacks: DecoderCallbacks = {}) {
     this.canvas = canvas;
@@ -60,12 +75,17 @@ export class MirrorVideoDecoder {
     width = 1920,
     height = 1080,
   ): Promise<ProbedVideoCapabilities> {
+    const hevc = selectHevcProbeCodecs(width, height);
     const [h264, hevc420, hevc422] = await Promise.all([
       MirrorVideoDecoder.isCodecSupported(H264_PROBE_CODEC, width, height),
-      MirrorVideoDecoder.isCodecSupported(HEVC_420_PROBE_CODEC, width, height),
-      MirrorVideoDecoder.isCodecSupported(HEVC_422_PROBE_CODEC, width, height),
+      MirrorVideoDecoder.isCodecSupported(hevc.hevc420, width, height),
+      MirrorVideoDecoder.isCodecSupported(hevc.hevc422, width, height),
     ]);
     return { h264, hevc420, hevc422 };
+  }
+
+  isConfigured(): boolean {
+    return this.decoder !== null && this.decoder.state === "configured";
   }
 
   configure(config: VideoDecoderConfig): void {
@@ -115,6 +135,21 @@ export class MirrorVideoDecoder {
 
   private renderFrame(frame: VideoFrame): void {
     try {
+      const cs = frame.colorSpace;
+      if (cs) {
+        const key = `${cs.primaries ?? "null"}/${cs.transfer ?? "null"}/${cs.matrix ?? "null"}/${String(cs.fullRange ?? null)}`;
+        if (key !== this.lastLoggedColorSpaceKey) {
+          this.lastLoggedColorSpaceKey = key;
+          console.info("[mirror-engine] VideoFrame colorSpace", {
+            primaries: cs.primaries ?? null,
+            transfer: cs.transfer ?? null,
+            matrix: cs.matrix ?? null,
+            fullRange: cs.fullRange ?? null,
+            displayWidth: frame.displayWidth,
+            displayHeight: frame.displayHeight,
+          });
+        }
+      }
       if (
         this.canvas.width !== frame.displayWidth ||
         this.canvas.height !== frame.displayHeight
@@ -135,5 +170,6 @@ export class MirrorVideoDecoder {
     }
     this.decoder = null;
     this.waitingForKeyframe = true;
+    this.lastLoggedColorSpaceKey = null;
   }
 }

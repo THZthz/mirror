@@ -61,6 +61,9 @@ const STATS_INTERVAL_MS = 500;
 const HEARTBEAT_PING_INTERVAL_MS = 5_000;
 const PASTE_SYNC_TIMEOUT_MS = 1500;
 const MAX_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
+const CAPABILITY_PROBE_FALLBACK_MS = 500;
+const HEVC422_BACKPRESSURE_WINDOW_MS = 15_000;
+const HEVC422_BACKPRESSURE_THRESHOLD = 3;
 
 export const RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000] as const;
 
@@ -96,6 +99,7 @@ export class MirrorClient {
   private statsTimer: number | null = null;
   private pingTimer: number | null = null;
   private reconnectTimer: number | null = null;
+  private probeFallbackTimer: number | null = null;
   private reconnectAttempt = 0;
   private closed = false;
 
@@ -116,6 +120,13 @@ export class MirrorClient {
     hevc422: false,
     opusAudio: false,
   };
+  private hasAnnouncedCapabilities = false;
+  private opusSupportPromise: Promise<boolean> | null = null;
+  private readonly videoProbeCache = new Map<string, Promise<ProbedVideoCapabilities>>();
+  private lastProbedResolutionKey: string | null = null;
+  private probeGeneration = 0;
+  private readonly permanentlyDisabledCodecs = new Set<VideoCodecWire>();
+  private hevc422BackpressureTimestamps: number[] = [];
   private preferredCodec: CodecPreferenceWire;
   private consecutiveDecodeErrors = 0;
   private lastSyncedClipboard = "";
@@ -142,16 +153,12 @@ export class MirrorClient {
       onError: () => {
         this.droppedFrames += 1;
         this.consecutiveDecodeErrors += 1;
-        // If an HEVC stream fails repeatedly on this client GPU, fall back automatically to H.264.
+        // If an HEVC stream fails repeatedly on this client GPU, downgrade permanently for this session.
         if (this.consecutiveDecodeErrors >= 3 && this.videoCodec !== "h264") {
           console.warn(
-            "[mirror-engine] repeated decode errors on HEVC; falling back to H.264",
+            `[mirror-engine] repeated decode errors on ${this.videoCodec}; requesting fallback codec`,
           );
-          this.probedCaps.hevc422 = false;
-          if (this.videoCodec === "hevc_420") {
-            this.probedCaps.hevc420 = false;
-          }
-          this.sendCapabilities();
+          this.downgradeCodec(this.videoCodec);
         }
         this.decoder.reconfigure();
         this.requestKeyframe();
@@ -183,11 +190,14 @@ export class MirrorClient {
     ws.onopen = () => {
       console.info("[mirror-engine] WebSocket connected", { url });
       this.clearReconnectTimer();
+      this.hasAnnouncedCapabilities = false;
+      this.lastProbedResolutionKey = null;
+      this.hevc422BackpressureTimestamps = [];
       this.lastStatsAt = performance.now();
       this.inputCapture.attach();
       this.startTimers();
+      this.scheduleCapabilityProbeFallback();
       this.options.onConnected?.();
-      void this.probeAndAnnounceCapabilities();
     };
 
     ws.onmessage = (event) => {
@@ -434,14 +444,69 @@ export class MirrorClient {
     this.audioPlayer.close();
   }
 
-  private async probeAndAnnounceCapabilities(): Promise<void> {
-    const [video, opusAudio] = await Promise.all([
-      MirrorVideoDecoder.probeVideoCapabilities(),
-      MirrorAudioPlayer.probeOpusSupport(),
-    ]);
-    this.probedCaps = { ...video, opusAudio };
-    this.options.onCapabilitiesProbed?.(this.probedCaps);
-    this.sendCapabilities();
+  private scheduleCapabilityProbeFallback(): void {
+    this.clearProbeFallbackTimer();
+    this.probeFallbackTimer = window.setTimeout(() => {
+      this.probeFallbackTimer = null;
+      if (!this.hasAnnouncedCapabilities) {
+        void this.ensureCapabilitiesProbedForResolution(1920, 1080);
+      }
+    }, CAPABILITY_PROBE_FALLBACK_MS);
+  }
+
+  private clearProbeFallbackTimer(): void {
+    if (this.probeFallbackTimer !== null) {
+      window.clearTimeout(this.probeFallbackTimer);
+      this.probeFallbackTimer = null;
+    }
+  }
+
+  private async ensureCapabilitiesProbedForResolution(
+    width: number,
+    height: number,
+  ): Promise<void> {
+    const safeWidth = width > 0 ? width : 1920;
+    const safeHeight = height > 0 ? height : 1080;
+    const key = `${safeWidth}x${safeHeight}`;
+    if (this.hasAnnouncedCapabilities && this.lastProbedResolutionKey === key) {
+      return;
+    }
+
+    const generation = ++this.probeGeneration;
+    let videoPromise = this.videoProbeCache.get(key);
+    if (!videoPromise) {
+      videoPromise = MirrorVideoDecoder.probeVideoCapabilities(safeWidth, safeHeight);
+      this.videoProbeCache.set(key, videoPromise);
+    }
+    if (!this.opusSupportPromise) {
+      this.opusSupportPromise = MirrorAudioPlayer.probeOpusSupport();
+    }
+
+    const [video, opusAudio] = await Promise.all([videoPromise, this.opusSupportPromise]);
+    if (generation !== this.probeGeneration) {
+      return;
+    }
+
+    const nextCaps: ClientCapabilitiesSnapshot = {
+      h264: video.h264,
+      hevc420: video.hevc420 && !this.permanentlyDisabledCodecs.has("hevc_420"),
+      hevc422: video.hevc422 && !this.permanentlyDisabledCodecs.has("hevc_422"),
+      opusAudio,
+    };
+    const changed =
+      !this.hasAnnouncedCapabilities ||
+      nextCaps.h264 !== this.probedCaps.h264 ||
+      nextCaps.hevc420 !== this.probedCaps.hevc420 ||
+      nextCaps.hevc422 !== this.probedCaps.hevc422 ||
+      nextCaps.opusAudio !== this.probedCaps.opusAudio;
+
+    this.lastProbedResolutionKey = key;
+    if (changed) {
+      this.probedCaps = nextCaps;
+      this.hasAnnouncedCapabilities = true;
+      this.options.onCapabilitiesProbed?.(this.probedCaps);
+      this.sendCapabilities();
+    }
   }
 
   private sendCapabilities(): void {
@@ -476,22 +541,31 @@ export class MirrorClient {
     switch (msg.type) {
       case "stream_info": {
         this.reconnectAttempt = 0;
+        this.clearProbeFallbackTimer();
         const info = msg.info;
-        const formatChanged =
-          this.width !== info.width ||
-          this.height !== info.height ||
-          this.codecString !== info.codecString ||
-          this.videoCodec !== info.codec;
+        const nextCodecString = info.codecString || "avc1.640033";
+        const sameFormat =
+          this.width === info.width &&
+          this.height === info.height &&
+          this.videoCodec === info.codec;
+        const codecStringChanged = this.codecString !== nextCodecString;
+
         this.width = info.width;
         this.height = info.height;
         this.targetBitrateKbps = info.bitrateKbps;
         this.videoCodec = info.codec;
-        this.codecString = info.codecString || "avc1.640033";
+        this.codecString = nextCodecString;
 
-        if (formatChanged) {
+        if (!sameFormat || !this.decoder.isConfigured()) {
+          this.consecutiveDecodeErrors = 0;
+          this.hevc422BackpressureTimestamps = [];
+          this.configureDecoderWithFallback(info);
+        } else if (codecStringChanged && this.consecutiveDecodeErrors > 0) {
           this.consecutiveDecodeErrors = 0;
           this.configureDecoderWithFallback(info);
         }
+
+        void this.ensureCapabilitiesProbedForResolution(info.width, info.height);
         this.options.onStreamInfo?.(info);
         break;
       }
@@ -550,6 +624,7 @@ export class MirrorClient {
           this.droppedFrames += 1;
           if (result === "dropped_backpressure") {
             this.requestKeyframe();
+            this.recordBackpressureDrop();
           }
         }
         break;
@@ -601,13 +676,33 @@ export class MirrorClient {
     }
   }
 
+  private recordBackpressureDrop(): void {
+    if (this.videoCodec !== "hevc_422" || this.preferredCodec !== "auto") {
+      return;
+    }
+    const now = performance.now();
+    this.hevc422BackpressureTimestamps = this.hevc422BackpressureTimestamps.filter(
+      (ts) => now - ts <= HEVC422_BACKPRESSURE_WINDOW_MS,
+    );
+    this.hevc422BackpressureTimestamps.push(now);
+    if (this.hevc422BackpressureTimestamps.length >= HEVC422_BACKPRESSURE_THRESHOLD) {
+      console.warn(
+        "[mirror-engine] sustained decode backpressure on hevc_422 in auto mode; requesting fallback codec",
+      );
+      this.downgradeCodec("hevc_422");
+    }
+  }
+
   private downgradeCodec(failed: VideoCodecWire): void {
     if (failed === "h264") return;
+    this.permanentlyDisabledCodecs.add(failed);
     if (failed === "hevc_422") {
       this.probedCaps.hevc422 = false;
     } else {
       this.probedCaps.hevc420 = false;
     }
+    this.hevc422BackpressureTimestamps = [];
+    this.options.onCapabilitiesProbed?.(this.probedCaps);
     this.sendCapabilities();
   }
 
@@ -655,6 +750,7 @@ export class MirrorClient {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    this.clearProbeFallbackTimer();
   }
 }
 

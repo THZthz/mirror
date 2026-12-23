@@ -1,6 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MirrorAudioPlayer } from "./audio";
 import { MirrorClient, RECONNECT_BACKOFF_MS, shouldAutoReconnect } from "./client";
-import { encodeClipboardImageReady, MessageType, STREAM_INFO_HEADER_LEN } from "./protocol";
+import { MirrorVideoDecoder, selectHevcProbeCodecs } from "./decoder";
+import {
+  CAP_FLAG_HEVC_420,
+  CAP_FLAG_HEVC_422,
+  encodeClipboardImageReady,
+  MessageType,
+  STREAM_INFO_HEADER_LEN,
+  VIDEO_FRAME_HEADER_LEN,
+} from "./protocol";
 
 function createTestClient(onRemoteClipboardImage?: (info: { imageId: string; byteLen: number }) => void) {
   const canvas = {
@@ -247,5 +256,374 @@ describe("MirrorClient reconnect behavior", () => {
       RECONNECT_BACKOFF_MS[0],
       "after stream info (code 1011)",
     );
+  });
+});
+
+function makeStreamInfoPacket(opts: {
+  codecId: number;
+  width: number;
+  height: number;
+  codecString: string;
+}): ArrayBuffer {
+  const codecBytes = new TextEncoder().encode(opts.codecString);
+  const buf = new ArrayBuffer(STREAM_INFO_HEADER_LEN + codecBytes.byteLength);
+  const view = new DataView(buf);
+  view.setUint8(0, 1);
+  view.setUint8(1, MessageType.StreamInfo);
+  view.setUint8(2, opts.codecId);
+  view.setUint8(3, 2);
+  view.setUint32(4, opts.width, false);
+  view.setUint32(8, opts.height, false);
+  view.setUint32(12, 60, false);
+  view.setUint32(16, 18000, false);
+  view.setUint32(20, 24000, false);
+  new Uint8Array(buf, STREAM_INFO_HEADER_LEN).set(codecBytes);
+  return buf;
+}
+
+function makeVideoFramePacket(seq: number, timestampUs: bigint, keyframe = false): ArrayBuffer {
+  const buf = new ArrayBuffer(VIDEO_FRAME_HEADER_LEN + 4);
+  const view = new DataView(buf);
+  view.setUint8(0, 1);
+  view.setUint8(1, MessageType.VideoFrame);
+  view.setUint8(2, keyframe ? 0x01 : 0x00);
+  view.setUint8(3, 0);
+  view.setUint32(4, seq, false);
+  view.setBigUint64(8, timestampUs, false);
+  return buf;
+}
+
+function getSentCapabilityFlags(sendMock: ReturnType<typeof vi.fn>): number[] {
+  const flags: number[] = [];
+  for (const [arg] of sendMock.mock.calls) {
+    if (arg instanceof ArrayBuffer && arg.byteLength >= 4) {
+      const view = new DataView(arg);
+      if (view.getUint8(1) === MessageType.ClientCapabilities) {
+        flags.push(view.getUint8(2));
+      }
+    }
+  }
+  return flags;
+}
+
+describe("MirrorClient HEVC RExt probing, refinement debounce, and backpressure downgrade", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("selects resolution-appropriate HEVC probe codec strings", () => {
+    expect(selectHevcProbeCodecs(1920, 1080)).toEqual({
+      hevc420: "hvc1.1.6.L120.B0",
+      hevc422: "hvc1.4.10.L120.BD.8",
+    });
+    expect(selectHevcProbeCodecs(2560, 1440)).toEqual({
+      hevc420: "hvc1.1.6.L153.B0",
+      hevc422: "hvc1.4.10.L153.BD.8",
+    });
+    expect(selectHevcProbeCodecs(3840, 2160)).toEqual({
+      hevc420: "hvc1.1.6.L153.B0",
+      hevc422: "hvc1.4.10.L153.BD.8",
+    });
+  });
+
+  it("probes at StreamInfo resolution, falls back after 500ms if StreamInfo is delayed, and debounces codecString refinement", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const sockets: FakeSocket[] = [];
+    class FakeSocket {
+      static OPEN = 1;
+      static CONNECTING = 0;
+      readyState = FakeSocket.CONNECTING;
+      binaryType = "arraybuffer";
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: ArrayBuffer }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: ((event: { code: number; reason: string; wasClean: boolean }) => void) | null = null;
+      send = vi.fn();
+      close = vi.fn();
+      constructor(public url: string) {
+        sockets.push(this);
+      }
+      open(): void {
+        this.readyState = FakeSocket.OPEN;
+        this.onopen?.();
+      }
+    }
+
+    const configuredConfigs: VideoDecoderConfig[] = [];
+    class FakeVideoDecoder {
+      state: CodecState = "unconfigured";
+      decodeQueueSize = 0;
+      static isConfigSupported = vi.fn().mockResolvedValue({ supported: true });
+      configure(config: VideoDecoderConfig): void {
+        this.state = "configured";
+        configuredConfigs.push(config);
+      }
+      decode(): void {}
+      close(): void {
+        this.state = "closed";
+      }
+    }
+
+    const fakeWindow = {
+      location: { protocol: "https:", host: "127.0.0.1:8443" },
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      setInterval: globalThis.setInterval.bind(globalThis),
+      clearInterval: globalThis.clearInterval.bind(globalThis),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    const fakeDocument = {
+      hidden: false,
+      hasFocus: () => false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    vi.stubGlobal("window", fakeWindow);
+    vi.stubGlobal("document", fakeDocument);
+    vi.stubGlobal("WebSocket", FakeSocket);
+    vi.stubGlobal("VideoDecoder", FakeVideoDecoder);
+
+    const probeVideoSpy = vi
+      .spyOn(MirrorVideoDecoder, "probeVideoCapabilities")
+      .mockResolvedValue({ h264: true, hevc420: true, hevc422: true });
+    vi.spyOn(MirrorAudioPlayer, "probeOpusSupport").mockResolvedValue(true);
+
+    const onStreamInfo = vi.fn();
+    const canvas = {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      focus: vi.fn(),
+      setPointerCapture: vi.fn(),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+      getContext: () => null,
+    } as unknown as HTMLCanvasElement;
+
+    const client = new MirrorClient({
+      canvas,
+      wsUrl: "wss://127.0.0.1:8443/ws",
+      isInputPaused: () => false,
+      onStreamInfo,
+    });
+
+    client.connect();
+    const ws = sockets[0];
+    ws.open();
+    // Must wait for StreamInfo rather than probing immediately at 1080p.
+    expect(probeVideoSpy).not.toHaveBeenCalled();
+
+    // First StreamInfo arrives at 4K with default HEVC 4:2:2 codecString.
+    ws.onmessage?.({
+      data: makeStreamInfoPacket({
+        codecId: 2,
+        width: 3840,
+        height: 2160,
+        codecString: "hvc1.4.10.L153.BD.8",
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(probeVideoSpy).toHaveBeenCalledTimes(1);
+    expect(probeVideoSpy).toHaveBeenCalledWith(3840, 2160);
+    expect(configuredConfigs).toHaveLength(1);
+    expect(configuredConfigs[0].codec).toBe("hvc1.4.10.L153.BD.8");
+
+    // Refined StreamInfo arrives for the same codec & resolution; VideoDecoder must NOT be rebuilt.
+    ws.onmessage?.({
+      data: makeStreamInfoPacket({
+        codecId: 2,
+        width: 3840,
+        height: 2160,
+        codecString: "hvc1.4.10.L153.B0.8",
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(configuredConfigs).toHaveLength(1);
+    expect(onStreamInfo).toHaveBeenCalledTimes(2);
+    expect(onStreamInfo).toHaveBeenLastCalledWith(
+      expect.objectContaining({ codecString: "hvc1.4.10.L153.B0.8" }),
+    );
+
+    // A second client that never receives StreamInfo falls back to 1080p probe after 500ms.
+    const client2 = new MirrorClient({
+      canvas,
+      wsUrl: "wss://127.0.0.1:8443/ws",
+      isInputPaused: () => false,
+    });
+    client2.connect();
+    sockets[1].open();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(probeVideoSpy).toHaveBeenLastCalledWith(1920, 1080);
+
+    client.disconnect();
+    client2.disconnect();
+  });
+
+  it("downgrades hevc_422 after sustained backpressure in auto mode, but not when explicitly selected", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const sockets: FakeSocket[] = [];
+    class FakeSocket {
+      static OPEN = 1;
+      static CONNECTING = 0;
+      readyState = FakeSocket.CONNECTING;
+      binaryType = "arraybuffer";
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: ArrayBuffer }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: ((event: { code: number; reason: string; wasClean: boolean }) => void) | null = null;
+      send = vi.fn();
+      close = vi.fn();
+      constructor(public url: string) {
+        sockets.push(this);
+      }
+      open(): void {
+        this.readyState = FakeSocket.OPEN;
+        this.onopen?.();
+      }
+    }
+
+    class FakeEncodedVideoChunk {
+      type: EncodedVideoChunkType;
+      timestamp: number;
+      constructor(init: EncodedVideoChunkInit) {
+        this.type = init.type;
+        this.timestamp = init.timestamp;
+      }
+    }
+
+    class FakeVideoDecoder {
+      state: CodecState = "unconfigured";
+      decodeQueueSize = 0;
+      static isConfigSupported = vi.fn().mockResolvedValue({ supported: true });
+      configure(): void {
+        this.state = "configured";
+      }
+      decode(): void {}
+      close(): void {
+        this.state = "closed";
+      }
+    }
+
+    const fakeWindow = {
+      location: { protocol: "https:", host: "127.0.0.1:8443" },
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      setInterval: globalThis.setInterval.bind(globalThis),
+      clearInterval: globalThis.clearInterval.bind(globalThis),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    const fakeDocument = {
+      hidden: false,
+      hasFocus: () => false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    vi.stubGlobal("window", fakeWindow);
+    vi.stubGlobal("document", fakeDocument);
+    vi.stubGlobal("WebSocket", FakeSocket);
+    vi.stubGlobal("VideoDecoder", FakeVideoDecoder);
+    vi.stubGlobal("EncodedVideoChunk", FakeEncodedVideoChunk);
+
+    vi.spyOn(MirrorVideoDecoder, "probeVideoCapabilities").mockResolvedValue({
+      h264: true,
+      hevc420: true,
+      hevc422: true,
+    });
+    vi.spyOn(MirrorAudioPlayer, "probeOpusSupport").mockResolvedValue(true);
+
+    const canvas = {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      focus: vi.fn(),
+      setPointerCapture: vi.fn(),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+      getContext: () => null,
+    } as unknown as HTMLCanvasElement;
+
+    const autoClient = new MirrorClient({
+      canvas,
+      wsUrl: "wss://127.0.0.1:8443/ws",
+      initialCodecPreference: "auto",
+      isInputPaused: () => false,
+    });
+    autoClient.connect();
+    const autoWs = sockets[0];
+    autoWs.open();
+    autoWs.onmessage?.({
+      data: makeStreamInfoPacket({
+        codecId: 2,
+        width: 3840,
+        height: 2160,
+        codecString: "hvc1.4.10.L153.BD.8",
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Simulate 3 backpressure drops within 15s.
+    const autoDecoder = (autoClient as unknown as { decoder: MirrorVideoDecoder }).decoder;
+    vi.spyOn(autoDecoder, "decode").mockReturnValue("dropped_backpressure");
+    for (let i = 1; i <= 3; i += 1) {
+      autoWs.onmessage?.({ data: makeVideoFramePacket(i, BigInt(i * 16_666)) });
+      vi.advanceTimersByTime(1000);
+    }
+    const autoFlags = getSentCapabilityFlags(autoWs.send);
+    expect(autoFlags.length).toBeGreaterThanOrEqual(2);
+    // Initial capabilities advertised HEVC 4:2:2; downgraded capabilities clear HEVC 4:2:2 while keeping 4:2:0.
+    expect(autoFlags[0] & CAP_FLAG_HEVC_422).toBe(CAP_FLAG_HEVC_422);
+    expect(autoFlags[autoFlags.length - 1] & CAP_FLAG_HEVC_422).toBe(0);
+    expect(autoFlags[autoFlags.length - 1] & CAP_FLAG_HEVC_420).toBe(CAP_FLAG_HEVC_420);
+
+    // Re-probing on a resolution change must NOT re-enable permanently disabled hevc_422.
+    autoWs.onmessage?.({
+      data: makeStreamInfoPacket({
+        codecId: 1,
+        width: 2560,
+        height: 1440,
+        codecString: "hvc1.1.6.L153.B0",
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const flagsAfterResize = getSentCapabilityFlags(autoWs.send);
+    expect(flagsAfterResize[flagsAfterResize.length - 1] & CAP_FLAG_HEVC_422).toBe(0);
+
+    // Explicit hevc_422 preference must NOT auto-downgrade on backpressure.
+    const explicitClient = new MirrorClient({
+      canvas,
+      wsUrl: "wss://127.0.0.1:8443/ws",
+      initialCodecPreference: "hevc_422",
+      isInputPaused: () => false,
+    });
+    explicitClient.connect();
+    const explicitWs = sockets[1];
+    explicitWs.open();
+    explicitWs.onmessage?.({
+      data: makeStreamInfoPacket({
+        codecId: 2,
+        width: 3840,
+        height: 2160,
+        codecString: "hvc1.4.10.L153.BD.8",
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const explicitDecoder = (explicitClient as unknown as { decoder: MirrorVideoDecoder }).decoder;
+    vi.spyOn(explicitDecoder, "decode").mockReturnValue("dropped_backpressure");
+    for (let i = 1; i <= 3; i += 1) {
+      explicitWs.onmessage?.({ data: makeVideoFramePacket(i, BigInt(i * 16_666)) });
+      vi.advanceTimersByTime(1000);
+    }
+    const explicitFlags = getSentCapabilityFlags(explicitWs.send);
+    expect(explicitFlags).toHaveLength(1);
+    expect(explicitFlags[0] & CAP_FLAG_HEVC_422).toBe(CAP_FLAG_HEVC_422);
+
+    autoClient.disconnect();
+    explicitClient.disconnect();
   });
 });
