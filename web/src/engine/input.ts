@@ -61,7 +61,7 @@ export interface InputCaptureOptions {
  * blur/visibility modifier reset.
  */
 export class InputCaptureController {
-  private readonly canvas: HTMLCanvasElement;
+  private canvas: HTMLCanvasElement;
   private readonly imeInput: HTMLTextAreaElement | null;
   private readonly onEvent: (event: ClientInputEvent) => void;
   private readonly isPaused: () => boolean;
@@ -131,6 +131,28 @@ export class InputCaptureController {
     window.removeEventListener("blur", this.handleBlur);
     window.removeEventListener("focus", this.handleFocus);
     document.removeEventListener("visibilitychange", this.handleVisibilityChange);
+  }
+
+  rebindCanvas(nextCanvas: HTMLCanvasElement): void {
+    if (nextCanvas === this.canvas) {
+      return;
+    }
+    if (this.attached) {
+      this.canvas.removeEventListener("pointermove", this.handlePointerMove);
+      this.canvas.removeEventListener("pointerdown", this.handlePointerDown);
+      this.canvas.removeEventListener("pointerup", this.handlePointerUp);
+      this.canvas.removeEventListener("wheel", this.handleWheel);
+      this.canvas.removeEventListener("contextmenu", this.handleContextMenu);
+    }
+    this.canvas = nextCanvas;
+    if (this.attached) {
+      this.canvas.addEventListener("pointermove", this.handlePointerMove);
+      this.canvas.addEventListener("pointerdown", this.handlePointerDown);
+      this.canvas.addEventListener("pointerup", this.handlePointerUp);
+      this.canvas.addEventListener("wheel", this.handleWheel, { passive: false });
+      this.canvas.addEventListener("contextmenu", this.handleContextMenu);
+      this.focusInputTarget();
+    }
   }
 
   releaseAll(): void {

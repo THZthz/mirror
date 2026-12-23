@@ -1,3 +1,5 @@
+import type { VideoRenderer } from "./renderer/types";
+
 export interface DecoderCallbacks {
   onFrameRendered?: (width: number, height: number, timestampUs: number) => void;
   onError?: (err: Error) => void;
@@ -31,22 +33,24 @@ export function selectHevcProbeCodecs(width: number, height: number): {
 
 /**
  * Framework-free WebCodecs VideoDecoder wrapper.
- * Guarantees VideoFrame.close() is called immediately after canvas draw to prevent decoder stalls,
- * and drops delta frames until a keyframe arrives after configure() or recovery.
+ * Guarantees VideoFrame.close() is called immediately after synchronous renderer submission
+ * to prevent decoder stalls, and drops delta frames until a keyframe arrives after configure() or recovery.
  */
 export class MirrorVideoDecoder {
   private decoder: VideoDecoder | null = null;
-  private ctx: CanvasRenderingContext2D | null = null;
-  private canvas: HTMLCanvasElement;
+  private renderer: VideoRenderer;
   private callbacks: DecoderCallbacks;
   private waitingForKeyframe = true;
   private activeConfig: VideoDecoderConfig | null = null;
   private lastLoggedColorSpaceKey: string | null = null;
 
-  constructor(canvas: HTMLCanvasElement, callbacks: DecoderCallbacks = {}) {
-    this.canvas = canvas;
-    this.ctx = canvas.getContext("2d", { alpha: false });
+  constructor(renderer: VideoRenderer, callbacks: DecoderCallbacks = {}) {
+    this.renderer = renderer;
     this.callbacks = callbacks;
+  }
+
+  setRenderer(renderer: VideoRenderer): void {
+    this.renderer = renderer;
   }
 
   static async isCodecSupported(
@@ -150,14 +154,7 @@ export class MirrorVideoDecoder {
           });
         }
       }
-      if (
-        this.canvas.width !== frame.displayWidth ||
-        this.canvas.height !== frame.displayHeight
-      ) {
-        this.canvas.width = frame.displayWidth;
-        this.canvas.height = frame.displayHeight;
-      }
-      this.ctx?.drawImage(frame, 0, 0);
+      this.renderer.render(frame);
       this.callbacks.onFrameRendered?.(frame.displayWidth, frame.displayHeight, frame.timestamp);
     } finally {
       frame.close();

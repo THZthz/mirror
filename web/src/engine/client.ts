@@ -22,6 +22,15 @@ import {
   type StreamInfoPacket,
   type VideoCodecWire,
 } from "./protocol";
+import {
+  Canvas2DVideoRenderer,
+  DEFAULT_RENDERER_OPTIONS,
+  renderDiagnosticsEqual,
+  WebGpuVideoRenderer,
+  type RenderDiagnostics,
+  type RendererOptions,
+  type VideoRenderer,
+} from "./renderer";
 
 export interface ClientStatsSnapshot {
   fps: number;
@@ -44,6 +53,7 @@ export interface MirrorClientOptions {
   imeInput?: HTMLTextAreaElement | null;
   wsUrl?: string;
   initialCodecPreference?: CodecPreferenceWire;
+  initialRendererOptions?: Partial<RendererOptions>;
   isInputPaused: () => boolean;
   getModifierMode?: () => EffectiveModifierMode;
   onConnected?: () => void;
@@ -53,6 +63,8 @@ export interface MirrorClientOptions {
   onStreamInfo?: (info: StreamInfoPacket) => void;
   onDisplayList?: (list: DisplayListPacket) => void;
   onCapabilitiesProbed?: (caps: ClientCapabilitiesSnapshot) => void;
+  onRenderDiagnostics?: (diagnostics: RenderDiagnostics) => void;
+  onCanvasFallbackRequired?: (reason: string) => void;
   onRemoteClipboard?: (text: string) => void;
   onRemoteClipboardImage?: (info: { imageId: string; byteLen: number }) => void;
 }
@@ -64,6 +76,7 @@ const MAX_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
 const CAPABILITY_PROBE_FALLBACK_MS = 500;
 const HEVC422_BACKPRESSURE_WINDOW_MS = 15_000;
 const HEVC422_BACKPRESSURE_THRESHOLD = 3;
+const RESIZE_KEYFRAME_DEBOUNCE_MS = 150;
 
 export const RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000] as const;
 
@@ -88,10 +101,19 @@ export function shouldAutoReconnect(code: number, reason: string, userClosed: bo
 
 /**
  * Framework-free streaming session client driving Binary WSS, WebCodecs video/audio decode,
- * capability negotiation, clipboard sync, and raw input/IME capture.
+ * WebGPU/Canvas2D rendering with physical-pixel alignment, capability negotiation,
+ * clipboard sync, and raw input/IME capture.
  */
 export class MirrorClient {
   private readonly options: MirrorClientOptions;
+  private canvas: HTMLCanvasElement;
+  private renderer: VideoRenderer;
+  private rendererOptions: RendererOptions;
+  private rendererReady = false;
+  private rendererInitPromise: Promise<void> | null = null;
+  private pendingStreamInfo: StreamInfoPacket | null = null;
+  private lastEmittedDiagnostics: RenderDiagnostics | null = null;
+
   private readonly decoder: MirrorVideoDecoder;
   private readonly audioPlayer: MirrorAudioPlayer;
   private readonly inputCapture: InputCaptureController;
@@ -100,8 +122,18 @@ export class MirrorClient {
   private pingTimer: number | null = null;
   private reconnectTimer: number | null = null;
   private probeFallbackTimer: number | null = null;
+  private resizeKeyframeTimer: number | null = null;
   private reconnectAttempt = 0;
   private closed = false;
+
+  private containerResizeObserver: ResizeObserver | null = null;
+  private canvasPixelResizeObserver: ResizeObserver | null = null;
+  private dprMediaQuery: MediaQueryList | null = null;
+  private dprChangeListener: (() => void) | null = null;
+  private hasObservedDevicePixels = false;
+  private lastPhysicalWidth = 0;
+  private lastPhysicalHeight = 0;
+  private lastFrameRenderedAt = 0;
 
   private framesInWindow = 0;
   private bytesInWindow = 0;
@@ -135,15 +167,46 @@ export class MirrorClient {
 
   constructor(options: MirrorClientOptions) {
     this.options = options;
+    this.canvas = options.canvas;
     this.preferredCodec = options.initialCodecPreference ?? "auto";
+    this.rendererOptions = {
+      ...DEFAULT_RENDERER_OPTIONS,
+      ...options.initialRendererOptions,
+    };
     this.audioPlayer = new MirrorAudioPlayer();
 
-    this.decoder = new MirrorVideoDecoder(options.canvas, {
+    if (WebGpuVideoRenderer.isSupported()) {
+      this.renderer = new WebGpuVideoRenderer(this.canvas, {
+        initialOptions: this.rendererOptions,
+        onDeviceRecovered: () => {
+          if (this.closed) return;
+          this.syncCanvasLayout();
+          this.emitDiagnosticsIfChanged();
+          this.requestKeyframe();
+        },
+        onFatalLoss: (reason) => {
+          this.handleWebGpuFatalLoss(reason);
+        },
+      });
+      this.rendererReady = false;
+    } else {
+      this.renderer = new Canvas2DVideoRenderer(this.canvas, this.rendererOptions);
+      this.rendererReady = true;
+      this.rendererInitPromise = Promise.resolve();
+    }
+
+    this.decoder = new MirrorVideoDecoder(this.renderer, {
       onFrameRendered: (width, height, timestampUs) => {
         this.consecutiveDecodeErrors = 0;
         this.framesInWindow += 1;
+        this.lastFrameRenderedAt = performance.now();
+        const sizeChanged = this.width !== width || this.height !== height;
         this.width = width;
         this.height = height;
+        if (sizeChanged) {
+          this.syncCanvasLayout();
+        }
+        this.emitDiagnosticsIfChanged();
         const ack = this.pendingAckSeqs.get(timestampUs);
         if (ack) {
           this.pendingAckSeqs.delete(timestampUs);
@@ -166,7 +229,7 @@ export class MirrorClient {
     });
 
     this.inputCapture = new InputCaptureController({
-      canvas: options.canvas,
+      canvas: this.canvas,
       imeInput: options.imeInput,
       isPaused: options.isInputPaused,
       getModifierMode: options.getModifierMode,
@@ -178,10 +241,20 @@ export class MirrorClient {
         void this.syncClipboardFromBrowser();
       },
     });
+
+    if (!this.rendererReady) {
+      void this.ensureRendererInitialized();
+    }
   }
 
   connect(): void {
     this.closed = false;
+    if (!this.rendererReady) {
+      void this.ensureRendererInitialized();
+    }
+    this.attachCanvasObservers();
+    this.syncCanvasLayout();
+
     const url = this.options.wsUrl ?? defaultWebSocketUrl();
     const ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
@@ -192,11 +265,13 @@ export class MirrorClient {
       this.clearReconnectTimer();
       this.hasAnnouncedCapabilities = false;
       this.lastProbedResolutionKey = null;
+      this.pendingStreamInfo = null;
       this.hevc422BackpressureTimestamps = [];
       this.lastStatsAt = performance.now();
       this.inputCapture.attach();
       this.startTimers();
       this.scheduleCapabilityProbeFallback();
+      this.emitDiagnosticsIfChanged();
       this.options.onConnected?.();
     };
 
@@ -221,6 +296,7 @@ export class MirrorClient {
       this.stopTimers();
       this.inputCapture.detach();
       this.decoder.close();
+      this.pendingStreamInfo = null;
       this.audioPlayer.disable();
       if (!this.closed) {
         const displayReason = event.reason
@@ -267,6 +343,57 @@ export class MirrorClient {
 
   selectDisplay(displayId: number): void {
     this.sendBinary(encodeSelectDisplay(displayId));
+  }
+
+  setRendererOptions(opts: Partial<RendererOptions>): void {
+    if (opts.scalingMode !== undefined) {
+      this.rendererOptions.scalingMode = opts.scalingMode;
+    }
+    if (opts.casSharpness !== undefined && Number.isFinite(opts.casSharpness)) {
+      this.rendererOptions.casSharpness = Math.min(1, Math.max(0, opts.casSharpness));
+    }
+    this.renderer.setOptions(this.rendererOptions);
+    this.renderer.rerenderLastFrame();
+    this.emitDiagnosticsIfChanged();
+  }
+
+  rerenderLastFrame(): boolean {
+    return this.renderer.rerenderLastFrame();
+  }
+
+  getRenderDiagnostics(): RenderDiagnostics {
+    return this.renderer.getDiagnostics();
+  }
+
+  /**
+   * Rebinds the rendering pipeline, ResizeObserver, and input listeners to a fresh <canvas>
+   * (using Canvas2D fallback) without tearing down the active WebSocket session.
+   */
+  rebindCanvas(nextCanvas: HTMLCanvasElement): void {
+    if (this.closed) return;
+    this.detachCanvasObservers();
+    this.renderer.dispose();
+
+    this.canvas = nextCanvas;
+    this.hasObservedDevicePixels = false;
+    this.lastPhysicalWidth = 0;
+    this.lastPhysicalHeight = 0;
+
+    this.renderer = new Canvas2DVideoRenderer(nextCanvas, this.rendererOptions);
+    this.rendererReady = true;
+    this.rendererInitPromise = Promise.resolve();
+    this.decoder.setRenderer(this.renderer);
+    this.inputCapture.rebindCanvas(nextCanvas);
+
+    this.attachCanvasObservers();
+    this.syncCanvasLayout();
+    this.emitDiagnosticsIfChanged();
+
+    if (this.pendingStreamInfo) {
+      this.flushPendingStreamInfo();
+    } else if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.requestKeyframe();
+    }
   }
 
   async setAudioEnabled(enabled: boolean): Promise<boolean> {
@@ -427,11 +554,20 @@ export class MirrorClient {
     }
   }
 
+  private clearResizeKeyframeTimer(): void {
+    if (this.resizeKeyframeTimer !== null) {
+      window.clearTimeout(this.resizeKeyframeTimer);
+      this.resizeKeyframeTimer = null;
+    }
+  }
+
   disconnect(): void {
     this.closed = true;
     this.clearReconnectTimer();
+    this.clearResizeKeyframeTimer();
     this.reconnectAttempt = 0;
     this.stopTimers();
+    this.detachCanvasObservers();
     this.inputCapture.detach();
     if (
       this.ws &&
@@ -440,8 +576,217 @@ export class MirrorClient {
       this.ws.close(1000, "client disconnect");
     }
     this.ws = null;
+    this.pendingStreamInfo = null;
     this.decoder.close();
+    this.renderer.dispose();
     this.audioPlayer.close();
+  }
+
+  private ensureRendererInitialized(): Promise<void> {
+    if (this.rendererInitPromise) {
+      return this.rendererInitPromise;
+    }
+    this.rendererInitPromise = this.renderer
+      .init()
+      .then(() => {
+        if (this.closed) return;
+        this.rendererReady = true;
+        this.syncCanvasLayout();
+        this.emitDiagnosticsIfChanged();
+        this.flushPendingStreamInfo();
+      })
+      .catch((err) => {
+        if (this.closed) return;
+        console.warn("[mirror-engine] WebGPU initialization failed; falling back to Canvas2D:", err);
+        const claimedCanvas =
+          this.renderer instanceof WebGpuVideoRenderer && this.renderer.hasClaimedCanvasContext();
+        this.renderer.dispose();
+        if (!claimedCanvas) {
+          this.renderer = new Canvas2DVideoRenderer(this.canvas, this.rendererOptions);
+          this.decoder.setRenderer(this.renderer);
+          this.rendererReady = true;
+          this.syncCanvasLayout();
+          this.emitDiagnosticsIfChanged();
+          this.flushPendingStreamInfo();
+        } else {
+          this.rendererReady = false;
+          this.options.onCanvasFallbackRequired?.(
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      });
+    return this.rendererInitPromise;
+  }
+
+  private handleWebGpuFatalLoss(reason: string): void {
+    if (this.closed) return;
+    console.warn("[mirror-engine] WebGPU device unrecoverable; requesting Canvas2D fallback:", reason);
+    this.rendererReady = false;
+    this.options.onCanvasFallbackRequired?.(reason);
+  }
+
+  private flushPendingStreamInfo(): void {
+    if (!this.pendingStreamInfo || this.closed || !this.rendererReady) {
+      return;
+    }
+    const info = this.pendingStreamInfo;
+    this.pendingStreamInfo = null;
+    this.consecutiveDecodeErrors = 0;
+    this.hevc422BackpressureTimestamps = [];
+    this.configureDecoderWithFallback(info);
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.requestKeyframe();
+    }
+  }
+
+  private attachCanvasObservers(): void {
+    this.detachCanvasObservers();
+    if (!this.canvas) return;
+
+    if (typeof ResizeObserver !== "undefined") {
+      const parent = this.canvas.parentElement;
+      if (parent) {
+        this.containerResizeObserver = new ResizeObserver(() => {
+          this.syncCanvasLayout();
+        });
+        this.containerResizeObserver.observe(parent);
+      }
+
+      try {
+        const pixelObserver = new ResizeObserver((entries) => {
+          for (const entry of entries) {
+            const box = entry.devicePixelContentBoxSize?.[0];
+            if (box && box.inlineSize > 0 && box.blockSize > 0) {
+              this.hasObservedDevicePixels = true;
+              this.applyPhysicalSize(Math.round(box.inlineSize), Math.round(box.blockSize));
+            }
+          }
+        });
+        pixelObserver.observe(this.canvas, { box: "device-pixel-content-box" });
+        this.canvasPixelResizeObserver = pixelObserver;
+      } catch {
+        // Fallback to CSS size * devicePixelRatio on browsers without device-pixel-content-box.
+        this.canvasPixelResizeObserver = null;
+      }
+    }
+
+    this.watchDevicePixelRatio();
+  }
+
+  private detachCanvasObservers(): void {
+    if (this.containerResizeObserver) {
+      this.containerResizeObserver.disconnect();
+      this.containerResizeObserver = null;
+    }
+    if (this.canvasPixelResizeObserver) {
+      this.canvasPixelResizeObserver.disconnect();
+      this.canvasPixelResizeObserver = null;
+    }
+    if (this.dprMediaQuery && this.dprChangeListener) {
+      this.dprMediaQuery.removeEventListener?.("change", this.dprChangeListener);
+    }
+    this.dprMediaQuery = null;
+    this.dprChangeListener = null;
+  }
+
+  private watchDevicePixelRatio(): void {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    if (this.dprMediaQuery && this.dprChangeListener) {
+      this.dprMediaQuery.removeEventListener?.("change", this.dprChangeListener);
+    }
+    const dpr = window.devicePixelRatio || 1;
+    const mq = window.matchMedia(`(resolution: ${dpr}dppx)`);
+    const onChange = () => {
+      this.hasObservedDevicePixels = false;
+      this.watchDevicePixelRatio();
+      this.syncCanvasLayout();
+    };
+    this.dprMediaQuery = mq;
+    this.dprChangeListener = onChange;
+    mq.addEventListener?.("change", onChange, { once: true });
+  }
+
+  private syncCanvasLayout(): void {
+    if (!this.canvas || !this.canvas.style) {
+      return;
+    }
+    const parent = this.canvas.parentElement;
+    if (!parent) {
+      return;
+    }
+    const rect = parent.getBoundingClientRect?.();
+    const containerW = rect ? rect.width : parent.clientWidth;
+    const containerH = rect ? rect.height : parent.clientHeight;
+    if (!Number.isFinite(containerW) || !Number.isFinite(containerH) || containerW <= 0 || containerH <= 0) {
+      return;
+    }
+
+    const srcW = this.width > 0 ? this.width : 16;
+    const srcH = this.height > 0 ? this.height : 9;
+    const scale = Math.min(containerW / srcW, containerH / srcH);
+    const cssW = Math.max(1, Math.round(srcW * scale));
+    const cssH = Math.max(1, Math.round(srcH * scale));
+
+    const widthPx = `${cssW}px`;
+    const heightPx = `${cssH}px`;
+    if (this.canvas.style.width !== widthPx) {
+      this.canvas.style.width = widthPx;
+    }
+    if (this.canvas.style.height !== heightPx) {
+      this.canvas.style.height = heightPx;
+    }
+
+    if (!this.hasObservedDevicePixels) {
+      const dpr =
+        typeof window !== "undefined" &&
+        typeof window.devicePixelRatio === "number" &&
+        window.devicePixelRatio > 0
+          ? window.devicePixelRatio
+          : 1;
+      this.applyPhysicalSize(
+        Math.max(1, Math.round(cssW * dpr)),
+        Math.max(1, Math.round(cssH * dpr)),
+      );
+    }
+  }
+
+  private applyPhysicalSize(physicalW: number, physicalH: number): void {
+    if (physicalW <= 0 || physicalH <= 0) return;
+    if (physicalW === this.lastPhysicalWidth && physicalH === this.lastPhysicalHeight) {
+      return;
+    }
+    this.lastPhysicalWidth = physicalW;
+    this.lastPhysicalHeight = physicalH;
+    this.renderer.resize(physicalW, physicalH);
+    this.emitDiagnosticsIfChanged();
+
+    const resizedAt = performance.now();
+    this.clearResizeKeyframeTimer();
+    if (typeof window !== "undefined" && typeof window.setTimeout === "function") {
+      this.resizeKeyframeTimer = window.setTimeout(() => {
+        this.resizeKeyframeTimer = null;
+        if (
+          !this.closed &&
+          this.rendererReady &&
+          this.ws &&
+          this.ws.readyState === WebSocket.OPEN &&
+          this.lastFrameRenderedAt < resizedAt
+        ) {
+          this.requestKeyframe();
+        }
+      }, RESIZE_KEYFRAME_DEBOUNCE_MS);
+    }
+  }
+
+  private emitDiagnosticsIfChanged(): void {
+    if (!this.options.onRenderDiagnostics) return;
+    const next = this.renderer.getDiagnostics();
+    if (!renderDiagnosticsEqual(this.lastEmittedDiagnostics, next)) {
+      this.lastEmittedDiagnostics = next;
+      this.options.onRenderDiagnostics(next);
+    }
   }
 
   private scheduleCapabilityProbeFallback(): void {
@@ -556,6 +901,16 @@ export class MirrorClient {
         this.videoCodec = info.codec;
         this.codecString = nextCodecString;
 
+        this.syncCanvasLayout();
+        // Probe capabilities immediately at actual stream resolution without waiting for renderer.init().
+        void this.ensureCapabilitiesProbedForResolution(info.width, info.height);
+        this.options.onStreamInfo?.(info);
+
+        if (!this.rendererReady) {
+          this.pendingStreamInfo = info;
+          break;
+        }
+
         if (!sameFormat || !this.decoder.isConfigured()) {
           this.consecutiveDecodeErrors = 0;
           this.hevc422BackpressureTimestamps = [];
@@ -564,9 +919,6 @@ export class MirrorClient {
           this.consecutiveDecodeErrors = 0;
           this.configureDecoderWithFallback(info);
         }
-
-        void this.ensureCapabilitiesProbedForResolution(info.width, info.height);
-        this.options.onStreamInfo?.(info);
         break;
       }
 
@@ -605,6 +957,9 @@ export class MirrorClient {
       case "video_frame": {
         const pkt = msg.packet;
         this.bytesInWindow += pkt.payload.byteLength;
+        if (!this.rendererReady || !this.decoder.isConfigured()) {
+          break;
+        }
         const tsNum = Number(pkt.timestampUs);
         const chunk = new EncodedVideoChunk({
           type: pkt.keyframe ? "key" : "delta",
@@ -751,6 +1106,7 @@ export class MirrorClient {
       this.pingTimer = null;
     }
     this.clearProbeFallbackTimer();
+    this.clearResizeKeyframeTimer();
   }
 }
 

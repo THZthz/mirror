@@ -4,12 +4,22 @@ import {
   resolveModifierMode,
   type CodecPreferenceWire,
   type ModifierMapSetting,
+  type RenderDiagnostics,
   type ResolutionScaleWire,
 } from "./engine";
 import { getReconnectSyncPreferences, type QualityPreset, useMirrorStore } from "./store/useMirrorStore";
 import { HudOverlay, type HostInputStatus } from "./ui/HudOverlay";
 import { LoginView } from "./ui/LoginView";
 import { SettingsDialog } from "./ui/SettingsDialog";
+
+declare global {
+  interface Window {
+    __mirrorDebug?: {
+      rerenderLastFrame: () => boolean;
+      getRenderDiagnostics: () => RenderDiagnostics;
+    };
+  }
+}
 
 export function App() {
   const status = useMirrorStore((s) => s.status);
@@ -23,6 +33,8 @@ export function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const clientRef = useRef<MirrorClient | null>(null);
+  const [canvasKey, setCanvasKey] = useState(0);
+  const appliedCanvasKeyRef = useRef(0);
   const [hostInputStatus, setHostInputStatus] = useState<HostInputStatus | null>(null);
 
   // Restore an existing authenticated cookie session on page reload.
@@ -119,6 +131,9 @@ export function App() {
           opusAudio: caps.opusAudio,
         });
       },
+      onCanvasFallbackRequired: () => {
+        setCanvasKey((k) => k + 1);
+      },
       onRemoteClipboard: (text) => {
         setRemoteClipboard(text ? { kind: "text", text } : null);
       },
@@ -130,9 +145,16 @@ export function App() {
       },
     });
     clientRef.current = client;
+    window.__mirrorDebug = {
+      rerenderLastFrame: () => client.rerenderLastFrame(),
+      getRenderDiagnostics: () => client.getRenderDiagnostics(),
+    };
     client.connect();
 
     return () => {
+      if (window.__mirrorDebug) {
+        delete window.__mirrorDebug;
+      }
       client.disconnect();
       clientRef.current = null;
     };
@@ -146,6 +168,18 @@ export function App() {
     setStatus,
     updateStats,
   ]);
+
+  // Swap <canvas> in place when WebGPU requires a fresh Canvas2D element without disconnecting WSS.
+  useEffect(() => {
+    if (canvasKey === appliedCanvasKeyRef.current) {
+      return;
+    }
+    appliedCanvasKeyRef.current = canvasKey;
+    const nextCanvas = canvasRef.current;
+    if (nextCanvas && clientRef.current) {
+      clientRef.current.rebindCanvas(nextCanvas);
+    }
+  }, [canvasKey]);
 
   const handleDisconnect = useCallback(() => {
     clientRef.current?.disconnect();
@@ -237,9 +271,10 @@ export function App() {
         onCopyRemoteClipboard={() => void handleCopyRemoteClipboard()}
       />
       <canvas
+        key={canvasKey}
         ref={canvasRef}
         tabIndex={0}
-        className="max-h-full max-w-full cursor-default object-contain outline-none"
+        className="block max-h-full max-w-full cursor-default outline-none"
       />
     </div>
   );
