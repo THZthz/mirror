@@ -2,13 +2,19 @@ use std::fs;
 use std::future::Ready;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum_server::accept::Accept;
 use axum_server::tls_rustls::RustlsConfig;
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use socket2::SockRef;
 use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
 
 const CERT_FILENAME: &str = "cert.pem";
@@ -17,6 +23,15 @@ const SANS_FILENAME: &str = "sans.txt";
 
 /// Bounded kernel TCP send buffer (256 KiB) to prevent bufferbloat over ~24 Mbps tunnels.
 const BOUNDED_TCP_SEND_BUF_BYTES: usize = 256 * 1024;
+
+/// Maximum concurrent TCP connections accepted by the host server.
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+
+/// Timeout for reading HTTP/1 request headers and waiting for the first request on a connection.
+pub const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Timeout for completing the TLS handshake on an incoming connection.
+pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Error)]
 pub enum TlsError {
@@ -204,6 +219,86 @@ impl<S> Accept<TcpStream, S> for LowLatencyTcpAcceptor {
     }
 }
 
+/// `TcpStream` wrapper that holds a connection concurrency permit until the stream is dropped.
+#[derive(Debug)]
+pub struct PermitTcpStream {
+    inner: TcpStream,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsyncRead for PermitTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PermitTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Applies low-latency socket options and enforces a hard cap on concurrent TCP connections.
+#[derive(Clone, Debug)]
+pub struct BoundedLowLatencyTcpAcceptor {
+    permits: Arc<Semaphore>,
+    max_connections: usize,
+}
+
+impl BoundedLowLatencyTcpAcceptor {
+    pub fn new(max_connections: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(max_connections)),
+            max_connections,
+        }
+    }
+}
+
+impl<S> Accept<TcpStream, S> for BoundedLowLatencyTcpAcceptor {
+    type Stream = PermitTcpStream;
+    type Service = S;
+    type Future = Ready<io::Result<(Self::Stream, Self::Service)>>;
+
+    fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
+        let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+            warn!(
+                max_connections = self.max_connections,
+                "rejected TCP connection: concurrent connection limit reached"
+            );
+            return std::future::ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "maximum concurrent connections reached",
+            )));
+        };
+        let res = LowLatencyTcpAcceptor::configure_stream(&stream).map(|()| {
+            (
+                PermitTcpStream {
+                    inner: stream,
+                    _permit: permit,
+                },
+                service,
+            )
+        });
+        std::future::ready(res)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +362,33 @@ mod tests {
         let mode = fs::metadata(&reused.key_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bounded_acceptor_caps_connections_and_releases_on_drop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = BoundedLowLatencyTcpAcceptor::new(2);
+
+        let _c1 = TcpStream::connect(addr).await.unwrap();
+        let (s1, _) = listener.accept().await.unwrap();
+        let (p1, ()) = acceptor.accept(s1, ()).await.unwrap();
+
+        let _c2 = TcpStream::connect(addr).await.unwrap();
+        let (s2, _) = listener.accept().await.unwrap();
+        let (p2, ()) = acceptor.accept(s2, ()).await.unwrap();
+
+        // Third concurrent connection must be rejected while 2 permits are held.
+        let _c3 = TcpStream::connect(addr).await.unwrap();
+        let (s3, _) = listener.accept().await.unwrap();
+        let err = acceptor.accept(s3, ()).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
+        // Dropping a stream releases its permit for a subsequent connection.
+        drop(p1);
+        let _c4 = TcpStream::connect(addr).await.unwrap();
+        let (s4, _) = listener.accept().await.unwrap();
+        let (_p4, ()) = acceptor.accept(s4, ()).await.unwrap();
+        drop(p2);
     }
 }

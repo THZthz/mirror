@@ -9,7 +9,10 @@ use tracing_subscriber::EnvFilter;
 
 use mirror::config::Config;
 use mirror::server::build_router;
-use mirror::server::tls::{LowLatencyTcpAcceptor, load_or_generate_rustls_config};
+use mirror::server::tls::{
+    BoundedLowLatencyTcpAcceptor, HTTP_HEADER_READ_TIMEOUT, MAX_CONCURRENT_CONNECTIONS,
+    TLS_HANDSHAKE_TIMEOUT, load_or_generate_rustls_config,
+};
 
 fn load_dotenv() {
     // Precedence: process env > local .env (dev) > ~/.config/mirror/.env (LaunchAgent)
@@ -66,9 +69,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = build_router(config.clone());
 
+    let tcp_acceptor = BoundedLowLatencyTcpAcceptor::new(MAX_CONCURRENT_CONNECTIONS);
+
     if config.no_tls {
-        axum_server::bind(config.bind)
-            .acceptor(LowLatencyTcpAcceptor)
+        let mut server = axum_server::bind(config.bind)
+            .acceptor(tcp_acceptor)
+            .first_request_timeout(HTTP_HEADER_READ_TIMEOUT);
+        server
+            .http_builder()
+            .http1()
+            .header_read_timeout(HTTP_HEADER_READ_TIMEOUT);
+        server
             .serve(app.into_make_service_with_connect_info::<SocketAddr>())
             .await?;
     } else {
@@ -79,9 +90,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             regenerated = paths.regenerated,
             "serving HTTPS/WSS with persisted TLS certificate"
         );
-        let acceptor = RustlsAcceptor::new(tls_config).acceptor(LowLatencyTcpAcceptor);
-        axum_server::bind(config.bind)
+        let acceptor = RustlsAcceptor::new(tls_config)
+            .handshake_timeout(TLS_HANDSHAKE_TIMEOUT)
+            .acceptor(tcp_acceptor);
+        let mut server = axum_server::bind(config.bind)
             .acceptor(acceptor)
+            .first_request_timeout(HTTP_HEADER_READ_TIMEOUT);
+        server
+            .http_builder()
+            .http1()
+            .header_read_timeout(HTTP_HEADER_READ_TIMEOUT);
+        server
             .serve(app.into_make_service_with_connect_info::<SocketAddr>())
             .await?;
     }

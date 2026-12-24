@@ -285,13 +285,13 @@ impl AppState {
     }
 }
 
+/// Upper bound on inbound WebSocket message and frame sizes (2 MiB, covering 1 MiB clipboard text).
+const MAX_WS_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Debug, Serialize)]
 struct HealthResponse {
     status: &'static str,
-    version: &'static str,
-    fps: u32,
-    bitrate_kbps: u32,
-    max_bitrate_kbps: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -342,14 +342,8 @@ pub fn build_router_with_backend(config: Config, backend: Arc<dyn SessionBackend
         .with_state(state)
 }
 
-async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
-    Json(HealthResponse {
-        status: "ok",
-        version: env!("CARGO_PKG_VERSION"),
-        fps: state.config.fps,
-        bitrate_kbps: state.config.bitrate_kbps,
-        max_bitrate_kbps: state.config.max_bitrate_kbps,
-    })
+async fn health_handler() -> Json<HealthResponse> {
+    Json(HealthResponse { status: "ok" })
 }
 
 async fn session_status_handler(
@@ -676,7 +670,9 @@ async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Respons
     }
 
     let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
-        Ok(ws) => ws,
+        Ok(ws) => ws
+            .max_message_size(MAX_WS_MESSAGE_BYTES)
+            .max_frame_size(MAX_WS_FRAME_BYTES),
         Err(rejection) => return rejection.into_response(),
     };
 
@@ -794,7 +790,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_endpoint_returns_defaults() {
+    async fn health_endpoint_returns_minimal_status() {
         let app = build_router(test_config());
         let resp = app
             .oneshot(
@@ -809,8 +805,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let text = String::from_utf8(body.to_vec()).unwrap();
-        assert!(text.contains(r#""bitrate_kbps":9000"#));
-        assert!(text.contains(r#""max_bitrate_kbps":17000"#));
+        assert_eq!(text, r#"{"status":"ok"}"#);
     }
 
     #[tokio::test]

@@ -88,7 +88,7 @@ export function LoginView({ totpRequired = false }: LoginViewProps) {
               Mirror
             </h1>
             <p className="text-sm text-[#444746]">
-              Apple Silicon macOS Remote Desktop
+              Remote Session
             </p>
           </div>
         </div>
@@ -181,7 +181,7 @@ export function LoginView({ totpRequired = false }: LoginViewProps) {
       </form>
 
       <p className="mt-5 text-xs text-[#5F6368]">
-        Direct WebCodecs &amp; WebGPU remote session
+        Encrypted remote session
       </p>
     </main>
   );
