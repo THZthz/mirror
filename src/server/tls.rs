@@ -101,7 +101,8 @@ pub fn ensure_persisted_self_signed_cert(
 
     let mut params = CertificateParams::new(sans.clone())?;
     let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, "Mirror Remote Desktop");
+    let common_name = sans.first().map(String::as_str).unwrap_or("localhost");
+    dn.push(DnType::CommonName, common_name);
     params.distinguished_name = dn;
 
     let key_pair = KeyPair::generate()?;
@@ -390,5 +391,29 @@ mod tests {
         let (s4, _) = listener.accept().await.unwrap();
         let (_p4, ()) = acceptor.accept(s4, ()).await.unwrap();
         drop(p2);
+    }
+
+    #[test]
+    fn generated_cert_uses_neutral_common_name() {
+        let dir = temp_dir("neutral-cn");
+        let sans = vec!["tunnel.example.com".to_owned(), "127.0.0.1".to_owned()];
+        let paths = ensure_persisted_self_signed_cert(&dir, &sans).unwrap();
+        let pem = fs::read_to_string(&paths.cert_path).unwrap();
+        let b64: String = pem
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
+        let der = data_encoding::BASE64.decode(b64.as_bytes()).unwrap();
+        assert!(
+            !der.windows(b"Mirror Remote Desktop".len())
+                .any(|w| w == b"Mirror Remote Desktop"),
+            "certificate DER should not contain application fingerprint"
+        );
+        assert!(
+            der.windows(b"tunnel.example.com".len())
+                .any(|w| w == b"tunnel.example.com"),
+            "certificate DER should contain primary SAN as CN"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
