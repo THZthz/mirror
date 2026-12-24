@@ -7,7 +7,9 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
-use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
+use tokio_tungstenite::tungstenite::{
+    Message as WsMessage, client::IntoClientRequest, protocol::frame::coding::CloseCode,
+};
 
 use mirror::clipboard::ClipboardProvider;
 use mirror::config::{ColorRange, Config, QualityPreset, ResolutionScale};
@@ -114,14 +116,6 @@ async fn end_to_end_synthetic_stream_input_and_session_preemption() {
     let mut saw_pong = false;
 
     ws1.send(WsMessage::Binary(
-        WireMessage::HeartbeatPing {
-            timestamp_ms: 42_424,
-        }
-        .encode(),
-    ))
-    .await
-    .unwrap();
-    ws1.send(WsMessage::Binary(
         WireMessage::SetQualityPreset(QualityPreset::Low).encode(),
     ))
     .await
@@ -133,9 +127,18 @@ async fn end_to_end_synthetic_stream_input_and_session_preemption() {
     .unwrap();
     ws1.send(WsMessage::Binary(
         WireMessage::InputEvent(InputEvent::Key {
-            code: "KeyM".into(),
+            code: "ShiftLeft".into(),
             pressed: true,
         })
+        .encode(),
+    ))
+    .await
+    .unwrap();
+    // Receiving this pong confirms the host processed the preceding input before takeover.
+    ws1.send(WsMessage::Binary(
+        WireMessage::HeartbeatPing {
+            timestamp_ms: 42_424,
+        }
         .encode(),
     ))
     .await
@@ -187,50 +190,62 @@ async fn end_to_end_synthetic_stream_input_and_session_preemption() {
     // Client 2 connects and preempts Client 1.
     let mut ws2 = connect_ws(addr, &cookie).await;
 
-    // Client 1 must be closed cleanly by preemption.
-    let closed_cleanly = timeout(Duration::from_secs(3), async {
-        while let Some(item) = ws1.next().await {
-            if matches!(item, Ok(WsMessage::Close(_)) | Err(_)) {
-                return true;
+    // The displaced viewer needs an explicit normal close to suppress automatic reconnect.
+    let close = timeout(Duration::from_secs(3), async {
+        loop {
+            let message = ws1.next().await.expect("expected a close frame").unwrap();
+            if let WsMessage::Close(frame) = message {
+                break frame.expect("preemption must include a close status");
             }
         }
-        true
     })
     .await
-    .unwrap_or(false);
-    assert!(closed_cleanly, "client 1 must be closed upon preemption");
+    .expect("timed out waiting for preemption");
+    assert_eq!(close.code, CloseCode::Normal);
+    assert!(!close.reason.is_empty());
 
     // Client 2 must receive a valid H.264 keyframe.
-    let mut ws2_keyframe = false;
-    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !ws2_keyframe {
-        let remaining = deadline2.saturating_duration_since(tokio::time::Instant::now());
-        assert!(!remaining.is_zero(), "timed out waiting for client 2 keyframe");
-        if let Some(Ok(WsMessage::Binary(data))) = timeout(remaining, ws2.next()).await.unwrap()
-            && let Ok(WireMessage::VideoFrame(pkt)) = WireMessage::decode(data)
-            && pkt.keyframe
-        {
-            ws2_keyframe = true;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let msg = ws2.next().await.expect("client 2 stream open").unwrap();
+            if let WsMessage::Binary(data) = msg
+                && let WireMessage::VideoFrame(pkt) = WireMessage::decode(data).unwrap()
+                && pkt.keyframe
+            {
+                break;
+            }
         }
-    }
+    })
+    .await
+    .expect("timed out waiting for client 2 keyframe");
+    assert_eq!(input_sink.session_ends(), 1);
+    assert_eq!(
+        input_sink.snapshot(),
+        [
+            InputEvent::MouseMove { x: 0.5, y: 0.25 },
+            InputEvent::Key {
+                code: "ShiftLeft".into(),
+                pressed: true,
+            },
+            InputEvent::ReleaseAllModifiers,
+        ],
+        "preemption must release held modifiers before client 2 takes control"
+    );
 
     let _ = ws2.close(None).await;
     let teardown_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while input_sink.session_ends() < 2
-        && tokio::time::Instant::now() < teardown_deadline
-    {
+    while input_sink.session_ends() < 2 && tokio::time::Instant::now() < teardown_deadline {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    let recorded = input_sink.snapshot();
-    assert!(recorded.contains(&InputEvent::MouseMove { x: 0.5, y: 0.25 }));
-    assert!(recorded.contains(&InputEvent::Key {
-        code: "KeyM".into(),
-        pressed: true,
-    }));
-    assert!(
-        recorded.contains(&InputEvent::ReleaseAllModifiers),
-        "preemption/disconnect must release held modifiers"
+    assert_eq!(
+        input_sink
+            .snapshot()
+            .iter()
+            .filter(|e| **e == InputEvent::ReleaseAllModifiers)
+            .count(),
+        2,
+        "both sessions must release their modifiers"
     );
     assert_eq!(
         input_sink.session_starts(),

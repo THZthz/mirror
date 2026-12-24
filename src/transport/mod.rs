@@ -4,11 +4,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use thiserror::Error;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::audio::{AudioEncoder, create_platform_opus_encoder};
@@ -55,12 +55,6 @@ const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(750);
 
 /// RFC 6455 limit for WebSocket Close frame reason text (125-byte payload minus 2-byte code).
 const MAX_WS_CLOSE_REASON_BYTES: usize = 123;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct WriterShutdown {
-    code: u16,
-    reason: Option<String>,
-}
 
 #[derive(Debug)]
 struct QueuedVideoFrame {
@@ -456,7 +450,7 @@ pub async fn run_wss_session(
         "stream_info",
     );
 
-    let (pipeline_failed_tx, mut pipeline_failed_rx) = watch::channel(None::<String>);
+    let (pipeline_failed_tx, mut pipeline_failed_rx) = oneshot::channel();
     let pipeline_stop = Arc::clone(&stop_flag);
     let pipeline_generation = Arc::clone(&stream_generation);
     let pipeline_ack_tracker = Arc::clone(&ack_tracker);
@@ -484,8 +478,7 @@ pub async fn run_wss_session(
         .expect("failed to spawn capture/encode thread");
 
     let (ws_sink, mut ws_stream) = socket.split();
-    let (writer_cancel_tx, writer_cancel_rx) = watch::channel(None::<WriterShutdown>);
-    let (writer_done_tx, mut writer_done_rx) = watch::channel(None::<(&'static str, Option<String>)>);
+    let (writer_cancel_tx, writer_cancel_rx) = oneshot::channel();
 
     let writer_generation = Arc::clone(&stream_generation);
     let mut writer_handle = tokio::spawn(run_ws_writer(
@@ -495,7 +488,6 @@ pub async fn run_wss_session(
         video_rx,
         ws_pong_rx,
         writer_cancel_rx,
-        writer_done_tx,
         writer_generation,
     ));
 
@@ -521,41 +513,52 @@ pub async fn run_wss_session(
     );
 
     let mut exit_detail: Option<String> = None;
-    let mut close_shutdown: Option<WriterShutdown> = None;
+    let mut close_frame = None;
     let reader_exit_reason = loop {
         tokio::select! {
             biased;
 
-            _ = cancel_rx.changed() => {
+            changed = cancel_rx.changed() => {
                 if *cancel_rx.borrow() {
-                    info!("WSS session cancelled (preempted or shutting down)");
+                    // A normal close tells the displaced viewer to stop reconnecting.
+                    close_frame = Some(CloseFrame {
+                        code: close_code::NORMAL,
+                        reason: "Another connection took over this session".into(),
+                    });
+                    break "preempted";
+                }
+                if changed.is_err() {
                     break "cancelled";
                 }
             }
 
-            _ = pipeline_failed_rx.changed() => {
-                if let Some(reason) = pipeline_failed_rx.borrow().clone() {
-                    let close_reason = crate::protocol::truncate_utf8_at_char_boundary(&reason, MAX_WS_CLOSE_REASON_BYTES).to_owned();
-                    warn!(reason = %close_reason, "WSS reader exiting because capture/encode pipeline failed");
-                    exit_detail = Some(close_reason.clone());
-                    close_shutdown = Some(WriterShutdown {
-                        code: 1011,
-                        reason: Some(close_reason),
-                    });
-                    break "pipeline_failed";
-                }
+            result = &mut writer_handle => {
+                let (reason, detail) =
+                    result.unwrap_or_else(|err| ("task_failed", Some(err.to_string())));
+                info!(
+                    writer_exit = reason,
+                    error = detail.as_deref().unwrap_or(""),
+                    "WSS reader exiting because writer task stopped"
+                );
+                exit_detail = detail;
+                break "writer_stopped";
             }
 
-            _ = writer_done_rx.changed() => {
-                if let Some((reason, detail)) = writer_done_rx.borrow().clone() {
-                    info!(
-                        writer_exit = reason,
-                        error = detail.as_deref().unwrap_or(""),
-                        "WSS reader exiting because writer task stopped"
-                    );
-                    exit_detail = detail;
-                    break "writer_stopped";
-                }
+            failure = &mut pipeline_failed_rx => {
+                let reason =
+                    failure.unwrap_or_else(|_| "Capture pipeline stopped unexpectedly".to_owned());
+                let close_reason = crate::protocol::truncate_utf8_at_char_boundary(
+                    &reason,
+                    MAX_WS_CLOSE_REASON_BYTES,
+                )
+                .to_owned();
+                warn!(reason = %close_reason, "WSS reader exiting because capture/encode pipeline failed");
+                exit_detail = Some(close_reason.clone());
+                close_frame = Some(CloseFrame {
+                    code: close_code::ERROR,
+                    reason: close_reason.into(),
+                });
+                break "pipeline_failed";
             }
 
             _ = ping_interval.tick() => {
@@ -649,12 +652,15 @@ pub async fn run_wss_session(
 
     debug!(reason = reader_exit_reason, "WSS reader task exiting");
 
-    let _ = writer_cancel_tx.send(Some(close_shutdown.unwrap_or(WriterShutdown {
-        code: 1000,
-        reason: None,
-    })));
-    let writer_finished = tokio::time::timeout(WRITER_SHUTDOWN_TIMEOUT, &mut writer_handle).await;
-    if writer_finished.is_err() {
+    let _ = writer_cancel_tx.send(close_frame);
+    stop_flag.store(true, Ordering::SeqCst);
+    let _ = input.inject(InputEvent::ReleaseAllModifiers);
+    // A completed writer may already have been joined in the reader loop.
+    if !writer_handle.is_finished()
+        && tokio::time::timeout(WRITER_SHUTDOWN_TIMEOUT, &mut writer_handle)
+            .await
+            .is_err()
+    {
         warn!(
             timeout_ms = WRITER_SHUTDOWN_TIMEOUT.as_millis() as u64,
             "WSS writer did not exit before shutdown timeout; aborting task"
@@ -662,8 +668,6 @@ pub async fn run_wss_session(
         writer_handle.abort();
     }
 
-    stop_flag.store(true, Ordering::SeqCst);
-    let _ = input.inject(InputEvent::ReleaseAllModifiers);
     let _ = tokio::task::spawn_blocking(move || {
         let _ = pipeline_handle.join();
     })
@@ -682,17 +686,15 @@ pub async fn run_wss_session(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_ws_writer(
     mut ws_sink: futures_util::stream::SplitSink<WebSocket, Message>,
     mut control_rx: mpsc::Receiver<WireMessage>,
     mut audio_rx: mpsc::Receiver<AudioFramePacket>,
     mut video_rx: mpsc::Receiver<QueuedVideoFrame>,
     mut ws_pong_rx: mpsc::Receiver<Bytes>,
-    mut cancel_rx: watch::Receiver<Option<WriterShutdown>>,
-    done_tx: watch::Sender<Option<(&'static str, Option<String>)>>,
+    mut cancel_rx: oneshot::Receiver<Option<CloseFrame>>,
     current_generation: Arc<AtomicU64>,
-) {
+) -> (&'static str, Option<String>) {
     let mut slow_send_log = ThrottledCounter::new(LOG_THROTTLE_INTERVAL);
     let mut stale_drop_log = ThrottledCounter::new(LOG_THROTTLE_INTERVAL);
     let mut budget = video_budget::VideoBudget::new();
@@ -703,23 +705,15 @@ async fn run_ws_writer(
         tokio::select! {
             biased;
 
-            _ = cancel_rx.changed() => {
-                let shutdown = cancel_rx.borrow().clone();
-                if let Some(shutdown) = shutdown {
-                    let close_msg = match shutdown.reason {
-                        Some(reason) => Message::Close(Some(CloseFrame {
-                            code: shutdown.code,
-                            reason: crate::protocol::truncate_utf8_at_char_boundary(&reason, MAX_WS_CLOSE_REASON_BYTES).to_owned().into(),
-                        })),
-                        None => Message::Close(None),
-                    };
+            shutdown = &mut cancel_rx => {
+                if let Ok(frame) = shutdown {
                     let _ = tokio::time::timeout(
                         Duration::from_millis(500),
-                        ws_sink.send(close_msg),
+                        ws_sink.send(Message::Close(frame)),
                     )
                     .await;
-                    break ("cancelled", None);
                 }
+                break ("cancelled", None);
             }
 
             Some(pong_data) = ws_pong_rx.recv() => {
@@ -781,8 +775,12 @@ async fn run_ws_writer(
         }
     };
 
-    debug!(reason = exit_reason, error = exit_error.as_deref().unwrap_or(""), "WSS writer task exiting");
-    let _ = done_tx.send(Some((exit_reason, exit_error)));
+    debug!(
+        reason = exit_reason,
+        error = exit_error.as_deref().unwrap_or(""),
+        "WSS writer task exiting"
+    );
+    (exit_reason, exit_error)
 }
 
 async fn send_ws_frame(
@@ -925,7 +923,7 @@ fn run_capture_encode_loop(
     control_tx: mpsc::Sender<WireMessage>,
     cmd_rx: std::sync::mpsc::Receiver<PipelineCommand>,
     stop_flag: Arc<AtomicBool>,
-    pipeline_failed_tx: watch::Sender<Option<String>>,
+    pipeline_failed_tx: oneshot::Sender<String>,
     stream_generation: Arc<AtomicU64>,
     ack_tracker: Arc<Mutex<RttAckTracker>>,
 ) {
@@ -1235,20 +1233,15 @@ fn run_capture_encode_loop(
                             input.set_display(geometry.display_id);
                         }
                         Err(rollback_err) => {
-                            let raw_reason = format!(
+                            let reason = format!(
                                 "encoder rebuild failed: {err}; rollback failed: {rollback_err}"
                             );
-                            let reason = crate::protocol::truncate_utf8_at_char_boundary(
-                                &raw_reason,
-                                MAX_WS_CLOSE_REASON_BYTES,
-                            )
-                            .to_owned();
                             warn!(
                                 encoder_error = %err,
                                 rollback_error = %rollback_err,
                                 "capture rollback failed after encoder rebuild error; stopping pipeline"
                             );
-                            let _ = pipeline_failed_tx.send(Some(reason));
+                            let _ = pipeline_failed_tx.send(reason);
                             break;
                         }
                     }
@@ -1329,14 +1322,8 @@ fn run_capture_encode_loop(
                 }
             }
             Err(err) => {
-                let raw_reason = format!("capture error: {err}");
-                let reason = crate::protocol::truncate_utf8_at_char_boundary(
-                    &raw_reason,
-                    MAX_WS_CLOSE_REASON_BYTES,
-                )
-                .to_owned();
                 warn!(error = %err, "capture source returned error; stopping pipeline");
-                let _ = pipeline_failed_tx.send(Some(reason));
+                let _ = pipeline_failed_tx.send(format!("capture error: {err}"));
                 break;
             }
         };
