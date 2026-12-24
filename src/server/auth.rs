@@ -171,6 +171,18 @@ impl AuthManager {
         self.totp.is_some()
     }
 
+    /// Fast-path check for whether `client_key` is currently locked out or at its rate-limit cap,
+    /// without reserving an in-flight slot or running password verification.
+    pub fn check_rate_limit(&self, client_key: &str) -> Option<u64> {
+        self.check_rate_limit_at(client_key, Instant::now())
+    }
+
+    fn check_rate_limit_at(&self, client_key: &str, now: Instant) -> Option<u64> {
+        let mut attempts = self.failed_attempts.lock().expect("rate limit lock");
+        let state = attempts.get_mut(client_key)?;
+        evaluate_rate_limit(client_key, state, now)
+    }
+
     pub fn verify_login(&self, client_key: &str, candidate: &str) -> LoginOutcome {
         self.verify_login_with_totp(client_key, candidate, None)
     }
@@ -198,52 +210,8 @@ impl AuthManager {
                 .entry(client_key.to_owned())
                 .or_insert_with(|| ClientAttemptState::new(now));
 
-            if state.in_flight == 0
-                && state.locked_until.is_none_or(|until| until <= now)
-                && now.saturating_duration_since(state.last_activity) >= STREAK_RESET_WINDOW
-            {
-                state.consecutive_failures = 0;
-                state.failures.clear();
-                state.locked_until = None;
-            }
-
-            prune_old(&mut state.failures, now);
-
-            if let Some(until) = state.locked_until {
-                if until > now {
-                    let retry_after = until.saturating_duration_since(now).as_secs().max(1);
-                    warn!(
-                        client = %client_key,
-                        retry_after_secs = retry_after,
-                        consecutive_failures = state.consecutive_failures,
-                        "login lockout active"
-                    );
-                    return LoginOutcome::RateLimited {
-                        retry_after_secs: retry_after,
-                    };
-                }
-                state.locked_until = None;
-            }
-
-            if state.failures.len().saturating_add(state.in_flight) >= RATE_LIMIT_MAX_FAILURES {
-                let retry_after = if let Some(oldest) = state.failures.front().copied() {
-                    RATE_LIMIT_WINDOW
-                        .saturating_sub(now.saturating_duration_since(oldest))
-                        .as_secs()
-                        .max(1)
-                } else {
-                    1
-                };
-                warn!(
-                    client = %client_key,
-                    retry_after_secs = retry_after,
-                    attempts = state.failures.len(),
-                    in_flight = state.in_flight,
-                    "login rate limit triggered"
-                );
-                return LoginOutcome::RateLimited {
-                    retry_after_secs: retry_after,
-                };
+            if let Some(retry_after_secs) = evaluate_rate_limit(client_key, state, now) {
+                return LoginOutcome::RateLimited { retry_after_secs };
             }
 
             state.in_flight += 1;
@@ -466,6 +434,58 @@ fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
             }
         }
     }
+    None
+}
+
+fn evaluate_rate_limit(
+    client_key: &str,
+    state: &mut ClientAttemptState,
+    now: Instant,
+) -> Option<u64> {
+    if state.in_flight == 0
+        && state.locked_until.is_none_or(|until| until <= now)
+        && now.saturating_duration_since(state.last_activity) >= STREAK_RESET_WINDOW
+    {
+        state.consecutive_failures = 0;
+        state.failures.clear();
+        state.locked_until = None;
+    }
+
+    prune_old(&mut state.failures, now);
+
+    if let Some(until) = state.locked_until {
+        if until > now {
+            let retry_after = until.saturating_duration_since(now).as_secs().max(1);
+            warn!(
+                client = %client_key,
+                retry_after_secs = retry_after,
+                consecutive_failures = state.consecutive_failures,
+                "login lockout active"
+            );
+            return Some(retry_after);
+        }
+        state.locked_until = None;
+    }
+
+    if state.failures.len().saturating_add(state.in_flight) >= RATE_LIMIT_MAX_FAILURES {
+        let retry_after = if let Some(oldest) = state.failures.front().copied() {
+            RATE_LIMIT_WINDOW
+                .saturating_sub(now.saturating_duration_since(oldest))
+                .as_secs()
+                .max(1)
+        } else {
+            1
+        };
+        warn!(
+            client = %client_key,
+            retry_after_secs = retry_after,
+            attempts = state.failures.len(),
+            in_flight = state.in_flight,
+            "login rate limit triggered"
+        );
+        return Some(retry_after);
+    }
+
     None
 }
 

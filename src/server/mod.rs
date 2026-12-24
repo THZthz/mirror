@@ -533,6 +533,20 @@ fn resolve_login_client_key(
     }
 }
 
+fn rate_limited_response(retry_after_secs: u64) -> Response {
+    let mut resp = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(ErrorResponse {
+            error: format!("too many failed attempts; retry in {retry_after_secs}s"),
+        }),
+    )
+        .into_response();
+    if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
+}
+
 async fn login_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -541,6 +555,10 @@ async fn login_handler(
 ) -> Response {
     let peer_ip = connect_info.map(|Extension(ci)| ci.0.ip());
     let client_key = resolve_login_client_key(&headers, peer_ip, state.config.trust_proxy);
+
+    if let Some(retry_after_secs) = state.auth.check_rate_limit(&client_key) {
+        return rate_limited_response(retry_after_secs);
+    }
 
     let Ok(_login_permit) = Arc::clone(&state.login_semaphore).try_acquire_owned() else {
         warn!(
@@ -614,19 +632,7 @@ async fn login_handler(
             }),
         )
             .into_response(),
-        LoginOutcome::RateLimited { retry_after_secs } => {
-            let mut resp = (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(ErrorResponse {
-                    error: format!("too many failed attempts; retry in {retry_after_secs}s"),
-                }),
-            )
-                .into_response();
-            if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
-                resp.headers_mut().insert(header::RETRY_AFTER, val);
-            }
-            resp
-        }
+        LoginOutcome::RateLimited { retry_after_secs } => rate_limited_response(retry_after_secs),
     }
 }
 
@@ -1237,6 +1243,49 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "1");
+    }
+
+    #[tokio::test]
+    async fn rate_limited_client_fails_fast_before_acquiring_login_semaphore() {
+        let state = AppState::new(test_config(), Arc::new(SyntheticSessionBackend::new(640, 360)));
+        for _ in 0..5 {
+            assert_eq!(
+                state.auth.verify_login("local", "wrong-password"),
+                LoginOutcome::InvalidPassword
+            );
+        }
+        // Saturate global login semaphore; the already-locked client should still hit
+        // the fast-path lockout response (Retry-After ~60s) rather than the semaphore's 1s cap.
+        let _held = state
+            .login_semaphore
+            .acquire_many(MAX_CONCURRENT_LOGINS as u32)
+            .await
+            .unwrap();
+        let app = Router::new()
+            .route("/api/login", post(login_handler))
+            .with_state(Arc::clone(&state));
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"test-password"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: u64 = resp
+            .headers()
+            .get(header::RETRY_AFTER)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(retry_after >= 50, "expected lockout Retry-After, got {retry_after}");
     }
 
     #[tokio::test]
