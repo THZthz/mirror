@@ -61,8 +61,11 @@ declare global {
   }
 }
 
-async function installVideoFrameLeakTracker(page: Page): Promise<void> {
+async function prepareSyntheticViewer(page: Page): Promise<void> {
   await page.addInitScript(() => {
+    // Switching tabs can trigger clipboard sync. Keep the machine clipboard out of traces.
+    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+
     const metrics = { decodedFrames: 0, closedFrames: 0 };
     window.__mirrorFrameMetrics = metrics;
 
@@ -180,11 +183,11 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
   test("logs in, decodes non-blank frames without VideoFrame leaks, and round-trips input", async ({
     page,
   }) => {
-    await installVideoFrameLeakTracker(page);
+    await prepareSyntheticViewer(page);
 
     // Rejects wrong password before accepting the real one.
     await login(page, "wrong-password");
-    await expect(page.getByRole("alert")).toContainText(/invalid password/i);
+    await expect(page.getByRole("alert")).toHaveText("invalid credentials");
 
     await page.getByLabel("Access Password").fill(E2E_PASSWORD);
     await page.getByRole("button", { name: "Connect" }).click();
@@ -287,10 +290,53 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     expect(finalMetrics.openFrames).toBe(0);
   });
 
+  test("keeps the stream in the newest tab until the user reconnects", async ({
+    page,
+    context,
+  }) => {
+    await prepareSyntheticViewer(page);
+    await login(page);
+    await expect
+      .poll(async () => (await readFrameLeakMetrics(page)).decodedFrames)
+      .toBeGreaterThan(0);
+    await ensureHudExpanded(page);
+    await page.getByRole("button", { name: "Settings" }).click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+
+    // Opening the same host in a new tab reuses the authenticated session cookie.
+    const second = await context.newPage();
+    await prepareSyntheticViewer(second);
+    await second.goto("/");
+
+    await expect(page.getByRole("alert")).toContainText(/another connection took over/i);
+    // Keep streaming through the first reconnect interval at the fixture's 30 fps.
+    await expect
+      .poll(async () => (await readFrameLeakMetrics(second)).decodedFrames)
+      .toBeGreaterThan(30);
+    await expect(second.locator("canvas")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Connect", exact: true })).toBeVisible();
+
+    // Sign in again without reloading the first tab. A stale dialog would pause input.
+    await page.bringToFront();
+    const firstSessionFrames = (await readFrameLeakMetrics(page)).decodedFrames;
+    await page.getByLabel("Access Password").fill(E2E_PASSWORD);
+    await page.getByRole("button", { name: "Connect", exact: true }).click();
+    await expect(second.getByRole("alert")).toContainText(/another connection took over/i);
+    await expect
+      .poll(async () => (await readFrameLeakMetrics(page)).decodedFrames)
+      .toBeGreaterThan(firstSessionFrames);
+    await expect(page.getByRole("dialog")).toBeHidden();
+    const priorEvents = (await fetchSyntheticTelemetry(page)).input_events.length;
+    await page.keyboard.press("KeyJ");
+    await expect
+      .poll(async () => (await fetchSyntheticTelemetry(page)).input_events.slice(priorEvents))
+      .toContainEqual({ type: "key", code: "KeyJ", pressed: true });
+  });
+
   test("applies resolution scaling, display switching, and cleans up modifiers on disconnect", async ({
     page,
   }) => {
-    await installVideoFrameLeakTracker(page);
+    await prepareSyntheticViewer(page);
     await login(page);
 
     const canvas = page.locator("canvas");
@@ -336,10 +382,13 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     const metricsBeforeDisconnect = await readFrameLeakMetrics(page);
     expect(metricsBeforeDisconnect.openFrames).toBe(0);
 
-    // Disconnect cleanly and verify login screen returns.
+    // Disconnecting must release fullscreen before the next session.
     await ensureHudExpanded(page);
+    await page.getByRole("button", { name: "Fullscreen", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Exit Fullscreen" })).toBeVisible();
     await page.getByRole("button", { name: "Disconnect" }).click();
     await expect(page.getByRole("button", { name: "Connect" })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement === null)).toBe(true);
   });
 
   test("falls back cleanly to Canvas2D when WebGPU is unavailable (--disable-gpu)", async ({
@@ -357,7 +406,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
         viewport: { width: 1280, height: 800 },
       });
       const page = await context.newPage();
-      await installVideoFrameLeakTracker(page);
+      await prepareSyntheticViewer(page);
       await login(page);
 
       await expect(page.locator("canvas")).toBeVisible();
@@ -399,7 +448,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
   test("persists image enhancement preferences, updates CAS without keyframe requests, and survives unrecoverable WebGPU device.lost without dropping WSS", async ({
     page,
   }) => {
-    await installVideoFrameLeakTracker(page);
+    await prepareSyntheticViewer(page);
     await page.addInitScript(() => {
       // Track WebSocket lifecycle and outbound KeyFrameRequest packets (type 0x03).
       const wsMetrics = { created: 0, closed: 0, keyframeRequests: 0 };

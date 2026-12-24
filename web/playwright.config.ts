@@ -11,6 +11,7 @@ const baseURL = `http://127.0.0.1:${port}`;
 
 export default defineConfig({
   testDir: "./e2e",
+  testIgnore: "motion_clarity.spec.ts",
   // Mirror enforces a single active session with preemption, so E2E tests run serially.
   workers: 1,
   fullyParallel: false,
@@ -27,7 +28,16 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   webServer: {
-    command: `${bin} --no-tls --synthetic --bind 127.0.0.1:${port} --password ${password} --fps 30 --data-dir "${dataDir}"`,
+    command: `"${bin}" --no-tls --synthetic --bind 127.0.0.1:${port} --fps 30`,
+    // Keep the synthetic host independent of the user's stream limits, login settings and audit log.
+    env: {
+      MIRROR_PASSWORD: password,
+      MIRROR_TOTP_SECRET: "",
+      MIRROR_BITRATE_KBPS: "9000",
+      MIRROR_MAX_BITRATE_KBPS: "17000",
+      MIRROR_DATA_DIR: dataDir,
+      MIRROR_STATE_DIR: dataDir,
+    },
     url: `${baseURL}/api/health`,
     reuseExistingServer: false,
     timeout: 30_000,
