@@ -36,6 +36,11 @@ export interface ClientStatsSnapshot {
   fps: number;
   bitrateKbps: number;
   targetBitrateKbps: number;
+  rxKbps: number;
+  txKbps: number;
+  audioBitrateKbps: number;
+  totalRxBytes: number;
+  totalTxBytes: number;
   rttMs: number;
   droppedFrames: number;
   width: number;
@@ -137,6 +142,11 @@ export class MirrorClient {
 
   private framesInWindow = 0;
   private bytesInWindow = 0;
+  private rxBytesInWindow = 0;
+  private txBytesInWindow = 0;
+  private audioBytesInWindow = 0;
+  private totalRxBytes = 0;
+  private totalTxBytes = 0;
   private droppedFrames = 0;
   private rttMs = 0;
   private width = 0;
@@ -622,6 +632,13 @@ export class MirrorClient {
     }
     this.ws = null;
     this.pendingStreamInfo = null;
+    this.framesInWindow = 0;
+    this.bytesInWindow = 0;
+    this.rxBytesInWindow = 0;
+    this.txBytesInWindow = 0;
+    this.audioBytesInWindow = 0;
+    this.totalRxBytes = 0;
+    this.totalTxBytes = 0;
     this.decoder.close();
     this.renderer.dispose();
     this.audioPlayer.close();
@@ -920,6 +937,8 @@ export class MirrorClient {
   }
 
   private handleBinaryMessage(buffer: ArrayBuffer): void {
+    this.rxBytesInWindow += buffer.byteLength;
+    this.totalRxBytes += buffer.byteLength;
     let msg;
     try {
       msg = decodeServerMessage(buffer);
@@ -995,6 +1014,7 @@ export class MirrorClient {
       }
 
       case "audio_frame": {
+        this.audioBytesInWindow += msg.packet.payload.byteLength;
         this.audioPlayer.decode(msg.packet);
         break;
       }
@@ -1110,6 +1130,8 @@ export class MirrorClient {
   private sendBinary(buf: ArrayBuffer): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(buf);
+      this.txBytesInWindow += buf.byteLength;
+      this.totalTxBytes += buf.byteLength;
     }
   }
 
@@ -1120,14 +1142,25 @@ export class MirrorClient {
       const elapsedSec = Math.max(0.001, (now - this.lastStatsAt) / 1000);
       const fps = Math.round(this.framesInWindow / elapsedSec);
       const bitrateKbps = Math.round((this.bytesInWindow * 8) / elapsedSec / 1000);
+      const rxKbps = Math.round((this.rxBytesInWindow * 8) / elapsedSec / 1000);
+      const txKbps = Math.round((this.txBytesInWindow * 8) / elapsedSec / 1000);
+      const audioBitrateKbps = Math.round((this.audioBytesInWindow * 8) / elapsedSec / 1000);
       this.framesInWindow = 0;
       this.bytesInWindow = 0;
+      this.rxBytesInWindow = 0;
+      this.txBytesInWindow = 0;
+      this.audioBytesInWindow = 0;
       this.lastStatsAt = now;
 
       this.options.onStats?.({
         fps,
         bitrateKbps,
         targetBitrateKbps: this.targetBitrateKbps,
+        rxKbps,
+        txKbps,
+        audioBitrateKbps,
+        totalRxBytes: this.totalRxBytes,
+        totalTxBytes: this.totalTxBytes,
         rttMs: this.rttMs,
         droppedFrames: this.droppedFrames,
         width: this.width,

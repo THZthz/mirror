@@ -86,10 +86,28 @@ export function saveImageEnhancementPreferences(prefs: ImageEnhancementPreferenc
   }
 }
 
+export const MAX_TRAFFIC_SAMPLES = 120;
+
+export interface TrafficSample {
+  timestampMs: number;
+  rxKbps: number;
+  txKbps: number;
+  videoBitrateKbps: number;
+  audioBitrateKbps: number;
+  targetBitrateKbps: number;
+  rttMs: number;
+  fps: number;
+}
+
 export interface StreamStats {
   fps: number;
   bitrateKbps: number;
   targetBitrateKbps: number;
+  rxKbps: number;
+  txKbps: number;
+  audioBitrateKbps: number;
+  totalRxBytes: number;
+  totalTxBytes: number;
   rttMs: number;
   droppedFrames: number;
   width: number;
@@ -128,6 +146,8 @@ interface MirrorState {
   remoteClipboard: RemoteClipboardItem | null;
   capabilities: ProbedCapabilities;
   stats: StreamStats;
+  trafficHistory: TrafficSample[];
+  trafficBytesOffset: { rx: number; tx: number };
   setStatus: (status: ConnectionStatus) => void;
   setLastError: (error: string | null) => void;
   setQualityPreset: (preset: QualityPreset) => void;
@@ -145,6 +165,9 @@ interface MirrorState {
   setRemoteClipboard: (item: RemoteClipboardItem | null) => void;
   setCapabilities: (caps: ProbedCapabilities) => void;
   updateStats: (stats: Partial<StreamStats>) => void;
+  recordStatsSnapshot: (stats: Partial<StreamStats>, timestampMs?: number) => void;
+  resetTrafficHistory: () => void;
+  clearTrafficHistory: () => void;
 }
 
 const initialImagePrefs = loadImageEnhancementPreferences();
@@ -176,6 +199,11 @@ export const useMirrorStore = create<MirrorState>((set) => ({
     fps: 0,
     bitrateKbps: 9000,
     targetBitrateKbps: 9000,
+    rxKbps: 0,
+    txKbps: 0,
+    audioBitrateKbps: 0,
+    totalRxBytes: 0,
+    totalTxBytes: 0,
     rttMs: 0,
     droppedFrames: 0,
     width: 0,
@@ -183,6 +211,8 @@ export const useMirrorStore = create<MirrorState>((set) => ({
     codec: "avc1.640033",
     videoCodec: "h264",
   },
+  trafficHistory: [],
+  trafficBytesOffset: { rx: 0, tx: 0 },
   setStatus: (status) => set({ status }),
   setLastError: (lastError) => set({ lastError }),
   setQualityPreset: (qualityPreset) => set({ qualityPreset, qualityPresetOverridden: true }),
@@ -227,6 +257,49 @@ export const useMirrorStore = create<MirrorState>((set) => ({
   setRemoteClipboard: (remoteClipboard) => set({ remoteClipboard }),
   setCapabilities: (capabilities) => set({ capabilities }),
   updateStats: (partial) => set((state) => ({ stats: { ...state.stats, ...partial } })),
+  recordStatsSnapshot: (partial, timestampMs) =>
+    set((state) => {
+      const nextStats: StreamStats = { ...state.stats, ...partial };
+      const sample: TrafficSample = {
+        timestampMs: timestampMs ?? Date.now(),
+        rxKbps: nextStats.rxKbps,
+        txKbps: nextStats.txKbps,
+        videoBitrateKbps: nextStats.bitrateKbps,
+        audioBitrateKbps: nextStats.audioBitrateKbps,
+        targetBitrateKbps: nextStats.targetBitrateKbps,
+        rttMs: nextStats.rttMs,
+        fps: nextStats.fps,
+      };
+      const nextHistory =
+        state.trafficHistory.length >= MAX_TRAFFIC_SAMPLES
+          ? [...state.trafficHistory.slice(state.trafficHistory.length - MAX_TRAFFIC_SAMPLES + 1), sample]
+          : [...state.trafficHistory, sample];
+      return {
+        stats: nextStats,
+        trafficHistory: nextHistory,
+      };
+    }),
+  resetTrafficHistory: () =>
+    set((state) => ({
+      trafficHistory: [],
+      trafficBytesOffset: {
+        rx: state.stats.totalRxBytes,
+        tx: state.stats.totalTxBytes,
+      },
+    })),
+  clearTrafficHistory: () =>
+    set((state) => ({
+      trafficHistory: [],
+      trafficBytesOffset: { rx: 0, tx: 0 },
+      stats: {
+        ...state.stats,
+        rxKbps: 0,
+        txKbps: 0,
+        audioBitrateKbps: 0,
+        totalRxBytes: 0,
+        totalTxBytes: 0,
+      },
+    })),
 }));
 
 export interface ReconnectSyncPreferences {

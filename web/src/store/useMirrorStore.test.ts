@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RenderDiagnostics } from "../engine";
 import {
   IMAGE_ENHANCEMENT_STORAGE_KEY,
+  MAX_TRAFFIC_SAMPLES,
   loadImageEnhancementPreferences,
   normalizeCasSharpness,
   saveImageEnhancementPreferences,
@@ -196,5 +197,63 @@ describe("useMirrorStore image enhancement persistence & diagnostics", () => {
     } finally {
       unsub();
     }
+  });
+});
+
+describe("useMirrorStore traffic history", () => {
+  afterEach(() => {
+    useMirrorStore.getState().clearTrafficHistory();
+  });
+
+  it("records traffic samples and caps rolling window at MAX_TRAFFIC_SAMPLES", () => {
+    const store = useMirrorStore.getState();
+    for (let i = 0; i < MAX_TRAFFIC_SAMPLES + 15; i += 1) {
+      store.recordStatsSnapshot(
+        {
+          rxKbps: 1000 + i * 10,
+          txKbps: 15 + i,
+          bitrateKbps: 950 + i * 10,
+          audioBitrateKbps: 64,
+          targetBitrateKbps: 9000,
+          totalRxBytes: (i + 1) * 100_000,
+          totalTxBytes: (i + 1) * 1_000,
+          rttMs: 12,
+          fps: 60,
+        },
+        10_000 + i * 500,
+      );
+    }
+
+    const state = useMirrorStore.getState();
+    expect(state.trafficHistory).toHaveLength(MAX_TRAFFIC_SAMPLES);
+    expect(state.trafficHistory[0].rxKbps).toBe(1000 + 15 * 10);
+    expect(state.trafficHistory[state.trafficHistory.length - 1].rxKbps).toBe(
+      1000 + (MAX_TRAFFIC_SAMPLES + 14) * 10,
+    );
+  });
+
+  it("resets history with byte offset mid-session and clears fully on disconnect", () => {
+    const store = useMirrorStore.getState();
+    store.recordStatsSnapshot(
+      {
+        rxKbps: 4200,
+        txKbps: 32,
+        totalRxBytes: 5_000_000,
+        totalTxBytes: 42_000,
+      },
+      20_000,
+    );
+
+    store.resetTrafficHistory();
+    let state = useMirrorStore.getState();
+    expect(state.trafficHistory).toEqual([]);
+    expect(state.trafficBytesOffset).toEqual({ rx: 5_000_000, tx: 42_000 });
+
+    store.clearTrafficHistory();
+    state = useMirrorStore.getState();
+    expect(state.trafficHistory).toEqual([]);
+    expect(state.trafficBytesOffset).toEqual({ rx: 0, tx: 0 });
+    expect(state.stats.totalRxBytes).toBe(0);
+    expect(state.stats.totalTxBytes).toBe(0);
   });
 });

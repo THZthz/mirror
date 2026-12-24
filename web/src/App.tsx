@@ -32,6 +32,8 @@ export function App() {
   const setCapabilities = useMirrorStore((s) => s.setCapabilities);
   const setRenderDiagnostics = useMirrorStore((s) => s.setRenderDiagnostics);
   const updateStats = useMirrorStore((s) => s.updateStats);
+  const recordStatsSnapshot = useMirrorStore((s) => s.recordStatsSnapshot);
+  const clearTrafficHistory = useMirrorStore((s) => s.clearTrafficHistory);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const clientRef = useRef<MirrorClient | null>(null);
@@ -117,6 +119,7 @@ export function App() {
       onDisconnected: (reason) => {
         setAudioEnabled(false);
         setRenderDiagnostics(null);
+        clearTrafficHistory();
         setLastError(`Session ended: ${reason}`);
         setStatus("disconnected");
       },
@@ -152,7 +155,7 @@ export function App() {
         setRemoteClipboard({ kind: "image", imageId: info.imageId, byteLen: info.byteLen });
       },
       onStats: (stats) => {
-        updateStats(stats);
+        recordStatsSnapshot(stats);
       },
     });
     clientRef.current = client;
@@ -180,6 +183,8 @@ export function App() {
     setRenderDiagnostics,
     setStatus,
     updateStats,
+    recordStatsSnapshot,
+    clearTrafficHistory,
   ]);
 
   // Swap <canvas> in place when WebGPU requires a fresh Canvas2D element without disconnecting WSS.
@@ -199,10 +204,11 @@ export function App() {
     clientRef.current = null;
     setAudioEnabled(false);
     setRenderDiagnostics(null);
+    clearTrafficHistory();
     void fetch("/api/logout", { method: "POST", credentials: "same-origin" });
     setLastError(null);
     setStatus("disconnected");
-  }, [setAudioEnabled, setLastError, setRenderDiagnostics, setStatus]);
+  }, [clearTrafficHistory, setAudioEnabled, setLastError, setRenderDiagnostics, setStatus]);
 
   const handlePresetSelect = useCallback((preset: QualityPreset) => {
     clientRef.current?.setQualityPreset(preset);
