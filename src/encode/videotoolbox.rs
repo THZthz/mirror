@@ -22,7 +22,7 @@ use objc2_core_video::{
     kCVPixelFormatType_32BGRA,
 };
 use objc2_video_toolbox::{
-    VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty,
+    VTCompressionSession, VTEncodeInfoFlags, VTSessionCopyProperty, VTSessionSetProperty,
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
     kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_DataRateLimits,
     kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_H264EntropyMode,
@@ -276,11 +276,34 @@ impl VideoToolboxEncoder {
         let limits = CFArray::from_objects(&[&*limit_bytes, &*limit_seconds]);
 
         unsafe {
-            self.set_property(kVTCompressionPropertyKey_AverageBitRate, &avg_num)?;
-            // DataRateLimits may be advisory or unsupported on some virtualized software encoders.
+            // Request the peak first; keep streaming with the independent writer ceiling if unsupported.
+            // VideoToolbox can still exceed a sliding one-second network budget (e.g. IDRs).
             if let Err(err) = self.set_property(kVTCompressionPropertyKey_DataRateLimits, &limits) {
-                debug!(?err, "DataRateLimits not supported by active encoder");
+                warn!(?err, "encoder did not accept DataRateLimits; writer budget remains active");
+            } else {
+                let mut raw: *mut CFType = std::ptr::null_mut();
+                let status = VTSessionCopyProperty(
+                    &self.session,
+                    kVTCompressionPropertyKey_DataRateLimits,
+                    None,
+                    (&mut raw as *mut *mut CFType).cast(),
+                );
+                if status == 0 && !raw.is_null() {
+                    let applied = CFRetained::from_raw(NonNull::new_unchecked(raw));
+                    debug!(
+                        ?applied,
+                        requested_kbps = max_kbps,
+                        "DataRateLimits readback"
+                    );
+                } else {
+                    debug!(
+                        status,
+                        requested_kbps = max_kbps,
+                        "DataRateLimits readback unavailable"
+                    );
+                }
             }
+            self.set_property(kVTCompressionPropertyKey_AverageBitRate, &avg_num)?;
         }
         Ok(())
     }
@@ -379,9 +402,10 @@ impl VideoEncoder for VideoToolboxEncoder {
     }
 
     fn update_bitrate(&mut self, avg_kbps: u32, max_kbps: u32) -> Result<(), EncodeError> {
+        self.apply_bitrate(avg_kbps, max_kbps)?;
         self.config.bitrate_kbps = avg_kbps;
         self.config.max_bitrate_kbps = max_kbps;
-        self.apply_bitrate(avg_kbps, max_kbps)
+        Ok(())
     }
 
     fn codec(&self) -> VideoCodec {
@@ -791,9 +815,8 @@ pub(crate) fn parse_hevc_sps_codec_string(sps_nalu: &[u8]) -> Option<String> {
     };
     let tier_char = if tier_flag == 1 { 'H' } else { 'L' };
 
-    let mut codec = format!(
-        "hvc1.{space_prefix}{profile_idc}.{compat_flags:X}.{tier_char}{level_idc}"
-    );
+    let mut codec =
+        format!("hvc1.{space_prefix}{profile_idc}.{compat_flags:X}.{tier_char}{level_idc}");
 
     let last_nonzero = constraints.iter().rposition(|&b| b != 0);
     if let Some(end) = last_nonzero {
@@ -868,8 +891,14 @@ mod tests {
 
         let first = &all_frames[0];
         assert!(first.keyframe, "first frame must be an IDR keyframe");
-        assert!(has_h264_nalu_type(&first.data, 7), "keyframe must contain SPS");
-        assert!(has_h264_nalu_type(&first.data, 8), "keyframe must contain PPS");
+        assert!(
+            has_h264_nalu_type(&first.data, 7),
+            "keyframe must contain SPS"
+        );
+        assert!(
+            has_h264_nalu_type(&first.data, 8),
+            "keyframe must contain PPS"
+        );
         assert!(
             has_h264_nalu_type(&first.data, 5),
             "keyframe must contain IDR slice"
@@ -909,9 +938,18 @@ mod tests {
         assert!(all_frames.len() >= 4);
         let first = &all_frames[0];
         assert!(first.keyframe);
-        assert!(has_hevc_nalu_type(&first.data, 32), "HEVC keyframe must contain VPS");
-        assert!(has_hevc_nalu_type(&first.data, 33), "HEVC keyframe must contain SPS");
-        assert!(has_hevc_nalu_type(&first.data, 34), "HEVC keyframe must contain PPS");
+        assert!(
+            has_hevc_nalu_type(&first.data, 32),
+            "HEVC keyframe must contain VPS"
+        );
+        assert!(
+            has_hevc_nalu_type(&first.data, 33),
+            "HEVC keyframe must contain SPS"
+        );
+        assert!(
+            has_hevc_nalu_type(&first.data, 34),
+            "HEVC keyframe must contain PPS"
+        );
         let codec = encoder.codec_string();
         assert!(
             codec.starts_with("hvc1."),

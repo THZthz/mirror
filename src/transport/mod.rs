@@ -25,6 +25,7 @@ use crate::protocol::{
 };
 
 pub mod abr;
+mod video_budget;
 
 use abr::{AdaptiveBitrateController, IdrRecoveryLimiter, RttAckTracker};
 
@@ -694,6 +695,9 @@ async fn run_ws_writer(
 ) {
     let mut slow_send_log = ThrottledCounter::new(LOG_THROTTLE_INTERVAL);
     let mut stale_drop_log = ThrottledCounter::new(LOG_THROTTLE_INTERVAL);
+    let mut budget = video_budget::VideoBudget::new();
+    let mut pending_video: Option<QueuedVideoFrame> = None;
+    let mut video_ready_at = Instant::now();
 
     let (exit_reason, exit_error) = loop {
         tokio::select! {
@@ -736,7 +740,7 @@ async fn run_ws_writer(
                 }
             }
 
-            Some(queued) = video_rx.recv() => {
+            Some(queued) = video_rx.recv(), if pending_video.is_none() => {
                 let active_gen = current_generation.load(Ordering::Acquire);
                 if queued.is_stale(active_gen) {
                     if let Some(suppressed) = stale_drop_log.should_emit(Instant::now()) {
@@ -750,7 +754,23 @@ async fn run_ws_writer(
                     }
                     continue;
                 }
-                if let Err(err) = send_ws_frame(&mut ws_sink, Message::Binary(queued.packet.encode()), "video", &mut slow_send_log).await {
+                let size = queued.packet.payload.len() + crate::protocol::VIDEO_FRAME_HEADER_LEN;
+                let Some(ready) = budget.ready_at(size, Instant::now()) else {
+                    warn!(size, seq = queued.packet.seq, "video message exceeds one-second payload budget; closing stream");
+                    break ("video_frame_too_large", None);
+                };
+                video_ready_at = ready;
+                pending_video = Some(queued);
+            }
+
+            _ = tokio::time::sleep_until(video_ready_at.into()), if pending_video.is_some() => {
+                let queued = pending_video.take().expect("pending video");
+                if queued.is_stale(current_generation.load(Ordering::Acquire)) {
+                    continue;
+                }
+                let bytes = queued.packet.encode();
+                budget.record(bytes.len(), Instant::now());
+                if let Err(err) = send_ws_frame(&mut ws_sink, Message::Binary(bytes), "video", &mut slow_send_log).await {
                     break ("send_error", Some(err));
                 }
             }
@@ -1271,7 +1291,7 @@ fn run_capture_encode_loop(
             let drained = queue_has_space
                 && ack_tracker
                     .lock()
-                    .map(|t| t.is_drained(next_seq))
+                    .map(|t| t.is_drained(next_seq, abr.current_bitrates().1))
                     .unwrap_or(true);
             if congestion.check_drain_complete(queue_has_space, drained, now) {
                 if let Ok(mut guard) = ack_tracker.lock() {
@@ -1359,12 +1379,12 @@ fn run_capture_encode_loop(
                 .lock()
                 .map(|t| {
                     (
-                        t.is_congested(next_seq, params.fps),
+                        t.is_congested(next_seq, params.fps, now, abr.current_bitrates().1),
                         t.has_ack(),
-                        t.diagnostic(next_seq, params.fps),
+                        (t.diagnostic(next_seq, params.fps), t.pending_bytes(), t.oldest_pending_age(now)),
                     )
                 })
-                .unwrap_or((false, false, (0, 0, 0, 0)));
+                .unwrap_or_default();
             let congested = queue_full || inflight_congested;
 
             match congestion.evaluate_at(frame.keyframe, congested, now) {
@@ -1374,6 +1394,7 @@ fn run_capture_encode_loop(
                     }
                     let seq = next_seq;
                     next_seq = next_seq.wrapping_add(1).max(1);
+                    let encoded_bytes = frame.data.len();
                     let pkt = VideoFramePacket {
                         seq,
                         timestamp_us: frame.timestamp_us,
@@ -1387,7 +1408,7 @@ fn run_capture_encode_loop(
                     }) {
                         Ok(()) => {
                             if let Ok(mut guard) = ack_tracker.lock() {
-                                guard.record_sent(seq, now);
+                                guard.record_sent(seq, now, encoded_bytes);
                             }
                             if !congested
                                 && has_ack
@@ -1463,16 +1484,18 @@ fn apply_congestion_backoff(
     fps: u32,
     control_tx: &mpsc::Sender<WireMessage>,
     queue_full: bool,
-    diag: (u32, u32, u64, u64),
+    diag: ((u32, u32, u64, u64), usize, Duration),
 ) {
     if let Some((next_avg, next_max)) = abr.on_congestion(now)
         && encoder.update_bitrate(next_avg, next_max).is_ok()
     {
-        let (inflight, max_inflight, baseline_ms, queueing_ms) = diag;
+        let ((inflight, max_inflight, baseline_ms, queueing_ms), pending_bytes, oldest_pending_age) = diag;
         info!(
             next_avg,
             next_max,
             queue_full,
+            pending_bytes,
+            oldest_pending_ms = oldest_pending_age.as_millis() as u64,
             inflight,
             max_inflight,
             baseline_ms,

@@ -99,8 +99,8 @@ impl AdaptiveBitrateController {
         {
             return None;
         }
-        let next_avg = ((u64::from(self.current_avg_kbps) * DECREASE_FACTOR_NUM)
-            / DECREASE_FACTOR_DEN) as u32;
+        let next_avg =
+            ((u64::from(self.current_avg_kbps) * DECREASE_FACTOR_NUM) / DECREASE_FACTOR_DEN) as u32;
         let clamped_avg = next_avg.max(self.min_avg_kbps);
         if clamped_avg == self.current_avg_kbps {
             return None;
@@ -147,11 +147,11 @@ impl AdaptiveBitrateController {
     }
 }
 
-/// Tracks per-frame ACK RTT and sliding-window baseline RTT so congestion detection accounts
-/// for normal WAN/tunnel propagation delay (BDP) instead of mistaking RTT for packet congestion.
+/// Enqueue-to-render ACK delay includes writing, network, browser decode and paint.
+/// Excess delay alone does not establish that queued video is accumulating.
 #[derive(Debug, Default)]
 pub struct RttAckTracker {
-    sent_frames: VecDeque<(u32, Instant)>,
+    sent_frames: VecDeque<(u32, Instant, usize)>,
     rtt_samples: VecDeque<(Instant, Duration)>,
     latest_rtt: Option<Duration>,
     consecutive_bloat_acks: u8,
@@ -176,14 +176,14 @@ impl RttAckTracker {
         self.has_ack = false;
     }
 
-    pub fn record_sent(&mut self, seq: u32, now: Instant) {
+    pub fn record_sent(&mut self, seq: u32, now: Instant, bytes: usize) {
         if self.first_sent_seq.is_none() {
             self.first_sent_seq = Some(seq);
         }
         if self.sent_frames.len() >= MAX_TRACKED_INFLIGHT {
             self.sent_frames.pop_front();
         }
-        self.sent_frames.push_back((seq, now));
+        self.sent_frames.push_back((seq, now, bytes));
     }
 
     pub fn record_ack(&mut self, seq: u32, now: Instant) {
@@ -194,7 +194,7 @@ impl RttAckTracker {
         self.has_ack = true;
 
         let mut matched_sent_at = None;
-        while let Some(&(front_seq, sent_at)) = self.sent_frames.front() {
+        while let Some(&(front_seq, sent_at, _)) = self.sent_frames.front() {
             if front_seq <= seq {
                 self.sent_frames.pop_front();
                 if front_seq == seq {
@@ -281,7 +281,9 @@ impl RttAckTracker {
     /// Returns the number of unacknowledged frames currently in flight.
     pub fn inflight_frames(&self, next_seq: u32) -> u32 {
         if self.has_ack {
-            next_seq.saturating_sub(1).saturating_sub(self.last_acked_seq)
+            next_seq
+                .saturating_sub(1)
+                .saturating_sub(self.last_acked_seq)
         } else if let Some(first) = self.first_sent_seq {
             next_seq.saturating_sub(first)
         } else {
@@ -291,11 +293,12 @@ impl RttAckTracker {
 
     /// Returns true once in-flight unacknowledged frames have drained low enough to safely
     /// transmit a recovery IDR keyframe without compounding TCP bufferbloat.
-    pub fn is_drained(&self, next_seq: u32) -> bool {
+    pub fn is_drained(&self, next_seq: u32, peak_kbps: u32) -> bool {
         if !self.has_ack {
             return self.first_sent_seq.is_none();
         }
         self.inflight_frames(next_seq) <= DRAINED_INFLIGHT_THRESHOLD
+            && !self.exceeds_baseline_bytes(peak_kbps)
     }
 
     /// Returns `(inflight, max_inflight, baseline_rtt_ms, queueing_delay_ms)` for diagnostics.
@@ -306,21 +309,63 @@ impl RttAckTracker {
         } else {
             PRE_ACK_MAX_INFLIGHT
         };
-        let baseline_ms = self.baseline_rtt().map(|d| d.as_millis() as u64).unwrap_or(0);
+        let baseline_ms = self
+            .baseline_rtt()
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         let queueing_ms = self.queueing_delay().as_millis() as u64;
         (inflight, max_inflight, baseline_ms, queueing_ms)
     }
 
-    /// Returns true if unacknowledged frames exceed the BDP-adjusted budget (or pre-ACK startup
-    /// cap) or queuing delay has grown well past the baseline RTT (bufferbloat).
-    pub fn is_congested(&self, next_seq: u32, fps: u32) -> bool {
+    fn exceeds_baseline_bytes(&self, peak_kbps: u32) -> bool {
+        let baseline = self
+            .baseline_rtt()
+            .unwrap_or_default()
+            .max(Duration::from_millis(20));
+        self.pending_bytes() as u128 > u128::from(peak_kbps) * baseline.as_millis() / 8
+    }
+
+    pub fn pending_bytes(&self) -> usize {
+        self.sent_frames.iter().map(|(_, _, bytes)| bytes).sum()
+    }
+
+    pub fn oldest_pending_age(&self, now: Instant) -> Duration {
+        self.sent_frames
+            .front()
+            .map_or(Duration::ZERO, |(_, at, _)| {
+                now.saturating_duration_since(*at)
+            })
+    }
+
+    /// Enforce the frame window even without timely feedback. Below the window, require
+    /// repeated recent late ACKs AND live work that is itself overdue. A late paint can
+    /// arrive after a burst has already drained; cutting rate then cannot empty the pipe.
+    pub fn is_congested(&self, next_seq: u32, fps: u32, now: Instant, peak_kbps: u32) -> bool {
         if !self.has_ack {
             return self.inflight_frames(next_seq) >= PRE_ACK_MAX_INFLIGHT;
         }
         let inflight = self.inflight_frames(next_seq);
         let exceeds_window = inflight > self.max_inflight_frames(fps);
-        let bloated_queue = self.consecutive_bloat_acks >= BLOAT_CONFIRM_SAMPLES;
-        exceeds_window || bloated_queue
+        if exceeds_window {
+            return true;
+        }
+        if self.consecutive_bloat_acks < BLOAT_CONFIRM_SAMPLES {
+            return false;
+        }
+        let Some(&(last_ack, _)) = self.rtt_samples.back() else {
+            return false;
+        };
+        let baseline = self.baseline_rtt().unwrap_or_default();
+        let fresh_for = baseline.clamp(Duration::from_millis(250), Duration::from_secs(1));
+        if now.saturating_duration_since(last_ack) > fresh_for
+            || self.oldest_pending_age(now) <= baseline + QUEUEING_BLOAT_THRESHOLD / 2
+        {
+            return false;
+        }
+        // A few ordinary frames are normal, but even one unusually large, overdue IDR
+        // can carry more bytes than a full baseline delivery window.
+
+        inflight > DRAINED_INFLIGHT_THRESHOLD || self.exceeds_baseline_bytes(peak_kbps)
     }
 }
 
@@ -394,7 +439,10 @@ mod tests {
         // Drop once, wait for stable window, then recover back to target.
         let t_drop = start + Duration::from_secs(10);
         let _ = abr.on_congestion(t_drop);
-        assert!(abr.on_healthy_tick(t_drop + Duration::from_secs(1)).is_none());
+        assert!(
+            abr.on_healthy_tick(t_drop + Duration::from_secs(1))
+                .is_none()
+        );
         let mut t = t_drop + Duration::from_secs(4);
         for _ in 0..8 {
             let _ = abr.on_healthy_tick(t);
@@ -409,51 +457,103 @@ mod tests {
         let mut tracker = RttAckTracker::new();
 
         // Simulate steady 100 ms SakuraFrp tunnel RTT at 60 fps.
-        tracker.record_sent(1, t0);
+        tracker.record_sent(1, t0, 1200);
         tracker.record_ack(1, t0 + Duration::from_millis(100));
         assert_eq!(tracker.baseline_rtt(), Some(Duration::from_millis(100)));
         // BDP at 100 ms * 60 fps = 6 frames + 8 headroom = 14 frames allowed.
         assert_eq!(tracker.max_inflight_frames(60), 14);
         // 12 frames in flight is normal over a 100 ms tunnel (not congested).
-        assert!(!tracker.is_congested(14, 60));
+        assert!(!tracker.is_congested(14, 60, t0 + Duration::from_millis(540), 20_000));
         // 16 frames in flight exceeds the BDP window.
-        assert!(tracker.is_congested(18, 60));
+        assert!(tracker.is_congested(18, 60, t0 + Duration::from_millis(540), 20_000));
 
         // Sustained queueing bloat (two consecutive ACKs > 180 ms above baseline) triggers congestion.
-        tracker.record_sent(12, t0 + Duration::from_millis(200));
+        tracker.record_sent(12, t0 + Duration::from_millis(200), 1200);
+
+        assert!(!tracker.is_congested(13, 60, t0 + Duration::from_millis(540), 20_000));
+        tracker.record_sent(13, t0 + Duration::from_millis(216), 1200);
+
+        let now = t0 + Duration::from_millis(540);
+
+        for seq in 14..=16 {
+            tracker.record_sent(seq, t0 + Duration::from_millis(300), 1200);
+        }
         tracker.record_ack(12, t0 + Duration::from_millis(520));
-        assert!(!tracker.is_congested(13, 60));
-        tracker.record_sent(13, t0 + Duration::from_millis(216));
-        tracker.record_ack(13, t0 + Duration::from_millis(540));
-        assert!(tracker.is_congested(14, 60));
+        tracker.record_ack(13, now);
+        assert!(tracker.is_congested(17, 60, now, 20_000)); // Three other frames still overdue.
+        assert!(!tracker.is_congested(17, 60, now + Duration::from_secs(1), 20_000)); // Stale ACK.
+        tracker.record_ack(16, now);
 
         // Once in-flight frames drain and stale peak RTT is cleared, stream can resume cleanly.
-        assert!(tracker.is_drained(14));
+        assert!(tracker.is_drained(17, 20_000));
         tracker.clear_queueing_sample();
-        assert!(!tracker.is_congested(14, 60));
+        assert!(!tracker.is_congested(14, 60, t0 + Duration::from_millis(540), 20_000));
 
         // Reset ignores stale pre-reconfigure ACKs and enforces pre-ACK startup burst cap.
         tracker.reset(20);
         tracker.record_ack(15, t0 + Duration::from_millis(600));
-        assert!(!tracker.is_congested(25, 60));
+        assert!(!tracker.is_congested(25, 60, t0 + Duration::from_millis(540), 20_000));
 
         // Sending 18 frames before the first ACK arrives trips the pre-ACK cap so slow links
         // cannot be flooded on connect while still allowing normal WAN RTT startup.
         for seq in 20..38 {
-            tracker.record_sent(seq, t0 + Duration::from_millis(700));
+            tracker.record_sent(seq, t0 + Duration::from_millis(700), 1200);
         }
-        assert!(tracker.is_congested(38, 60));
-        assert!(!tracker.is_drained(38));
+        assert!(tracker.is_congested(38, 60, t0 + Duration::from_millis(540), 20_000));
+        assert!(!tracker.is_drained(38, 20_000));
 
         // Drain-exit reset preserves baseline RTT but clears stale pre-drain inflight gaps.
         tracker.record_ack(20, t0 + Duration::from_millis(820));
         assert!(tracker.baseline_rtt().is_some());
         tracker.reset_inflight_keep_baseline(40);
         assert!(tracker.baseline_rtt().is_some());
-        assert!(!tracker.is_congested(41, 60));
+        assert!(!tracker.is_congested(41, 60, t0 + Duration::from_millis(540), 20_000));
         // Stale ACK from before drain exit is ignored.
         tracker.record_ack(25, t0 + Duration::from_millis(900));
-        assert!(!tracker.is_congested(42, 60));
+        assert!(!tracker.is_congested(42, 60, t0 + Duration::from_millis(540), 20_000));
+    }
+
+    #[test]
+    fn late_decode_acks_on_a_drained_stream_do_not_collapse_high_quality() {
+        let start = Instant::now();
+        let mut t = RttAckTracker::new();
+        let mut abr = AdaptiveBitrateController::new(14_000, 20_000);
+        // Replay sparse bursts with observed 188ms floor and 244ms excess delivery delay.
+        // Only one small frame remains at each decision, well within the WAN window.
+        for i in 0..8u32 {
+            let a = start + Duration::from_secs(u64::from(i) * 4);
+            let seq = 1 + i * 4;
+            t.record_sent(seq, a, 1200);
+            t.record_ack(seq, a + Duration::from_millis(188));
+            t.record_sent(seq + 1, a + Duration::from_millis(200), 1200);
+            t.record_sent(seq + 2, a + Duration::from_millis(216), 1200);
+            t.record_ack(seq + 1, a + Duration::from_millis(632));
+            t.record_sent(seq + 3, a + Duration::from_millis(640), 1200);
+            let now = a + Duration::from_millis(648);
+            t.record_ack(seq + 2, now);
+            assert_eq!(t.diagnostic(seq + 4, 60), (1, 20, 188, 244));
+            if t.is_congested(seq + 4, 60, now, 20_000) {
+                abr.on_congestion(now);
+            }
+        }
+        assert_eq!(abr.current_bitrates(), (14_000, 20_000));
+    }
+
+    #[test]
+    fn one_overdue_large_frame_is_real_byte_pressure() {
+        let mut t = RttAckTracker::new();
+        let a = Instant::now();
+        t.record_sent(1, a, 1200);
+        t.record_ack(1, a + Duration::from_millis(188));
+        t.record_sent(2, a + Duration::from_millis(200), 1200);
+        t.record_sent(3, a + Duration::from_millis(216), 1200);
+        t.record_sent(4, a + Duration::from_millis(230), 600_000);
+        t.record_ack(2, a + Duration::from_millis(632));
+        let now = a + Duration::from_millis(648);
+        t.record_ack(3, now);
+        assert_eq!(t.diagnostic(5, 60), (1, 20, 188, 244));
+        assert!(t.is_congested(5, 60, now, 20_000));
+        assert!(!t.is_drained(5, 20_000));
     }
 
     #[test]
