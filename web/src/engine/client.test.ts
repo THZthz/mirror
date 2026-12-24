@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MirrorAudioPlayer } from "./audio";
-import { MirrorClient, RECONNECT_BACKOFF_MS, shouldAutoReconnect } from "./client";
+import { MirrorClient, RECONNECT_BACKOFF_MS, shouldAutoReconnect, type MirrorClientOptions } from "./client";
 import { MirrorVideoDecoder, selectHevcProbeCodecs } from "./decoder";
 import { selectActiveFilter, WebGpuVideoRenderer } from "./renderer";
 import {
@@ -12,7 +12,7 @@ import {
   VIDEO_FRAME_HEADER_LEN,
 } from "./protocol";
 
-function createTestClient(onRemoteClipboardImage?: (info: { imageId: string; byteLen: number }) => void) {
+function createTestClient(options: Partial<MirrorClientOptions> = {}) {
   const canvas = {
     addEventListener: vi.fn(),
     removeEventListener: vi.fn(),
@@ -25,7 +25,7 @@ function createTestClient(onRemoteClipboardImage?: (info: { imageId: string; byt
   return new MirrorClient({
     canvas,
     isInputPaused: () => false,
-    onRemoteClipboardImage,
+    ...options,
   });
 }
 
@@ -40,7 +40,7 @@ describe("MirrorClient clipboard image sync", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const onRemoteClipboardImage = vi.fn();
-    const client = createTestClient(onRemoteClipboardImage);
+    const client = createTestClient({ onRemoteClipboardImage });
     const pngA = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01]);
 
     // First upload succeeds; immediate duplicate upload is suppressed.
@@ -105,6 +105,31 @@ describe("MirrorClient clipboard image sync", () => {
     expect(await client.uploadClipboardImage(oversized)).toBe(false);
     expect(fetchMock).not.toHaveBeenCalled();
     expect(warnSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not upload clipboard images read after a session ends", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("fetch", fetchMock);
+    const item = {
+      types: ["image/png"],
+      getType: async () => new Blob(["image"]),
+    };
+    vi.stubGlobal("navigator", { clipboard: { read: async () => [item] } });
+    const client = createTestClient();
+    const sync = client.syncClipboardFromBrowser();
+    client.disconnect();
+    expect(await sync).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("aborts in-flight clipboard transfers on disconnect", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = createTestClient();
+    const transfer = client.uploadClipboardImage(new Uint8Array([1]), "image");
+    client.disconnect();
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(await transfer).toBe(false);
   });
 });
 
@@ -327,6 +352,25 @@ describe("MirrorClient HEVC RExt probing, refinement debounce, and backpressure 
       hevc420: "hvc1.1.6.L153.B0",
       hevc422: "hvc1.4.10.L153.BD.8",
     });
+  });
+
+  it("ignores delayed HEVC fallback and capability results after disconnect", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(MirrorVideoDecoder.prototype, "configure").mockImplementation(() => {});
+    vi.spyOn(MirrorVideoDecoder, "isCodecSupported").mockResolvedValue(false);
+    const onCapabilities = vi.fn();
+    const client = createTestClient({ onCapabilitiesProbed: onCapabilities });
+    const message = makeStreamInfoPacket({
+      codecId: 2,
+      width: 3840,
+      height: 2160,
+      codecString: "hvc1.4.10.L153.BD.8",
+    });
+    const engine = client as unknown as { handleBinaryMessage: (data: ArrayBuffer) => void };
+    engine.handleBinaryMessage(message);
+    client.disconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onCapabilities).not.toHaveBeenCalled();
   });
 
   it("probes at StreamInfo resolution, falls back after 500ms if StreamInfo is delayed, and debounces codecString refinement", async () => {

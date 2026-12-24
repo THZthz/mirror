@@ -123,6 +123,8 @@ export class MirrorClient {
   private readonly audioPlayer: MirrorAudioPlayer;
   private readonly inputCapture: InputCaptureController;
   private ws: WebSocket | null = null;
+  // Async clipboard and codec work belongs to a single WebSocket connection.
+  private connection = new AbortController();
   private statsTimer: number | null = null;
   private pingTimer: number | null = null;
   private reconnectTimer: number | null = null;
@@ -287,6 +289,7 @@ export class MirrorClient {
 
   connect(): void {
     this.closed = false;
+    if (this.connection.signal.aborted) this.connection = new AbortController();
     if (!this.rendererReady) {
       void this.ensureRendererInitialized();
     }
@@ -299,6 +302,7 @@ export class MirrorClient {
     this.ws = ws;
 
     ws.onopen = () => {
+      if (this.ws !== ws) return;
       console.info("[mirror-engine] WebSocket connected", { url });
       this.clearReconnectTimer();
       this.hasAnnouncedCapabilities = false;
@@ -319,7 +323,7 @@ export class MirrorClient {
     };
 
     ws.onmessage = (event) => {
-      if (event.data instanceof ArrayBuffer) {
+      if (this.ws === ws && event.data instanceof ArrayBuffer) {
         this.handleBinaryMessage(event.data);
       }
     };
@@ -329,6 +333,9 @@ export class MirrorClient {
     };
 
     ws.onclose = (event) => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.connection.abort();
       const logFn = this.closed || event.code === 1000 ? console.info : console.warn;
       logFn("[mirror-engine] WebSocket closed", {
         code: event.code,
@@ -479,7 +486,8 @@ export class MirrorClient {
   }
 
   async uploadClipboardImage(pngBytes: Uint8Array, fingerprint?: string): Promise<boolean> {
-    if (pngBytes.byteLength === 0) {
+    const { signal } = this.connection;
+    if (signal.aborted || pngBytes.byteLength === 0) {
       return false;
     }
     if (pngBytes.byteLength > MAX_CLIPBOARD_IMAGE_BYTES) {
@@ -489,16 +497,18 @@ export class MirrorClient {
       return false;
     }
     const fp = fingerprint ?? (await fingerprintBytes(pngBytes));
-    if (fp === this.lastSyncedImageFingerprint) {
+    if (signal.aborted || fp === this.lastSyncedImageFingerprint) {
       return false;
     }
     try {
       const resp = await fetch("/api/clipboard/image", {
+        signal,
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "image/png" },
         body: toArrayBuffer(pngBytes),
       });
+      if (signal.aborted) return false;
       if (!resp.ok) {
         console.warn(`[mirror-engine] clipboard image upload failed with HTTP ${resp.status}`);
         return false;
@@ -507,12 +517,14 @@ export class MirrorClient {
       this.lastSyncedClipboard = "";
       return true;
     } catch (err) {
-      console.warn("[mirror-engine] clipboard image upload failed", err);
+      if (!signal.aborted) console.warn("[mirror-engine] clipboard image upload failed", err);
       return false;
     }
   }
 
   async copyRemoteClipboardImage(imageId: string): Promise<boolean> {
+    const { signal } = this.connection;
+    if (signal.aborted) return false;
     if (
       typeof navigator === "undefined" ||
       typeof ClipboardItem === "undefined" ||
@@ -524,13 +536,14 @@ export class MirrorClient {
     try {
       const imagePromise = fetch(
         `/api/clipboard/image?id=${encodeURIComponent(imageId)}`,
-        { credentials: "same-origin", cache: "no-store" },
+        { signal, credentials: "same-origin", cache: "no-store" },
       ).then(async (resp) => {
         if (!resp.ok) {
           throw new Error(`HTTP ${resp.status}`);
         }
         const buf = await resp.arrayBuffer();
         const fp = await fingerprintBytes(new Uint8Array(buf));
+        signal.throwIfAborted();
         this.lastSyncedImageFingerprint = fp;
         this.lastSyncedClipboard = "";
         return new Blob([buf], { type: "image/png" });
@@ -538,19 +551,21 @@ export class MirrorClient {
       await navigator.clipboard.write([new ClipboardItem({ "image/png": imagePromise })]);
       return true;
     } catch (err) {
-      console.warn("[mirror-engine] failed to copy remote clipboard image", err);
+      if (!signal.aborted) console.warn("[mirror-engine] failed to copy remote clipboard image", err);
       return false;
     }
   }
 
   async syncClipboardFromBrowser(): Promise<boolean> {
-    if (typeof navigator === "undefined" || !navigator.clipboard) {
+    const { signal } = this.connection;
+    if (signal.aborted || typeof navigator === "undefined" || !navigator.clipboard) {
       return false;
     }
 
     if (typeof navigator.clipboard.read === "function") {
       try {
         const items = await navigator.clipboard.read();
+        if (signal.aborted) return false;
         for (const item of items) {
           const pngBlob = await extractPngFromClipboardItem(item);
           if (pngBlob) {
@@ -561,13 +576,14 @@ export class MirrorClient {
               return false;
             }
             const bytes = new Uint8Array(await pngBlob.arrayBuffer());
+            if (signal.aborted) return false;
             return await this.uploadClipboardImage(bytes);
           }
         }
         for (const item of items) {
           if (item.types.includes("text/plain")) {
             const text = await (await item.getType("text/plain")).text();
-            if (text && text !== this.lastSyncedClipboard) {
+            if (!signal.aborted && text && text !== this.lastSyncedClipboard) {
               this.sendClipboardText(text);
               return true;
             }
@@ -580,12 +596,12 @@ export class MirrorClient {
       }
     }
 
-    if (!navigator.clipboard.readText) {
+    if (signal.aborted || !navigator.clipboard.readText) {
       return false;
     }
     try {
       const text = await navigator.clipboard.readText();
-      if (text && text !== this.lastSyncedClipboard) {
+      if (!signal.aborted && text && text !== this.lastSyncedClipboard) {
         this.sendClipboardText(text);
         return true;
       }
@@ -622,7 +638,9 @@ export class MirrorClient {
   }
 
   disconnect(): void {
+    if (this.closed) return;
     this.closed = true;
+    this.connection.abort();
     this.clearReconnectTimer();
     this.clearResizeKeyframeTimer();
     this.reconnectAttempt = 0;
@@ -885,6 +903,7 @@ export class MirrorClient {
     }
 
     const generation = ++this.probeGeneration;
+    const { signal } = this.connection;
     let videoPromise = this.videoProbeCache.get(key);
     if (!videoPromise) {
       videoPromise = MirrorVideoDecoder.probeVideoCapabilities(safeWidth, safeHeight);
@@ -895,7 +914,7 @@ export class MirrorClient {
     }
 
     const [video, opusAudio] = await Promise.all([videoPromise, this.opusSupportPromise]);
-    if (generation !== this.probeGeneration) {
+    if (signal.aborted || generation !== this.probeGeneration) {
       return;
     }
 
@@ -1091,8 +1110,9 @@ export class MirrorClient {
     }
 
     if (info.codec !== "h264") {
+      const { signal } = this.connection;
       void MirrorVideoDecoder.isCodecSupported(codec, info.width, info.height).then((supported) => {
-        if (!supported && this.videoCodec === info.codec) {
+        if (!signal.aborted && !supported && this.videoCodec === info.codec) {
           console.warn(
             `[mirror-engine] VideoDecoder rejected ${codec}; requesting fallback codec`,
           );
