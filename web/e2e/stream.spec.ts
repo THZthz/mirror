@@ -378,7 +378,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
       await expect(page.getByText("Requires WebGPU")).toBeVisible();
       await expect(page.getByLabel("CAS Sharpness")).toBeDisabled();
       await expect(page.getByRole("button", { name: "Lanczos2" })).toBeDisabled();
-      await expect(page.getByTestId("pipeline-status")).toContainText(/Canvas2D \(2d\) · .* · 1280×720/);
+      await expect(page.getByTestId("pipeline-status")).toContainText(/Canvas2D\s*2d[\s\S]*1280×720/);
       await page.getByRole("button", { name: "Done" }).click();
 
       const firstSample = await sampleCanvas(page);
@@ -490,7 +490,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
 
     // Open Settings and verify Pipeline Status + Image Enhancement controls.
     await page.getByRole("button", { name: "Settings" }).click();
-    await expect(page.getByTestId("pipeline-status")).toContainText(/WebGPU \(.+\) · .* · 1280×720 →/);
+    await expect(page.getByTestId("pipeline-status")).toContainText(/WebGPU[\s\S]*1280×720\s*→/);
 
     // Adjusting CAS sharpness must re-render locally with zero KeyFrameRequest packets.
     const kfBeforeCas = await page.evaluate(() => window.__mirrorWsMetrics?.keyframeRequests ?? 0);
@@ -519,7 +519,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await ensureHudExpanded(page);
     await page.getByRole("button", { name: "Settings" }).click();
     await expect(page.getByLabel("CAS Sharpness")).toHaveValue("75");
-    await expect(page.getByTestId("pipeline-status")).toContainText(/WebGPU \(.+\) · .* · 1280×720 →/);
+    await expect(page.getByTestId("pipeline-status")).toContainText(/WebGPU[\s\S]*1280×720\s*→/);
     await page.getByRole("button", { name: "Done" }).click();
 
     // Simulate unrecoverable WebGPU device.lost: must swap to Canvas2D without disconnecting WSS.

@@ -15,13 +15,12 @@ import {
   resolveModifierMode,
   type CodecPreferenceWire,
   type ModifierMapSetting,
-  type RenderDiagnostics,
   type ResolutionScaleWire,
   type ScalingMode,
-  type VideoCodecWire,
 } from "../engine";
-import { type QualityPreset, type StreamStats, useMirrorStore } from "../store/useMirrorStore";
+import { type QualityPreset, useMirrorStore } from "../store/useMirrorStore";
 import { LoginAttemptsCard } from "./LoginAttemptsCard";
+import { buildPipelineStatus, type ColorRangeTone } from "./pipelineStatus";
 import { TrafficStatsCard } from "./TrafficStatsCard";
 
 const PRESETS: { value: QualityPreset; label: string; detail: string }[] = [
@@ -64,51 +63,15 @@ const MODIFIER_MODES: { value: ModifierMapSetting; label: string; detail: string
   { value: "win_alt_to_cmd", label: "Win/Linux: Alt -> Cmd", detail: "Alt=Cmd, Win=Opt, Ctrl=Ctrl" },
 ];
 
-function codecLabel(videoCodec: VideoCodecWire): string {
-  switch (videoCodec) {
-    case "hevc_422":
-      return "HEVC 4:2:2";
-    case "hevc_420":
-      return "HEVC";
-    default:
-      return "H.264";
+function colorRangeBadgeClass(tone: ColorRangeTone): string {
+  switch (tone) {
+    case "full":
+      return "border-[#81C995]/30 bg-[#133322] text-[#81C995]";
+    case "limited":
+      return "border-[#FDD663]/30 bg-[#3A2E14] text-[#FDD663]";
+    case "unknown":
+      return "border-[#444746] bg-[#1E1F20] text-[#C4C7C5]";
   }
-}
-
-function formatPipelineStatus(
-  diagnostics: RenderDiagnostics | null,
-  stats: StreamStats,
-): string {
-  const codec = codecLabel(stats.videoCodec);
-  if (!diagnostics) {
-    const dims = stats.width > 0 && stats.height > 0 ? `${stats.width}×${stats.height}` : "—";
-    return `Initializing renderer · ${codec} · ${dims}`;
-  }
-
-  const backend =
-    diagnostics.backend === "webgpu"
-      ? `WebGPU (${diagnostics.canvasFormat})`
-      : `Canvas2D (${diagnostics.canvasFormat})`;
-
-  const cs = diagnostics.frameColorSpace;
-  const colorSpaceText = cs
-    ? `${cs.primaries ?? "unknown"} / ${cs.transfer ?? "unknown"} / fullRange: ${
-        cs.fullRange === null ? "unknown" : String(cs.fullRange)
-      }`
-    : "colorSpace: pending";
-
-  const srcW = diagnostics.sourceSize.width || stats.width;
-  const srcH = diagnostics.sourceSize.height || stats.height;
-  const outW = diagnostics.outputPhysicalSize.width;
-  const outH = diagnostics.outputPhysicalSize.height;
-  const dimsText =
-    srcW > 0 && srcH > 0
-      ? outW > 0 && outH > 0
-        ? `${srcW}×${srcH} → ${outW}×${outH}`
-        : `${srcW}×${srcH}`
-      : "—";
-
-  return `${backend} · ${codec} · ${colorSpaceText} · ${dimsText}`;
 }
 
 interface SettingsDialogProps {
@@ -161,7 +124,7 @@ export function SettingsDialog({
   const effectiveMod = resolveModifierMode(modifierMode);
   const isCanvas2DFallback = renderDiagnostics?.backend === "canvas2d";
   const casPercent = Math.round(casSharpness * 100);
-  const pipelineStatusText = formatPipelineStatus(renderDiagnostics, stats);
+  const pipeline = buildPipelineStatus(renderDiagnostics, stats);
 
   function handlePreset(next: QualityPreset) {
     setPreset(next);
@@ -423,13 +386,76 @@ export function SettingsDialog({
               {/* Pipeline Status */}
               <div>
                 <div className="text-[11px] text-[#C4C7C5]">Pipeline Status</div>
-                <div
+                <dl
                   data-testid="pipeline-status"
-                  title={pipelineStatusText}
-                  className="mt-1.5 truncate rounded-xl border border-[#333537] bg-[#131314] px-3 py-2 font-mono text-[11px] text-[#C4C7C5] tabular-nums"
+                  className="mt-1.5 grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-[#333537] bg-[#282A2C] sm:grid-cols-2"
                 >
-                  {pipelineStatusText}
-                </div>
+                  <div className="bg-[#131314] px-3 py-2">
+                    <dt className="text-[10px] text-[#8E918F]">Renderer</dt>
+                    <dd className="mt-1 flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-xs font-medium text-[#E3E3E3]">
+                        {pipeline.rendererLabel}
+                      </span>
+                      {pipeline.rendererFormat && (
+                        <span
+                          className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] leading-none ${
+                            pipeline.isWebGpu
+                              ? "border-[#A8C7FA]/30 bg-[#004A77]/45 text-[#C2E7FF]"
+                              : "border-[#444746] bg-[#1E1F20] text-[#C4C7C5]"
+                          }`}
+                        >
+                          {pipeline.rendererFormat}
+                        </span>
+                      )}
+                    </dd>
+                  </div>
+
+                  <div className="bg-[#131314] px-3 py-2">
+                    <dt className="text-[10px] text-[#8E918F]">Codec</dt>
+                    <dd className="mt-1 font-mono text-xs font-medium text-[#E3E3E3]">
+                      {pipeline.codecLabel}
+                    </dd>
+                  </div>
+
+                  <div className="bg-[#131314] px-3 py-2">
+                    <dt className="text-[10px] text-[#8E918F]">Resolution</dt>
+                    <dd className="mt-1 font-mono text-xs text-[#E3E3E3] tabular-nums">
+                      {pipeline.sourceDims ? (
+                        pipeline.outputDims ? (
+                          <span className="inline-flex flex-wrap items-center gap-1">
+                            <span>{pipeline.sourceDims}</span>
+                            <span className="text-[#8E918F]" aria-hidden="true">
+                              →
+                            </span>
+                            <span className="text-[#A8C7FA]">{pipeline.outputDims}</span>
+                          </span>
+                        ) : (
+                          pipeline.sourceDims
+                        )
+                      ) : (
+                        <span className="text-[#8E918F]">—</span>
+                      )}
+                    </dd>
+                  </div>
+
+                  <div className="bg-[#131314] px-3 py-2">
+                    <dt className="text-[10px] text-[#8E918F]">Color Space</dt>
+                    <dd className="mt-1 flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-[11px] text-[#E3E3E3]">
+                        {pipeline.colorSpaceSummary}
+                      </span>
+                      {pipeline.colorRangeLabel && (
+                        <span
+                          className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] leading-none ${colorRangeBadgeClass(
+                            pipeline.colorRangeTone,
+                          )}`}
+                        >
+                          {pipeline.colorRangeLabel}
+                        </span>
+                      )}
+                    </dd>
+                  </div>
+                </dl>
               </div>
             </section>
 
