@@ -25,6 +25,7 @@ declare global {
 export function App() {
   const status = useMirrorStore((s) => s.status);
   const setStatus = useMirrorStore((s) => s.setStatus);
+  const endSession = useMirrorStore((s) => s.endSession);
   const setLastError = useMirrorStore((s) => s.setLastError);
   const setAudioEnabled = useMirrorStore((s) => s.setAudioEnabled);
   const setDisplayList = useMirrorStore((s) => s.setDisplayList);
@@ -33,7 +34,6 @@ export function App() {
   const setRenderDiagnostics = useMirrorStore((s) => s.setRenderDiagnostics);
   const updateStats = useMirrorStore((s) => s.updateStats);
   const recordStatsSnapshot = useMirrorStore((s) => s.recordStatsSnapshot);
-  const clearTrafficHistory = useMirrorStore((s) => s.clearTrafficHistory);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const clientRef = useRef<MirrorClient | null>(null);
@@ -124,11 +124,7 @@ export function App() {
         setStatus("connecting");
       },
       onDisconnected: (reason) => {
-        setAudioEnabled(false);
-        setRenderDiagnostics(null);
-        clearTrafficHistory();
-        setLastError(`Session ended: ${reason}`);
-        setStatus("disconnected");
+        endSession(`Session ended: ${reason}`);
       },
       onStreamInfo: (info) => {
         updateStats({
@@ -191,7 +187,7 @@ export function App() {
     setStatus,
     updateStats,
     recordStatsSnapshot,
-    clearTrafficHistory,
+    endSession,
   ]);
 
   // Swap <canvas> in place when WebGPU requires a fresh Canvas2D element without disconnecting WSS.
@@ -209,13 +205,9 @@ export function App() {
   const handleDisconnect = useCallback(() => {
     clientRef.current?.disconnect();
     clientRef.current = null;
-    setAudioEnabled(false);
-    setRenderDiagnostics(null);
-    clearTrafficHistory();
+    endSession();
     void fetch("/api/logout", { method: "POST", credentials: "same-origin" });
-    setLastError(null);
-    setStatus("disconnected");
-  }, [clearTrafficHistory, setAudioEnabled, setLastError, setRenderDiagnostics, setStatus]);
+  }, [endSession]);
 
   const handlePresetSelect = useCallback((preset: QualityPreset) => {
     clientRef.current?.setQualityPreset(preset);
@@ -250,16 +242,21 @@ export function App() {
     if (!client) return;
     const next = !useMirrorStore.getState().audioEnabled;
     const active = await client.setAudioEnabled(next);
+    if (clientRef.current !== client) return;
     setAudioEnabled(active);
     client.focusInput();
   }, [setAudioEnabled]);
 
   const handleSyncClipboardToHost = useCallback(async () => {
-    await clientRef.current?.syncClipboardFromBrowser();
-    clientRef.current?.focusInput();
+    const client = clientRef.current;
+    if (!client) return;
+    await client.syncClipboardFromBrowser();
+    if (clientRef.current === client) client.focusInput();
   }, []);
 
   const handleCopyRemoteClipboard = useCallback(async () => {
+    const client = clientRef.current;
+    if (!client) return;
     const remote = useMirrorStore.getState().remoteClipboard;
     if (remote?.kind === "text" && navigator.clipboard?.writeText) {
       try {
@@ -268,9 +265,9 @@ export function App() {
         console.warn("[mirror-ui] failed to copy remote clipboard text", err);
       }
     } else if (remote?.kind === "image") {
-      await clientRef.current?.copyRemoteClipboardImage(remote.imageId);
+      await client.copyRemoteClipboardImage(remote.imageId);
     }
-    clientRef.current?.focusInput();
+    if (clientRef.current === client) client.focusInput();
   }, []);
 
   if (status === "disconnected" || status === "authenticating") {

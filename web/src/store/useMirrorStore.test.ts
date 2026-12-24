@@ -200,9 +200,34 @@ describe("useMirrorStore image enhancement persistence & diagnostics", () => {
   });
 });
 
-describe("useMirrorStore traffic history", () => {
+describe("useMirrorStore session lifecycle", () => {
   afterEach(() => {
-    useMirrorStore.getState().clearTrafficHistory();
+    useMirrorStore.setState(useMirrorStore.getInitialState());
+  });
+
+  it("clears session data on takeover and preserves the viewer's stream preferences", () => {
+    const store = useMirrorStore.getState();
+    store.setStatus("connected");
+    store.setResolutionScale(75);
+    store.setQualityPreset("high");
+    store.setSettingsOpen(true);
+    store.setAudioEnabled(true);
+    store.setRemoteClipboard({ kind: "text", text: "private text" });
+    store.recordStatsSnapshot({ width: 1920, height: 1080, fps: 60, totalRxBytes: 2048 });
+
+    store.endSession("Another connection took over");
+    expect(useMirrorStore.getState()).toMatchObject({
+      status: "disconnected",
+      lastError: "Another connection took over",
+      settingsOpen: false,
+      audioEnabled: false,
+      remoteClipboard: null,
+      stats: useMirrorStore.getInitialState().stats,
+      trafficHistory: [],
+      resolutionScale: 75,
+      qualityPreset: "high",
+      qualityPresetOverridden: true,
+    });
   });
 
   it("records traffic samples and caps rolling window at MAX_TRAFFIC_SAMPLES", () => {
@@ -249,7 +274,7 @@ describe("useMirrorStore traffic history", () => {
     expect(state.trafficHistory).toEqual([]);
     expect(state.trafficBytesOffset).toEqual({ rx: 5_000_000, tx: 42_000 });
 
-    store.clearTrafficHistory();
+    store.endSession();
     state = useMirrorStore.getState();
     expect(state.trafficHistory).toEqual([]);
     expect(state.trafficBytesOffset).toEqual({ rx: 0, tx: 0 });

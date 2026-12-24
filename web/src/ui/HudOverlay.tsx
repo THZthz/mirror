@@ -38,6 +38,14 @@ interface KeyboardLockNavigator extends Navigator {
   };
 }
 
+function releaseFullscreen() {
+  (navigator as KeyboardLockNavigator).keyboard?.unlock?.();
+  if (document.fullscreenElement === document.documentElement) {
+    // The browser may already be exiting fullscreen on a tab switch.
+    void document.exitFullscreen().catch(() => {});
+  }
+}
+
 function codecLabel(videoCodec: "h264" | "hevc_420" | "hevc_422"): string {
   switch (videoCodec) {
     case "hevc_422":
@@ -76,6 +84,7 @@ export function HudOverlay({
 
   const [expanded, setExpanded] = useState(true);
   const [pinned, setPinned] = useState(false);
+  const hudRef = useRef<HTMLDivElement>(null);
   const hoveredRef = useRef(false);
   const focusedRef = useRef(false);
   const collapseTimerRef = useRef<number | null>(null);
@@ -122,25 +131,32 @@ export function HudOverlay({
     document.addEventListener("fullscreenchange", onFullscreenChange);
     return () => {
       document.removeEventListener("fullscreenchange", onFullscreenChange);
+      releaseFullscreen();
     };
   }, [setFullscreen, setKeyboardLocked]);
 
   async function toggleFullscreen() {
     const nav = navigator as KeyboardLockNavigator;
-    if (!document.fullscreenElement) {
+    if (document.fullscreenElement) {
+      releaseFullscreen();
+      return;
+    }
+    try {
       await document.documentElement.requestFullscreen();
-      try {
-        if (nav.keyboard?.lock) {
-          await nav.keyboard.lock();
-          setKeyboardLocked(true);
-        }
-      } catch {
-        setKeyboardLocked(false);
+      if (!hudRef.current) {
+        releaseFullscreen();
+        return;
       }
-    } else {
-      nav.keyboard?.unlock?.();
-      setKeyboardLocked(false);
-      await document.exitFullscreen();
+      if (nav.keyboard?.lock) {
+        await nav.keyboard.lock();
+        if (hudRef.current && document.fullscreenElement) {
+          setKeyboardLocked(true);
+        } else {
+          nav.keyboard.unlock?.();
+        }
+      }
+    } catch {
+      if (hudRef.current) setKeyboardLocked(false);
     }
   }
 
@@ -217,6 +233,7 @@ export function HudOverlay({
 
   return (
     <div
+      ref={hudRef}
       className="fixed top-0 left-1/2 z-20 flex -translate-x-1/2 justify-center pt-2"
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}

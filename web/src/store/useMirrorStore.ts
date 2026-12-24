@@ -149,6 +149,7 @@ interface MirrorState {
   trafficHistory: TrafficSample[];
   trafficBytesOffset: { rx: number; tx: number };
   setStatus: (status: ConnectionStatus) => void;
+  endSession: (lastError?: string | null) => void;
   setLastError: (error: string | null) => void;
   setQualityPreset: (preset: QualityPreset) => void;
   setResolutionScale: (scale: ResolutionScaleWire) => void;
@@ -167,21 +168,14 @@ interface MirrorState {
   updateStats: (stats: Partial<StreamStats>) => void;
   recordStatsSnapshot: (stats: Partial<StreamStats>, timestampMs?: number) => void;
   resetTrafficHistory: () => void;
-  clearTrafficHistory: () => void;
 }
 
 const initialImagePrefs = loadImageEnhancementPreferences();
 
-export const useMirrorStore = create<MirrorState>((set) => ({
+// Reset host data and controls together when a session ends. Stream preferences survive.
+const initialSessionState = {
   status: "disconnected",
   lastError: null,
-  qualityPreset: "medium",
-  qualityPresetOverridden: false,
-  resolutionScale: 100,
-  codecPreference: "auto",
-  modifierMode: "auto",
-  scalingMode: initialImagePrefs.scalingMode,
-  casSharpness: initialImagePrefs.casSharpness,
   renderDiagnostics: null,
   settingsOpen: false,
   fullscreen: false,
@@ -213,7 +207,19 @@ export const useMirrorStore = create<MirrorState>((set) => ({
   },
   trafficHistory: [],
   trafficBytesOffset: { rx: 0, tx: 0 },
+} satisfies Partial<MirrorState>;
+
+export const useMirrorStore = create<MirrorState>((set) => ({
+  ...initialSessionState,
+  qualityPreset: "medium",
+  qualityPresetOverridden: false,
+  resolutionScale: 100,
+  codecPreference: "auto",
+  modifierMode: "auto",
+  scalingMode: initialImagePrefs.scalingMode,
+  casSharpness: initialImagePrefs.casSharpness,
   setStatus: (status) => set({ status }),
+  endSession: (lastError = null) => set({ ...initialSessionState, lastError }),
   setLastError: (lastError) => set({ lastError }),
   setQualityPreset: (qualityPreset) => set({ qualityPreset, qualityPresetOverridden: true }),
   setResolutionScale: (resolutionScale) => set({ resolutionScale }),
@@ -293,19 +299,6 @@ export const useMirrorStore = create<MirrorState>((set) => ({
       trafficBytesOffset: {
         rx: state.stats.totalRxBytes,
         tx: state.stats.totalTxBytes,
-      },
-    })),
-  clearTrafficHistory: () =>
-    set((state) => ({
-      trafficHistory: [],
-      trafficBytesOffset: { rx: 0, tx: 0 },
-      stats: {
-        ...state.stats,
-        rxKbps: 0,
-        txKbps: 0,
-        audioBitrateKbps: 0,
-        totalRxBytes: 0,
-        totalTxBytes: 0,
       },
     })),
 }));
