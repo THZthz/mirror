@@ -274,9 +274,17 @@ export const useMirrorStore = create<MirrorState>((set) => ({
         state.trafficHistory.length >= MAX_TRAFFIC_SAMPLES
           ? [...state.trafficHistory.slice(state.trafficHistory.length - MAX_TRAFFIC_SAMPLES + 1), sample]
           : [...state.trafficHistory, sample];
+      const nextOffsetRx =
+        nextStats.totalRxBytes < state.trafficBytesOffset.rx ? 0 : state.trafficBytesOffset.rx;
+      const nextOffsetTx =
+        nextStats.totalTxBytes < state.trafficBytesOffset.tx ? 0 : state.trafficBytesOffset.tx;
+      const offsetChanged =
+        nextOffsetRx !== state.trafficBytesOffset.rx ||
+        nextOffsetTx !== state.trafficBytesOffset.tx;
       return {
         stats: nextStats,
         trafficHistory: nextHistory,
+        ...(offsetChanged ? { trafficBytesOffset: { rx: nextOffsetRx, tx: nextOffsetTx } } : {}),
       };
     }),
   resetTrafficHistory: () =>

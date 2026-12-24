@@ -896,4 +896,128 @@ describe("WebGPU renderer filter selection, init gating, and lossless canvas reb
 
     client.disconnect();
   });
+
+  it("tracks rx/tx traffic bytes and resets window counters on auto-reconnect without false spikes", async () => {
+    vi.useFakeTimers();
+
+    const sockets: FakeSocket[] = [];
+    class FakeSocket {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+      readyState = FakeSocket.CONNECTING;
+      binaryType = "blob";
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: ((event: { code: number; reason: string; wasClean: boolean }) => void) | null =
+        null;
+      send = vi.fn();
+      close = vi.fn();
+      constructor(public url: string) {
+        sockets.push(this);
+      }
+      open(): void {
+        this.readyState = FakeSocket.OPEN;
+        this.onopen?.();
+      }
+      receive(buf: ArrayBuffer): void {
+        this.onmessage?.({ data: buf });
+      }
+      drop(): void {
+        this.readyState = FakeSocket.CLOSED;
+        this.onclose?.({ code: 1006, reason: "network lost", wasClean: false });
+      }
+    }
+
+    const fakeWindow = {
+      location: { protocol: "https:", host: "127.0.0.1:8443" },
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      setInterval: globalThis.setInterval.bind(globalThis),
+      clearInterval: globalThis.clearInterval.bind(globalThis),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    const fakeDocument = {
+      hidden: false,
+      hasFocus: () => false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    vi.stubGlobal("window", fakeWindow);
+    vi.stubGlobal("document", fakeDocument);
+    vi.stubGlobal("WebSocket", FakeSocket);
+
+    vi.spyOn(WebGpuVideoRenderer, "isSupported").mockReturnValue(false);
+    vi.spyOn(MirrorVideoDecoder, "probeVideoCapabilities").mockResolvedValue({
+      h264: true,
+      hevc420: false,
+      hevc422: false,
+    });
+    vi.spyOn(MirrorAudioPlayer, "probeOpusSupport").mockResolvedValue(false);
+
+    const canvas = {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      focus: vi.fn(),
+      setPointerCapture: vi.fn(),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+      getContext: () => ({ drawImage: vi.fn() }),
+    } as unknown as HTMLCanvasElement;
+
+    const statsSnapshots: Array<{
+      rxKbps: number;
+      txKbps: number;
+      totalRxBytes: number;
+      totalTxBytes: number;
+    }> = [];
+    const client = new MirrorClient({
+      canvas,
+      wsUrl: "wss://127.0.0.1:8443/ws",
+      isInputPaused: () => false,
+      onStats: (s) => {
+        statsSnapshots.push({
+          rxKbps: s.rxKbps,
+          txKbps: s.txKbps,
+          totalRxBytes: s.totalRxBytes,
+          totalTxBytes: s.totalTxBytes,
+        });
+      },
+    });
+
+    client.connect();
+    const ws1 = sockets[0];
+    ws1.open();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Receive a 10,000-byte binary frame before the first 500ms stats tick, then drop the socket mid-window.
+    const preDropFrame = new ArrayBuffer(10_000);
+    ws1.receive(preDropFrame);
+    expect(statsSnapshots).toHaveLength(0);
+
+    ws1.drop();
+    // Advance past first auto-reconnect backoff.
+    await vi.advanceTimersByTimeAsync(RECONNECT_BACKOFF_MS[0]);
+    expect(sockets).toHaveLength(2);
+    const ws2 = sockets[1];
+    ws2.open();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Send an uplink control message and receive a 2,000-byte frame after reconnect, then let one 500ms window elapse.
+    client.setQualityPreset("high");
+    ws2.receive(new ArrayBuffer(2_000));
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(statsSnapshots.length).toBeGreaterThanOrEqual(1);
+    const firstAfterReconnect = statsSnapshots[0];
+    // Window rxKbps should reflect only the 2,000 bytes (32 Kbps), NOT the stale 10,000 pre-drop bytes (192 Kbps).
+    expect(firstAfterReconnect.rxKbps).toBe(32);
+    // Cumulative totalRxBytes preserves both pre-drop and post-reconnect bytes.
+    expect(firstAfterReconnect.totalRxBytes).toBe(12_000);
+    expect(firstAfterReconnect.totalTxBytes).toBeGreaterThan(0);
+
+    client.disconnect();
+  });
 });

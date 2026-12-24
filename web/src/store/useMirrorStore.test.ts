@@ -256,4 +256,21 @@ describe("useMirrorStore traffic history", () => {
     expect(state.stats.totalRxBytes).toBe(0);
     expect(state.stats.totalTxBytes).toBe(0);
   });
+
+  it("clamps trafficBytesOffset back to zero if session byte totals drop below offset", () => {
+    const store = useMirrorStore.getState();
+    store.recordStatsSnapshot(
+      { rxKbps: 3000, txKbps: 20, totalRxBytes: 2_000_000, totalTxBytes: 15_000 },
+      30_000,
+    );
+    store.resetTrafficHistory();
+    expect(useMirrorStore.getState().trafficBytesOffset).toEqual({ rx: 2_000_000, tx: 15_000 });
+
+    // Simulate a recreated client whose cumulative counters restart from a smaller value.
+    store.recordStatsSnapshot(
+      { rxKbps: 1500, txKbps: 10, totalRxBytes: 50_000, totalTxBytes: 500 },
+      31_000,
+    );
+    expect(useMirrorStore.getState().trafficBytesOffset).toEqual({ rx: 0, tx: 0 });
+  });
 });

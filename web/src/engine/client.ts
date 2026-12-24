@@ -305,6 +305,11 @@ export class MirrorClient {
       this.lastProbedResolutionKey = null;
       this.pendingStreamInfo = null;
       this.hevc422BackpressureTimestamps = [];
+      this.framesInWindow = 0;
+      this.bytesInWindow = 0;
+      this.rxBytesInWindow = 0;
+      this.txBytesInWindow = 0;
+      this.audioBytesInWindow = 0;
       this.lastStatsAt = performance.now();
       this.inputCapture.attach();
       this.startTimers();
