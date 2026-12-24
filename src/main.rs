@@ -55,6 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let data_dir = config.resolved_data_dir();
+    let state_dir = config.resolved_state_dir();
     info!(
         bind = %config.bind,
         fps = config.fps,
@@ -64,6 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         no_tls = config.no_tls,
         synthetic = config.synthetic,
         data_dir = %data_dir.display(),
+        state_dir = %state_dir.display(),
         "starting mirror host"
     );
 

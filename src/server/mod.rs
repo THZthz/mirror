@@ -29,6 +29,7 @@ pub mod notify;
 pub mod tls;
 
 use auth::{AuthManager, LoginOutcome, MAX_CONCURRENT_LOGINS, validate_websocket_origin};
+use login_log::{LOGIN_ATTEMPTS_FILENAME, LoginAttemptOutcome, LoginAttemptStore};
 
 #[derive(Embed)]
 #[folder = "web/dist"]
@@ -180,6 +181,7 @@ struct ActiveSession {
 pub struct AppState {
     pub config: Config,
     pub auth: AuthManager,
+    pub login_log: Arc<LoginAttemptStore>,
     pub backend: Arc<dyn SessionBackend>,
     observed_input: Arc<ObservedInputInjector>,
     clipboard_images: Arc<ClipboardImageStore>,
@@ -195,11 +197,18 @@ impl AppState {
             .as_deref()
             .and_then(crate::config::decode_totp_secret);
         let auth = AuthManager::with_totp(&config.password, !config.no_tls, totp_secret);
+        let login_log_path = if config.synthetic && config.state_dir.is_none() {
+            None
+        } else {
+            Some(config.resolved_state_dir().join(LOGIN_ATTEMPTS_FILENAME))
+        };
+        let login_log = Arc::new(LoginAttemptStore::open(login_log_path));
         let observed_input = Arc::new(ObservedInputInjector::new(backend.input_injector()));
         info!(post_event_access = ?observed_input.post_event_access(), "host input permission preflight");
         Arc::new(Self {
             config,
             auth,
+            login_log,
             backend,
             observed_input,
             clipboard_images: Arc::new(ClipboardImageStore::new()),
@@ -329,6 +338,7 @@ pub fn build_router_with_backend(config: Config, backend: Arc<dyn SessionBackend
         .route("/api/health", get(health_handler))
         .route("/api/session", get(session_status_handler))
         .route("/api/input-status", get(input_status_handler))
+        .route("/api/login-attempts", get(login_attempts_handler))
         .route("/api/login", post(login_handler))
         .route("/api/logout", post(logout_handler))
         .route(
@@ -379,6 +389,20 @@ async fn input_status_handler(State(state): State<Arc<AppState>>, headers: Heade
         capture,
     })
     .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn login_attempts_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.auth.is_authenticated(&headers) {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    let mut response = Json(state.login_log.snapshot()).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -548,6 +572,18 @@ fn rate_limited_response(retry_after_secs: u64) -> Response {
     resp
 }
 
+async fn record_login_attempt(
+    login_log: Arc<LoginAttemptStore>,
+    client_ip: String,
+    outcome: LoginAttemptOutcome,
+    user_agent: Option<String>,
+) {
+    let _ = tokio::task::spawn_blocking(move || {
+        login_log.record(client_ip, outcome, user_agent.as_deref());
+    })
+    .await;
+}
+
 async fn login_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -556,8 +592,19 @@ async fn login_handler(
 ) -> Response {
     let peer_ip = connect_info.map(|Extension(ci)| ci.0.ip());
     let client_key = resolve_login_client_key(&headers, peer_ip, state.config.trust_proxy);
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
 
     if let Some(retry_after_secs) = state.auth.check_rate_limit(&client_key) {
+        record_login_attempt(
+            Arc::clone(&state.login_log),
+            client_key,
+            LoginAttemptOutcome::RateLimited,
+            user_agent,
+        )
+        .await;
         return rate_limited_response(retry_after_secs);
     }
 
@@ -567,6 +614,13 @@ async fn login_handler(
             max_concurrent = MAX_CONCURRENT_LOGINS,
             "login rejected: concurrent verification capacity saturated"
         );
+        record_login_attempt(
+            Arc::clone(&state.login_log),
+            client_key,
+            LoginAttemptOutcome::ConcurrencyLimited,
+            user_agent,
+        )
+        .await;
         let mut resp = (
             StatusCode::TOO_MANY_REQUESTS,
             Json(ErrorResponse {
@@ -606,6 +660,13 @@ async fn login_handler(
 
     match outcome {
         LoginOutcome::Authenticated => {
+            record_login_attempt(
+                Arc::clone(&state.login_log),
+                client_key.clone(),
+                LoginAttemptOutcome::Succeeded,
+                user_agent,
+            )
+            .await;
             if state.config.notify_on_login && !state.config.synthetic {
                 notify::notify_security_event(
                     "Mirror Login",
@@ -626,14 +687,32 @@ async fn login_handler(
             }
             resp
         }
-        LoginOutcome::InvalidPassword => (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse {
-                error: "invalid credentials".to_owned(),
-            }),
-        )
-            .into_response(),
-        LoginOutcome::RateLimited { retry_after_secs } => rate_limited_response(retry_after_secs),
+        LoginOutcome::InvalidPassword => {
+            record_login_attempt(
+                Arc::clone(&state.login_log),
+                client_key,
+                LoginAttemptOutcome::InvalidCredentials,
+                user_agent,
+            )
+            .await;
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorResponse {
+                    error: "invalid credentials".to_owned(),
+                }),
+            )
+                .into_response()
+        }
+        LoginOutcome::RateLimited { retry_after_secs } => {
+            record_login_attempt(
+                Arc::clone(&state.login_log),
+                client_key,
+                LoginAttemptOutcome::RateLimited,
+                user_agent,
+            )
+            .await;
+            rate_limited_response(retry_after_secs)
+        }
     }
 }
 
@@ -1323,5 +1402,92 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing_code.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn login_attempts_endpoint_requires_auth_and_records_outcomes() {
+        let app = build_router(test_config());
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/login-attempts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let failed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::USER_AGENT, "BadBot/1.0")
+                    .body(Body::from(r#"{"password":"wrong"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), StatusCode::UNAUTHORIZED);
+
+        let ok_login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::USER_AGENT, "Chrome/135.0")
+                    .body(Body::from(r#"{"password":"test-password"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_login.status(), StatusCode::OK);
+        let set_cookie = ok_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/login-attempts")
+                    .header(header::COOKIE, set_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["counts"]["total"], 2);
+        assert_eq!(json["counts"]["succeeded"], 1);
+        assert_eq!(json["counts"]["failed"], 1);
+        assert_eq!(json["counts"]["blocked"], 0);
+        let attempts = json["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0]["outcome"], "succeeded");
+        assert_eq!(attempts[0]["user_agent"], "Chrome/135.0");
+        assert_eq!(attempts[1]["outcome"], "invalid_credentials");
+        assert_eq!(attempts[1]["user_agent"], "BadBot/1.0");
     }
 }
