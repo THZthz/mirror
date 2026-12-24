@@ -70,10 +70,20 @@ package: build
     codesign -s "{{codesign_identity}}" -f --deep "{{app_bundle}}"
     echo "Packaged and signed {{app_bundle}}"
 
-# Deployment: install signed Mirror.app into /Applications and register LaunchAgent
+# Deployment: install signed Mirror.app into /Applications, reset login attempt log, and register LaunchAgent
 install-agent: package
     #!/usr/bin/env bash
     set -euo pipefail
+    launchctl bootout "gui/$(id -u)" "{{launch_agent_plist}}" 2>/dev/null || true
+    if [[ -n "${MIRROR_STATE_DIR:-}" ]]; then
+      state_dir="${MIRROR_STATE_DIR}"
+    elif [[ -n "${XDG_STATE_HOME:-}" && "${XDG_STATE_HOME}" = /* ]]; then
+      state_dir="${XDG_STATE_HOME}/mirror"
+    else
+      state_dir="$HOME/.local/state/mirror"
+    fi
+    mkdir -p "$state_dir"
+    rm -f "$state_dir/login-attempts.json" "$state_dir/.login-attempts.json.tmp."*
     rm -rf "/Applications/Mirror.app"
     cp -R "{{app_bundle}}" "/Applications/Mirror.app"
     mkdir -p "{{config_dir}}" "$HOME/Library/LaunchAgents"
@@ -95,6 +105,5 @@ install-agent: package
     </dict>
     </plist>
     EOF
-    launchctl bootout "gui/$(id -u)" "{{launch_agent_plist}}" 2>/dev/null || true
     launchctl bootstrap "gui/$(id -u)" "{{launch_agent_plist}}"
-    echo "Installed LaunchAgent {{launch_agent_plist}} (put production config in {{config_dir}}/.env)"
+    echo "Installed LaunchAgent {{launch_agent_plist}} (reset login attempts in $state_dir; production config in {{config_dir}}/.env)"
