@@ -14,11 +14,43 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub const SESSION_COOKIE_NAME: &str = "mirror_session";
 
+pub const MAX_CONCURRENT_LOGINS: usize = 4;
+
 const SESSION_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const RATE_LIMIT_MAX_FAILURES: usize = 5;
+const MAX_LOCKOUT_SECS: u64 = 15 * 60;
+const STREAK_RESET_WINDOW: Duration = Duration::from_secs(30 * 60);
 const MAX_REVOKED_SESSIONS: usize = 10_000;
 const MAX_TRACKED_CLIENTS: usize = 4_096;
+
+#[derive(Debug)]
+struct ClientAttemptState {
+    failures: VecDeque<Instant>,
+    in_flight: usize,
+    consecutive_failures: u32,
+    locked_until: Option<Instant>,
+    last_activity: Instant,
+}
+
+impl ClientAttemptState {
+    fn new(now: Instant) -> Self {
+        Self {
+            failures: VecDeque::new(),
+            in_flight: 0,
+            consecutive_failures: 0,
+            locked_until: None,
+            last_activity: now,
+        }
+    }
+
+    fn is_idle_and_expired(&self, now: Instant) -> bool {
+        self.in_flight == 0
+            && self.failures.is_empty()
+            && self.locked_until.is_none_or(|until| until <= now)
+            && now.saturating_duration_since(self.last_activity) >= STREAK_RESET_WINDOW
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginOutcome {
@@ -34,7 +66,7 @@ pub struct AuthManager {
     secure_cookie: bool,
     /// Maps revoked session ID -> expiration unix timestamp (seconds).
     revoked_sessions: Mutex<HashMap<String, u64>>,
-    failed_attempts: Mutex<HashMap<String, VecDeque<Instant>>>,
+    failed_attempts: Mutex<HashMap<String, ClientAttemptState>>,
 }
 
 impl AuthManager {
@@ -59,46 +91,137 @@ impl AuthManager {
     }
 
     pub fn verify_login(&self, client_key: &str, candidate: &str) -> LoginOutcome {
-        let now = Instant::now();
+        self.verify_login_at(client_key, candidate, Instant::now())
+    }
+
+    fn verify_login_at(&self, client_key: &str, candidate: &str, now: Instant) -> LoginOutcome {
         {
             let mut attempts = self.failed_attempts.lock().expect("rate limit lock");
             cleanup_failed_attempts(&mut attempts, now);
-            let history = attempts.entry(client_key.to_owned()).or_default();
-            prune_old(history, now);
-            if history.len() >= RATE_LIMIT_MAX_FAILURES {
-                let oldest = history.front().copied().unwrap_or(now);
-                let retry_after = RATE_LIMIT_WINDOW
-                    .saturating_sub(now.saturating_duration_since(oldest))
-                    .as_secs()
-                    .max(1);
+            let state = attempts
+                .entry(client_key.to_owned())
+                .or_insert_with(|| ClientAttemptState::new(now));
+
+            if state.in_flight == 0
+                && state.locked_until.is_none_or(|until| until <= now)
+                && now.saturating_duration_since(state.last_activity) >= STREAK_RESET_WINDOW
+            {
+                state.consecutive_failures = 0;
+                state.failures.clear();
+                state.locked_until = None;
+            }
+
+            prune_old(&mut state.failures, now);
+
+            if let Some(until) = state.locked_until {
+                if until > now {
+                    let retry_after = until.saturating_duration_since(now).as_secs().max(1);
+                    warn!(
+                        client = %client_key,
+                        retry_after_secs = retry_after,
+                        consecutive_failures = state.consecutive_failures,
+                        "login lockout active"
+                    );
+                    return LoginOutcome::RateLimited {
+                        retry_after_secs: retry_after,
+                    };
+                }
+                state.locked_until = None;
+            }
+
+            if state.failures.len().saturating_add(state.in_flight) >= RATE_LIMIT_MAX_FAILURES {
+                let retry_after = if let Some(oldest) = state.failures.front().copied() {
+                    RATE_LIMIT_WINDOW
+                        .saturating_sub(now.saturating_duration_since(oldest))
+                        .as_secs()
+                        .max(1)
+                } else {
+                    1
+                };
                 warn!(
                     client = %client_key,
                     retry_after_secs = retry_after,
-                    attempts = history.len(),
+                    attempts = state.failures.len(),
+                    in_flight = state.in_flight,
                     "login rate limit triggered"
                 );
                 return LoginOutcome::RateLimited {
                     retry_after_secs: retry_after,
                 };
             }
+
+            state.in_flight += 1;
+            state.last_activity = now;
         }
 
+        struct InFlightGuard<'a> {
+            attempts: &'a Mutex<HashMap<String, ClientAttemptState>>,
+            client_key: &'a str,
+            armed: bool,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Ok(mut attempts) = self.attempts.lock()
+                    && let Some(state) = attempts.get_mut(self.client_key)
+                {
+                    state.in_flight = state.in_flight.saturating_sub(1);
+                }
+            }
+        }
+
+        let mut guard = InFlightGuard {
+            attempts: &self.failed_attempts,
+            client_key,
+            armed: true,
+        };
+
         let valid = verify_password_hash(&self.password_hash, candidate);
+
         let mut attempts = self.failed_attempts.lock().expect("rate limit lock");
+        guard.armed = false;
+        if let Some(state) = attempts.get_mut(client_key) {
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
+
         if valid {
-            attempts.remove(client_key);
+            if attempts.get(client_key).is_none_or(|s| s.in_flight == 0) {
+                attempts.remove(client_key);
+            } else if let Some(state) = attempts.get_mut(client_key) {
+                state.failures.clear();
+                state.consecutive_failures = 0;
+                state.locked_until = None;
+            }
             info!(client = %client_key, "login succeeded");
             LoginOutcome::Authenticated
         } else {
-            cleanup_failed_attempts(&mut attempts, now);
-            let history = attempts.entry(client_key.to_owned()).or_default();
-            prune_old(history, now);
-            history.push_back(now);
-            warn!(
-                client = %client_key,
-                recent_failures = history.len(),
-                "login failed: invalid password"
-            );
+            let state = attempts
+                .entry(client_key.to_owned())
+                .or_insert_with(|| ClientAttemptState::new(now));
+            prune_old(&mut state.failures, now);
+            state.failures.push_back(now);
+            state.last_activity = now;
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+            if state.failures.len() >= RATE_LIMIT_MAX_FAILURES {
+                let lockout_secs = compute_lockout_secs(state.consecutive_failures);
+                state.locked_until = Some(now + Duration::from_secs(lockout_secs));
+                warn!(
+                    client = %client_key,
+                    recent_failures = state.failures.len(),
+                    consecutive_failures = state.consecutive_failures,
+                    lockout_secs,
+                    "login failed: invalid password (lockout engaged)"
+                );
+            } else {
+                warn!(
+                    client = %client_key,
+                    recent_failures = state.failures.len(),
+                    consecutive_failures = state.consecutive_failures,
+                    "login failed: invalid password"
+                );
+            }
             LoginOutcome::InvalidPassword
         }
     }
@@ -255,20 +378,31 @@ fn prune_old(history: &mut VecDeque<Instant>, now: Instant) {
     }
 }
 
-fn cleanup_failed_attempts(attempts: &mut HashMap<String, VecDeque<Instant>>, now: Instant) {
+fn compute_lockout_secs(consecutive_failures: u32) -> u64 {
+    let tier = (consecutive_failures / RATE_LIMIT_MAX_FAILURES as u32)
+        .saturating_sub(1)
+        .min(4);
+    RATE_LIMIT_WINDOW
+        .as_secs()
+        .saturating_mul(1u64 << tier)
+        .min(MAX_LOCKOUT_SECS)
+}
+
+fn cleanup_failed_attempts(attempts: &mut HashMap<String, ClientAttemptState>, now: Instant) {
     let before = attempts.len();
     if before < MAX_TRACKED_CLIENTS / 2 {
         return;
     }
-    attempts.retain(|_, history| {
-        prune_old(history, now);
-        !history.is_empty()
+    attempts.retain(|_, state| {
+        prune_old(&mut state.failures, now);
+        !state.is_idle_and_expired(now)
     });
     if attempts.len() >= MAX_TRACKED_CLIENTS {
-        // Evict the oldest-activity entries to maintain a hard memory bound.
+        // Evict the oldest-activity idle entries to maintain a hard memory bound.
         let mut by_latest: Vec<(String, Instant)> = attempts
             .iter()
-            .filter_map(|(k, v)| v.back().copied().map(|t| (k.clone(), t)))
+            .filter(|(_, state)| state.in_flight == 0)
+            .map(|(k, state)| (k.clone(), state.last_activity))
             .collect();
         by_latest.sort_by_key(|(_, t)| *t);
         let to_drop = attempts.len().saturating_sub(MAX_TRACKED_CLIENTS / 2);
@@ -419,5 +553,75 @@ mod tests {
             HeaderValue::from_static("https://mirror.example.com:443"),
         );
         assert!(validate_websocket_origin(&headers));
+    }
+
+    #[test]
+    fn concurrent_login_burst_cannot_bypass_rate_limit() {
+        use std::sync::{Arc, Barrier};
+
+        let auth = Arc::new(AuthManager::new("top-secret", false));
+        let threads = 12;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+
+        for _ in 0..threads {
+            let auth = Arc::clone(&auth);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                auth.verify_login("127.0.0.1", "wrong-password")
+            }));
+        }
+
+        let mut invalid = 0;
+        let mut limited = 0;
+        for h in handles {
+            match h.join().unwrap() {
+                LoginOutcome::InvalidPassword => invalid += 1,
+                LoginOutcome::RateLimited { .. } => limited += 1,
+                LoginOutcome::Authenticated => panic!("unexpected auth success"),
+            }
+        }
+        assert_eq!(invalid, RATE_LIMIT_MAX_FAILURES);
+        assert_eq!(limited, threads - RATE_LIMIT_MAX_FAILURES);
+    }
+
+    #[test]
+    fn exponential_backoff_escalates_and_resets_on_success() {
+        let auth = AuthManager::new("top-secret", false);
+        let t0 = Instant::now();
+
+        // First streak: 5 failures -> 60s lockout.
+        for _ in 0..RATE_LIMIT_MAX_FAILURES {
+            assert_eq!(
+                auth.verify_login_at("10.0.0.9", "wrong", t0),
+                LoginOutcome::InvalidPassword
+            );
+        }
+        assert!(matches!(
+            auth.verify_login_at("10.0.0.9", "wrong", t0),
+            LoginOutcome::RateLimited { retry_after_secs } if retry_after_secs == 60
+        ));
+
+        // Second streak right after 60s window expires -> 120s lockout.
+        let t1 = t0 + Duration::from_secs(61);
+        for _ in 0..RATE_LIMIT_MAX_FAILURES {
+            assert_eq!(
+                auth.verify_login_at("10.0.0.9", "wrong", t1),
+                LoginOutcome::InvalidPassword
+            );
+        }
+        assert!(matches!(
+            auth.verify_login_at("10.0.0.9", "wrong", t1),
+            LoginOutcome::RateLimited { retry_after_secs } if retry_after_secs == 120
+        ));
+
+        // After lockout expires, valid login clears streak.
+        let t2 = t1 + Duration::from_secs(121);
+        assert_eq!(
+            auth.verify_login_at("10.0.0.9", "top-secret", t2),
+            LoginOutcome::Authenticated
+        );
+        assert!(auth.failed_attempts.lock().unwrap().is_empty());
     }
 }

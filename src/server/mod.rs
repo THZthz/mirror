@@ -11,7 +11,7 @@ use axum::{
 };
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Semaphore, watch};
 use tracing::{info, warn};
 
 use crate::capture::{
@@ -26,7 +26,7 @@ use crate::transport::{SessionParams, run_wss_session};
 pub mod auth;
 pub mod tls;
 
-use auth::{AuthManager, LoginOutcome, validate_websocket_origin};
+use auth::{AuthManager, LoginOutcome, MAX_CONCURRENT_LOGINS, validate_websocket_origin};
 
 #[derive(Embed)]
 #[folder = "web/dist"]
@@ -181,6 +181,7 @@ pub struct AppState {
     pub backend: Arc<dyn SessionBackend>,
     observed_input: Arc<ObservedInputInjector>,
     clipboard_images: Arc<ClipboardImageStore>,
+    login_semaphore: Arc<Semaphore>,
     active_session: Mutex<Option<ActiveSession>>,
     next_session_id: std::sync::atomic::AtomicU64,
 }
@@ -196,6 +197,7 @@ impl AppState {
             backend,
             observed_input,
             clipboard_images: Arc::new(ClipboardImageStore::new()),
+            login_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_LOGINS)),
             active_session: Mutex::new(None),
             next_session_id: std::sync::atomic::AtomicU64::new(1),
         })
@@ -524,10 +526,29 @@ async fn login_handler(
     let peer_ip = connect_info.map(|Extension(ci)| ci.0.ip());
     let client_key = resolve_login_client_key(&headers, peer_ip, state.config.trust_proxy);
 
+    let Ok(_login_permit) = Arc::clone(&state.login_semaphore).try_acquire_owned() else {
+        warn!(
+            client = %client_key,
+            max_concurrent = MAX_CONCURRENT_LOGINS,
+            "login rejected: concurrent verification capacity saturated"
+        );
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(ErrorResponse {
+                error: "too many concurrent login attempts; retry shortly".to_owned(),
+            }),
+        )
+            .into_response();
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return resp;
+    };
+
     let auth_state = Arc::clone(&state);
     let auth_client_key = client_key.clone();
     let password = body.password;
     let outcome = match tokio::task::spawn_blocking(move || {
+        let _permit = _login_permit;
         auth_state.auth.verify_login(&auth_client_key, &password)
     })
     .await
@@ -1159,5 +1180,32 @@ mod tests {
         );
         state.clear_session(second_id).await;
         assert!(state.active_session.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn login_handler_rejects_when_concurrency_semaphore_is_saturated() {
+        let state = AppState::new(test_config(), Arc::new(SyntheticSessionBackend::new(640, 360)));
+        let _held = state
+            .login_semaphore
+            .acquire_many(MAX_CONCURRENT_LOGINS as u32)
+            .await
+            .unwrap();
+        let app = Router::new()
+            .route("/api/login", post(login_handler))
+            .with_state(Arc::clone(&state));
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"test-password"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "1");
     }
 }
