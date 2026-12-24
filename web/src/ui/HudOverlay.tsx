@@ -53,7 +53,7 @@ const INITIAL_COLLAPSE_DELAY_MS = 4000;
 const LEAVE_COLLAPSE_DELAY_MS = 1200;
 
 const iconButtonBase =
-  "inline-flex h-6 w-6 items-center justify-center rounded-full text-neutral-300 transition hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/30";
+  "inline-flex h-7 w-7 items-center justify-center rounded-full text-[#C4C7C5] transition-colors hover:bg-[#333537] hover:text-[#E3E3E3] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA]";
 
 export function HudOverlay({
   hostInputStatus,
@@ -151,8 +151,6 @@ export function HudOverlay({
   }
 
   function handleExpandClick() {
-    // Collapsed button unmounts on expand, so clear stale focus tracking and
-    // avoid pinning hoveredRef (which never clears on touch/keyboard).
     focusedRef.current = false;
     setExpanded(true);
     if (hoveredRef.current) {
@@ -219,7 +217,7 @@ export function HudOverlay({
 
   return (
     <div
-      className="fixed top-0 left-1/2 z-20 flex -translate-x-1/2 justify-center pt-1.5"
+      className="fixed top-0 left-1/2 z-20 flex -translate-x-1/2 justify-center pt-2"
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
       onFocusCapture={handleFocusCapture}
@@ -236,36 +234,39 @@ export function HudOverlay({
               ? `No fresh frame for ${staleFrameSec}s — hover or click to expand status bar`
               : "Hover or click to expand status bar"
           }
-          className="inline-flex h-5 items-center gap-1.5 rounded-full border border-white/10 bg-neutral-950/60 px-2.5 text-neutral-400 opacity-55 shadow-sm backdrop-blur-md transition hover:text-neutral-200 hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/30"
+          className="inline-flex h-6 items-center gap-1.5 rounded-full border border-[#444746] bg-[#1E1F20] px-3 text-[#C4C7C5] opacity-80 shadow-[0_1px_3px_rgba(0,0,0,0.4)] transition hover:bg-[#282A2C] hover:text-[#E3E3E3] hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA]"
         >
           <span
             aria-hidden="true"
-            className={`h-1.5 w-1.5 rounded-full ${
-              staleFrameSec !== null ? "bg-amber-400" : "bg-emerald-400"
+            className={`h-2 w-2 rounded-full ${
+              staleFrameSec !== null ? "bg-[#FDD663]" : "bg-[#81C995]"
             }`}
           />
           {keyboardLocked && (
-            <Lock className="h-2.5 w-2.5 text-emerald-300" strokeWidth={2} aria-hidden="true" />
+            <Lock className="h-3 w-3 text-[#81C995]" strokeWidth={2} aria-hidden="true" />
           )}
-          <ChevronDown className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+          <ChevronDown className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
         </button>
       ) : (
-        <div className="flex items-center gap-1 rounded-full border border-white/10 bg-neutral-950/75 px-2.5 py-1 text-[11px] text-neutral-300 shadow-sm backdrop-blur-md transition">
+        <div className="flex items-center gap-1.5 rounded-full border border-[#444746] bg-[#1E1F20] px-3 py-1 text-[12px] text-[#E3E3E3] shadow-[0_2px_6px_rgba(0,0,0,0.45)]">
           <span
             aria-hidden="true"
-            className={`mr-0.5 h-1.5 w-1.5 shrink-0 rounded-full ${
-              status === "connected" ? "bg-emerald-400" : "animate-pulse bg-amber-400"
+            className={`h-2 w-2 shrink-0 rounded-full ${
+              status === "connected" ? "bg-[#81C995]" : "animate-pulse bg-[#FDD663]"
             }`}
           />
           <span
-            className="font-mono tracking-tight whitespace-nowrap text-neutral-300/90 tabular-nums"
+            className="font-mono text-[11.5px] tracking-tight whitespace-nowrap text-[#E3E3E3] tabular-nums"
             title={`Bitrate: ${mbps} / ${targetMbps} Mbps`}
           >
             {resolution} · {codecLabel(stats.videoCodec)}
             {isWebGpu && (
               <>
                 {" "}
-                · <span className="text-sky-300/90">GPU</span>
+                ·{" "}
+                <span className="rounded-full bg-[#004A77] px-1.5 py-0.5 text-[10px] font-medium text-[#C2E7FF]">
+                  GPU
+                </span>
               </>
             )}{" "}
             · {stats.fps}fps · {mbps}M · {stats.rttMs}ms
@@ -274,8 +275,10 @@ export function HudOverlay({
           {hostInputStatus && (
             <span
               data-testid="host-input-status"
-              className={`ml-1 inline-flex items-center gap-1 font-mono whitespace-nowrap tabular-nums ${
-                hostInputStatus.post_event_access === false ? "text-rose-300" : "text-neutral-400"
+              className={`ml-0.5 inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[11px] whitespace-nowrap tabular-nums ${
+                hostInputStatus.post_event_access === false
+                  ? "bg-[#8C1D18]/45 text-[#F9DEDC]"
+                  : "bg-[#282A2C] text-[#C4C7C5]"
               }`}
               title={
                 hostInputStatus.post_event_access === false
@@ -287,13 +290,13 @@ export function HudOverlay({
             >
               {hostInputStatus.post_event_access === false ? (
                 <>
-                  <AlertTriangle className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                  <AlertTriangle className="h-3 w-3 shrink-0" strokeWidth={2} aria-hidden="true" />
                   <span>Input denied</span>
                 </>
               ) : (
                 <>
                   <MousePointerClick
-                    className="h-3 w-3 shrink-0 opacity-75"
+                    className="h-3 w-3 shrink-0 text-[#8E918F]"
                     strokeWidth={1.75}
                     aria-hidden="true"
                   />
@@ -304,7 +307,7 @@ export function HudOverlay({
                 </>
               )}
               {staleFrameSec !== null && (
-                <span className="text-amber-300/90">· {staleFrameSec}s</span>
+                <span className="text-[#FDD663]">· {staleFrameSec}s</span>
               )}
             </span>
           )}
@@ -313,13 +316,13 @@ export function HudOverlay({
             <span
               title="Keyboard Lock active — hold Escape to exit fullscreen"
               aria-label="Keys Locked"
-              className="ml-0.5 inline-flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-300"
+              className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-[#0F5223] text-[#81C995]"
             >
-              <Lock className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+              <Lock className="h-3 w-3" strokeWidth={2} aria-hidden="true" />
             </span>
           )}
 
-          <span className="mx-1 h-3 w-px bg-white/10" aria-hidden="true" />
+          <span className="mx-0.5 h-4 w-px bg-[#444746]" aria-hidden="true" />
 
           <div className="flex items-center gap-0.5">
             {opusSupported && (
@@ -331,7 +334,7 @@ export function HudOverlay({
                 title={audioEnabled ? "Mute audio" : "Enable audio"}
                 className={`${iconButtonBase} ${
                   audioEnabled
-                    ? "bg-sky-500/20 text-sky-300 hover:bg-sky-500/30 hover:text-sky-200"
+                    ? "bg-[#004A77] text-[#C2E7FF] hover:bg-[#005B91] hover:text-white"
                     : ""
                 }`}
               >
@@ -398,7 +401,9 @@ export function HudOverlay({
               aria-pressed={pinned}
               title={pinned ? "Unpin status bar (enable auto-collapse)" : "Pin status bar open"}
               className={`${iconButtonBase} ${
-                pinned ? "bg-white/15 text-white" : "text-neutral-400"
+                pinned
+                  ? "bg-[#004A77] text-[#C2E7FF] hover:bg-[#005B91] hover:text-white"
+                  : ""
               }`}
             >
               {pinned ? (
@@ -414,7 +419,7 @@ export function HudOverlay({
               onClick={onDisconnect}
               aria-label="Disconnect"
               title="Disconnect"
-              className="inline-flex h-6 w-6 items-center justify-center rounded-full text-rose-400 transition hover:bg-rose-500/20 hover:text-rose-300 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-rose-400/40"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[#F28B82] transition-colors hover:bg-[#8C1D18]/45 hover:text-[#F9DEDC] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F28B82]"
             >
               <Power className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
             </button>

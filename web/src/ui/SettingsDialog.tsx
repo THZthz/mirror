@@ -1,5 +1,17 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import {
+  Check,
+  ClipboardCopy,
+  ClipboardPaste,
+  Keyboard,
+  Monitor,
+  SlidersHorizontal,
+  Sparkles,
+  Volume2,
+  VolumeX,
+  X,
+} from "lucide-react";
+import {
   resolveModifierMode,
   type CodecPreferenceWire,
   type ModifierMapSetting,
@@ -182,267 +194,388 @@ export function SettingsDialog({
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-30 bg-black/60 backdrop-blur-xs" />
-        <Dialog.Content className="fixed top-1/2 left-1/2 z-40 max-h-[85vh] w-full max-w-lg -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-2xl border border-neutral-800 bg-neutral-900 p-6 text-neutral-100 shadow-2xl">
-          <Dialog.Title className="text-base font-semibold">Stream Settings</Dialog.Title>
-          <Dialog.Description className="mt-1 text-xs text-neutral-400">
-            Configure bitrate, resolution scaling, codec negotiation, image enhancement, display,
-            keyboard, audio, and clipboard.
-          </Dialog.Description>
-
-          {/* Bitrate Preset */}
-          <div className="mt-4">
-            <h3 className="text-xs font-medium text-neutral-300">Bitrate Target (Adaptive)</h3>
-            <div className="mt-2 grid grid-cols-3 gap-2">
-              {PRESETS.map((item) => (
-                <button
-                  key={item.value}
-                  type="button"
-                  onClick={() => handlePreset(item.value)}
-                  className={`rounded-lg border px-3 py-2 text-left text-xs transition ${
-                    preset === item.value
-                      ? "border-sky-500 bg-sky-500/10 text-white"
-                      : "border-neutral-800 bg-neutral-950/60 text-neutral-300 hover:border-neutral-700"
-                  }`}
-                >
-                  <div className="font-medium">{item.label}</div>
-                  <div className="mt-0.5 text-[11px] text-neutral-400">{item.detail}</div>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Resolution Scale */}
-          <div className="mt-4">
-            <h3 className="text-xs font-medium text-neutral-300">Resolution Scale</h3>
-            <div className="mt-2 grid grid-cols-3 gap-2">
-              {SCALES.map((item) => (
-                <button
-                  key={item.value}
-                  type="button"
-                  onClick={() => handleScale(item.value)}
-                  className={`rounded-lg border px-3 py-2 text-center text-xs font-medium transition ${
-                    resolutionScale === item.value
-                      ? "border-sky-500 bg-sky-500/10 text-white"
-                      : "border-neutral-800 bg-neutral-950/60 text-neutral-300 hover:border-neutral-700"
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Video Codec */}
-          <div className="mt-4">
-            <h3 className="text-xs font-medium text-neutral-300">
-              Video Codec (HEVC 4:2:2: {capabilities.hevc422 ? "supported" : "no"} · HEVC:{" "}
-              {capabilities.hevc420 ? "supported" : "no"})
-            </h3>
-            <div className="mt-2 grid grid-cols-4 gap-2">
-              {CODECS.map((item) => {
-                const disabled =
-                  (item.value === "hevc_422" && !capabilities.hevc422) ||
-                  (item.value === "hevc_420" && !capabilities.hevc420);
-                return (
-                  <button
-                    key={item.value}
-                    type="button"
-                    disabled={disabled}
-                    onClick={() => handleCodec(item.value)}
-                    className={`rounded-lg border px-2 py-2 text-center text-xs font-medium transition ${
-                      codecPreference === item.value
-                        ? "border-sky-500 bg-sky-500/10 text-white"
-                        : disabled
-                          ? "cursor-not-allowed border-neutral-900 bg-neutral-950/30 text-neutral-600"
-                          : "border-neutral-800 bg-neutral-950/60 text-neutral-300 hover:border-neutral-700"
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Image Enhancement */}
-          <div className="mt-4 border-t border-neutral-800 pt-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-medium text-neutral-300">Image Enhancement</h3>
-              {isCanvas2DFallback && (
-                <span className="rounded bg-neutral-800 px-1.5 py-0.5 text-[10px] font-medium text-neutral-400">
-                  Requires WebGPU
-                </span>
-              )}
-            </div>
-
-            {/* CAS Sharpness */}
-            <div className={`mt-2.5 ${isCanvas2DFallback ? "opacity-50" : ""}`}>
-              <div className="flex items-center justify-between text-[11px] text-neutral-400">
-                <label htmlFor="cas-sharpness-slider">CAS Sharpness</label>
-                <span className="font-mono tabular-nums text-neutral-300">{casPercent}%</span>
+        <Dialog.Overlay className="fixed inset-0 z-30 bg-black/55" />
+        <Dialog.Content className="fixed top-1/2 left-1/2 z-40 flex max-h-[86vh] w-[calc(100vw-2rem)] max-w-[540px] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-[28px] border border-[#444746] bg-[#1E1F20] text-[#E3E3E3] shadow-[0_8px_24px_rgba(0,0,0,0.5)] focus:outline-none">
+          {/* Header */}
+          <div className="flex items-start justify-between gap-4 border-b border-[#333537] px-6 pt-5 pb-4">
+            <div className="flex items-start gap-3">
+              <div className="mt-0.5 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#004A77] text-[#C2E7FF]">
+                <SlidersHorizontal className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
               </div>
-              <input
-                id="cas-sharpness-slider"
-                type="range"
-                aria-label="CAS Sharpness"
-                min={0}
-                max={100}
-                step={5}
-                disabled={isCanvas2DFallback}
-                value={casPercent}
-                onChange={(e) => handleCasSharpness(Number(e.target.value) / 100)}
-                className="mt-1.5 h-1.5 w-full cursor-pointer accent-sky-500 disabled:cursor-not-allowed"
-              />
-              <div className="mt-2 grid grid-cols-4 gap-2">
-                {CAS_PRESETS.map((item) => {
-                  const active = Math.abs(casSharpness - item.value) < 0.001;
+              <div>
+                <Dialog.Title className="text-[18px] leading-6 font-medium tracking-[-0.01em] text-[#E3E3E3]">
+                  Stream Settings
+                </Dialog.Title>
+                <Dialog.Description className="mt-0.5 text-xs text-[#C4C7C5]">
+                  Configure bitrate, scaling, codec, WebGPU enhancement, display, input, and audio.
+                </Dialog.Description>
+              </div>
+            </div>
+            <Dialog.Close
+              aria-label="Close settings"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#C4C7C5] transition-colors hover:bg-[#333537] hover:text-[#E3E3E3] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA]"
+            >
+              <X className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
+            </Dialog.Close>
+          </div>
+
+          {/* Scrollable Body */}
+          <div className="md-scroll flex-1 space-y-4 overflow-y-auto px-6 py-4">
+            {/* Stream Quality & Codec Card */}
+            <section className="space-y-4 rounded-2xl bg-[#282A2C] p-4">
+              {/* Bitrate Preset */}
+              <div>
+                <h3 className="text-xs font-medium tracking-[0.01em] text-[#E3E3E3]">
+                  Bitrate Target (Adaptive)
+                </h3>
+                <div className="mt-2 grid grid-cols-3 gap-2">
+                  {PRESETS.map((item) => {
+                    const active = preset === item.value;
+                    return (
+                      <button
+                        key={item.value}
+                        type="button"
+                        onClick={() => handlePreset(item.value)}
+                        className={`flex flex-col items-start rounded-xl border px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA] ${
+                          active
+                            ? "border-[#A8C7FA] bg-[#004A77] text-[#C2E7FF]"
+                            : "border-[#444746] bg-[#1E1F20] text-[#E3E3E3] hover:bg-[#333537]"
+                        }`}
+                      >
+                        <div className="flex w-full items-center justify-between text-xs font-medium">
+                          <span>{item.label}</span>
+                          {active && (
+                            <Check className="h-3.5 w-3.5 text-[#A8C7FA]" strokeWidth={2.5} aria-hidden="true" />
+                          )}
+                        </div>
+                        <div
+                          className={`mt-0.5 text-[11px] tabular-nums ${
+                            active ? "text-[#C2E7FF]/80" : "text-[#C4C7C5]"
+                          }`}
+                        >
+                          {item.detail}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Resolution Scale (Material 3 Segmented Button) */}
+              <div>
+                <h3 className="text-xs font-medium tracking-[0.01em] text-[#E3E3E3]">
+                  Resolution Scale
+                </h3>
+                <div className="mt-2 grid grid-cols-3 divide-x divide-[#444746] overflow-hidden rounded-full border border-[#444746] bg-[#1E1F20]">
+                  {SCALES.map((item) => {
+                    const active = resolutionScale === item.value;
+                    return (
+                      <button
+                        key={item.value}
+                        type="button"
+                        onClick={() => handleScale(item.value)}
+                        className={`px-3 py-2 text-center text-xs font-medium transition-colors focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#A8C7FA] ${
+                          active
+                            ? "bg-[#004A77] text-[#C2E7FF]"
+                            : "text-[#E3E3E3] hover:bg-[#333537]"
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Video Codec */}
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-medium tracking-[0.01em] text-[#E3E3E3]">
+                    Video Codec
+                  </h3>
+                  <span className="text-[11px] text-[#C4C7C5]">
+                    HEVC 4:2:2: {capabilities.hevc422 ? "supported" : "no"} · HEVC:{" "}
+                    {capabilities.hevc420 ? "supported" : "no"}
+                  </span>
+                </div>
+                <div className="mt-2 grid grid-cols-4 gap-2">
+                  {CODECS.map((item) => {
+                    const disabled =
+                      (item.value === "hevc_422" && !capabilities.hevc422) ||
+                      (item.value === "hevc_420" && !capabilities.hevc420);
+                    const active = codecPreference === item.value;
+                    return (
+                      <button
+                        key={item.value}
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => handleCodec(item.value)}
+                        className={`rounded-full border px-2 py-1.5 text-center text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA] ${
+                          active
+                            ? "border-[#A8C7FA] bg-[#004A77] text-[#C2E7FF]"
+                            : disabled
+                              ? "cursor-not-allowed border-[#333537] bg-[#1E1F20]/60 text-[#5F6368]"
+                              : "border-[#444746] bg-[#1E1F20] text-[#E3E3E3] hover:bg-[#333537]"
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </section>
+
+            {/* Image Enhancement Card */}
+            <section className="space-y-3.5 rounded-2xl bg-[#282A2C] p-4">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5 text-[#A8C7FA]" strokeWidth={2} aria-hidden="true" />
+                  <h3 className="text-xs font-medium tracking-[0.01em] text-[#E3E3E3]">
+                    Image Enhancement
+                  </h3>
+                </div>
+                {isCanvas2DFallback && (
+                  <span className="rounded-full bg-[#333537] px-2.5 py-0.5 text-[11px] font-medium text-[#C4C7C5]">
+                    Requires WebGPU
+                  </span>
+                )}
+              </div>
+
+              {/* CAS Sharpness */}
+              <div className={isCanvas2DFallback ? "opacity-50" : ""}>
+                <div className="flex items-center justify-between text-xs">
+                  <label htmlFor="cas-sharpness-slider" className="text-[#C4C7C5]">
+                    CAS Sharpness
+                  </label>
+                  <span className="rounded-full bg-[#1E1F20] px-2 py-0.5 font-mono text-[11px] text-[#A8C7FA] tabular-nums">
+                    {casPercent}%
+                  </span>
+                </div>
+                <input
+                  id="cas-sharpness-slider"
+                  type="range"
+                  aria-label="CAS Sharpness"
+                  min={0}
+                  max={100}
+                  step={5}
+                  disabled={isCanvas2DFallback}
+                  value={casPercent}
+                  onChange={(e) => handleCasSharpness(Number(e.target.value) / 100)}
+                  className="md-slider mt-2.5 w-full disabled:cursor-not-allowed"
+                />
+                <div className="mt-2.5 grid grid-cols-4 gap-2">
+                  {CAS_PRESETS.map((item) => {
+                    const active = Math.abs(casSharpness - item.value) < 0.001;
+                    return (
+                      <button
+                        key={item.value}
+                        type="button"
+                        disabled={isCanvas2DFallback}
+                        onClick={() => handleCasSharpness(item.value)}
+                        className={`rounded-full border px-2 py-1.5 text-center text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA] ${
+                          active && !isCanvas2DFallback
+                            ? "border-[#A8C7FA] bg-[#004A77] text-[#C2E7FF]"
+                            : isCanvas2DFallback
+                              ? "cursor-not-allowed border-[#333537] bg-[#1E1F20]/60 text-[#5F6368]"
+                              : "border-[#444746] bg-[#1E1F20] text-[#E3E3E3] hover:bg-[#333537]"
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Scaling Filter */}
+              <div className={isCanvas2DFallback ? "opacity-50" : ""}>
+                <div className="text-xs text-[#C4C7C5]">Scaling Filter</div>
+                <div className="mt-2 grid grid-cols-4 divide-x divide-[#444746] overflow-hidden rounded-full border border-[#444746] bg-[#1E1F20]">
+                  {SCALING_MODES.map((item) => {
+                    const active = scalingMode === item.value && !isCanvas2DFallback;
+                    return (
+                      <button
+                        key={item.value}
+                        type="button"
+                        disabled={isCanvas2DFallback}
+                        onClick={() => handleScalingMode(item.value)}
+                        className={`px-2 py-1.5 text-center text-xs font-medium transition-colors focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#A8C7FA] ${
+                          active
+                            ? "bg-[#004A77] text-[#C2E7FF]"
+                            : isCanvas2DFallback
+                              ? "cursor-not-allowed text-[#5F6368]"
+                              : "text-[#E3E3E3] hover:bg-[#333537]"
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Pipeline Status */}
+              <div>
+                <div className="text-[11px] text-[#C4C7C5]">Pipeline Status</div>
+                <div
+                  data-testid="pipeline-status"
+                  title={pipelineStatusText}
+                  className="mt-1.5 truncate rounded-xl border border-[#333537] bg-[#131314] px-3 py-2 font-mono text-[11px] text-[#C4C7C5] tabular-nums"
+                >
+                  {pipelineStatusText}
+                </div>
+              </div>
+            </section>
+
+            {/* Multi-display Picker */}
+            {displays.length > 0 && (
+              <section className="space-y-2.5 rounded-2xl bg-[#282A2C] p-4">
+                <div className="flex items-center gap-1.5">
+                  <Monitor className="h-3.5 w-3.5 text-[#A8C7FA]" strokeWidth={2} aria-hidden="true" />
+                  <h3 className="text-xs font-medium tracking-[0.01em] text-[#E3E3E3]">Display</h3>
+                </div>
+                <div className="space-y-1.5">
+                  {displays.map((d, idx) => {
+                    const active = idx === activeDisplayIndex;
+                    return (
+                      <button
+                        key={d.id}
+                        type="button"
+                        onClick={() => onDisplaySelect(d.id)}
+                        className={`flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA] ${
+                          active
+                            ? "border-[#A8C7FA] bg-[#004A77] text-[#C2E7FF]"
+                            : "border-[#444746] bg-[#1E1F20] text-[#E3E3E3] hover:bg-[#333537]"
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 font-medium">
+                          <span
+                            aria-hidden="true"
+                            className={`inline-flex h-4 w-4 items-center justify-center rounded-full border ${
+                              active ? "border-[#A8C7FA]" : "border-[#8E918F]"
+                            }`}
+                          >
+                            {active && <span className="h-2 w-2 rounded-full bg-[#A8C7FA]" />}
+                          </span>
+                          {d.name}
+                        </span>
+                        <span
+                          className={`font-mono text-[11px] tabular-nums ${
+                            active ? "text-[#C2E7FF]/85" : "text-[#C4C7C5]"
+                          }`}
+                        >
+                          {d.pixel_width}x{d.pixel_height} ({d.scale_factor}x)
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
+            {/* Modifier Remapping */}
+            <section className="space-y-2.5 rounded-2xl bg-[#282A2C] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Keyboard className="h-3.5 w-3.5 text-[#A8C7FA]" strokeWidth={2} aria-hidden="true" />
+                  <h3 className="text-xs font-medium tracking-[0.01em] text-[#E3E3E3]">
+                    Modifier Remapping
+                  </h3>
+                </div>
+                <span className="rounded-full bg-[#1E1F20] px-2.5 py-0.5 text-[11px] text-[#C4C7C5]">
+                  Active: {effectiveMod.replaceAll("_", " ")}
+                </span>
+              </div>
+              <div className="space-y-1.5">
+                {MODIFIER_MODES.map((item) => {
+                  const active = modifierMode === item.value;
                   return (
                     <button
                       key={item.value}
                       type="button"
-                      disabled={isCanvas2DFallback}
-                      onClick={() => handleCasSharpness(item.value)}
-                      className={`rounded-lg border px-2 py-1.5 text-center text-[11px] font-medium transition ${
-                        active && !isCanvas2DFallback
-                          ? "border-sky-500 bg-sky-500/10 text-white"
-                          : isCanvas2DFallback
-                            ? "cursor-not-allowed border-neutral-900 bg-neutral-950/30 text-neutral-600"
-                            : "border-neutral-800 bg-neutral-950/60 text-neutral-300 hover:border-neutral-700"
+                      onClick={() => handleModifier(item.value)}
+                      className={`flex w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA] ${
+                        active
+                          ? "border-[#A8C7FA] bg-[#004A77] text-[#C2E7FF]"
+                          : "border-[#444746] bg-[#1E1F20] text-[#E3E3E3] hover:bg-[#333537]"
                       }`}
                     >
-                      {item.label}
+                      <span className="flex items-center gap-2.5 font-medium">
+                        <span
+                          aria-hidden="true"
+                          className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
+                            active ? "border-[#A8C7FA]" : "border-[#8E918F]"
+                          }`}
+                        >
+                          {active && <span className="h-2 w-2 rounded-full bg-[#A8C7FA]" />}
+                        </span>
+                        {item.label}
+                      </span>
+                      <span
+                        className={`text-right text-[11px] ${
+                          active ? "text-[#C2E7FF]/80" : "text-[#C4C7C5]"
+                        }`}
+                      >
+                        {item.detail}
+                      </span>
                     </button>
                   );
                 })}
               </div>
-            </div>
+            </section>
 
-            {/* Scaling Filter */}
-            <div className={`mt-3 ${isCanvas2DFallback ? "opacity-50" : ""}`}>
-              <div className="text-[11px] text-neutral-400">Scaling Filter</div>
-              <div className="mt-1.5 grid grid-cols-4 gap-2">
-                {SCALING_MODES.map((item) => (
-                  <button
-                    key={item.value}
-                    type="button"
-                    disabled={isCanvas2DFallback}
-                    onClick={() => handleScalingMode(item.value)}
-                    className={`rounded-lg border px-2 py-1.5 text-center text-xs font-medium transition ${
-                      scalingMode === item.value && !isCanvas2DFallback
-                        ? "border-sky-500 bg-sky-500/10 text-white"
-                        : isCanvas2DFallback
-                          ? "cursor-not-allowed border-neutral-900 bg-neutral-950/30 text-neutral-600"
-                          : "border-neutral-800 bg-neutral-950/60 text-neutral-300 hover:border-neutral-700"
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Pipeline Status */}
-            <div className="mt-3">
-              <div className="text-[11px] text-neutral-400">Pipeline Status</div>
-              <div
-                data-testid="pipeline-status"
-                title={pipelineStatusText}
-                className="mt-1 truncate rounded-lg border border-neutral-800 bg-neutral-950/70 px-3 py-1.5 font-mono text-[11px] text-neutral-300 tabular-nums"
-              >
-                {pipelineStatusText}
-              </div>
-            </div>
-          </div>
-
-          {/* Multi-display Picker */}
-          {displays.length > 0 && (
-            <div className="mt-4">
-              <h3 className="text-xs font-medium text-neutral-300">Display</h3>
-              <div className="mt-2 space-y-1.5">
-                {displays.map((d, idx) => (
-                  <button
-                    key={d.id}
-                    type="button"
-                    onClick={() => onDisplaySelect(d.id)}
-                    className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left text-xs transition ${
-                      idx === activeDisplayIndex
-                        ? "border-sky-500 bg-sky-500/10 text-white"
-                        : "border-neutral-800 bg-neutral-950/60 text-neutral-300 hover:border-neutral-700"
-                    }`}
-                  >
-                    <span className="font-medium">{d.name}</span>
-                    <span className="text-neutral-400">
-                      {d.pixel_width}x{d.pixel_height} ({d.scale_factor}x)
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Modifier Remapping */}
-          <div className="mt-4">
-            <h3 className="text-xs font-medium text-neutral-300">
-              Modifier Remapping (Active: {effectiveMod.replaceAll("_", " ")})
-            </h3>
-            <div className="mt-2 space-y-1.5">
-              {MODIFIER_MODES.map((item) => (
-                <button
-                  key={item.value}
-                  type="button"
-                  onClick={() => handleModifier(item.value)}
-                  className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left text-xs transition ${
-                    modifierMode === item.value
-                      ? "border-sky-500 bg-sky-500/10 text-white"
-                      : "border-neutral-800 bg-neutral-950/60 text-neutral-300 hover:border-neutral-700"
-                  }`}
-                >
-                  <span className="font-medium">{item.label}</span>
-                  <span className="text-[11px] text-neutral-400">{item.detail}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Audio & Clipboard */}
-          <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-neutral-800 pt-4">
-            <button
-              type="button"
-              disabled={!capabilities.opusAudio}
-              onClick={onToggleAudio}
-              className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
-                audioEnabled
-                  ? "border-sky-500 bg-sky-500/15 text-sky-200"
-                  : capabilities.opusAudio
-                    ? "border-neutral-800 bg-neutral-950/60 text-neutral-200 hover:border-neutral-700"
-                    : "cursor-not-allowed border-neutral-900 text-neutral-600"
-              }`}
-            >
-              {audioEnabled ? "System Audio: On" : "System Audio: Off"}
-            </button>
-            <button
-              type="button"
-              onClick={onSyncClipboardToHost}
-              className="rounded-lg border border-neutral-800 bg-neutral-950/60 px-3 py-1.5 text-xs font-medium text-neutral-200 hover:border-neutral-700"
-            >
-              Send Clipboard to Mac
-            </button>
-            {remoteClipboard && (
+            {/* Audio & Clipboard */}
+            <section className="flex flex-wrap items-center gap-2 rounded-2xl bg-[#282A2C] p-4">
               <button
                 type="button"
-                onClick={onCopyRemoteClipboard}
-                className="rounded-lg border border-neutral-800 bg-neutral-950/60 px-3 py-1.5 text-xs font-medium text-neutral-200 hover:border-neutral-700"
+                disabled={!capabilities.opusAudio}
+                onClick={onToggleAudio}
+                className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA] ${
+                  audioEnabled
+                    ? "border-[#A8C7FA] bg-[#004A77] text-[#C2E7FF]"
+                    : capabilities.opusAudio
+                      ? "border-[#444746] bg-[#1E1F20] text-[#E3E3E3] hover:bg-[#333537]"
+                      : "cursor-not-allowed border-[#333537] bg-[#1E1F20]/60 text-[#5F6368]"
+                }`}
               >
-                {remoteClipboard.kind === "image"
-                  ? "Copy Mac Clipboard (Image)"
-                  : "Copy Mac Clipboard"}
+                {audioEnabled ? (
+                  <Volume2 className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
+                ) : (
+                  <VolumeX className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
+                )}
+                <span>{audioEnabled ? "System Audio: On" : "System Audio: Off"}</span>
               </button>
-            )}
+
+              <button
+                type="button"
+                onClick={onSyncClipboardToHost}
+                className="inline-flex items-center gap-2 rounded-full border border-[#444746] bg-[#1E1F20] px-3.5 py-2 text-xs font-medium text-[#E3E3E3] transition-colors hover:bg-[#333537] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA]"
+              >
+                <ClipboardPaste className="h-3.5 w-3.5 text-[#A8C7FA]" strokeWidth={2} aria-hidden="true" />
+                <span>Send Clipboard to Mac</span>
+              </button>
+
+              {remoteClipboard && (
+                <button
+                  type="button"
+                  onClick={onCopyRemoteClipboard}
+                  className="inline-flex items-center gap-2 rounded-full border border-[#444746] bg-[#1E1F20] px-3.5 py-2 text-xs font-medium text-[#E3E3E3] transition-colors hover:bg-[#333537] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA]"
+                >
+                  <ClipboardCopy className="h-3.5 w-3.5 text-[#A8C7FA]" strokeWidth={2} aria-hidden="true" />
+                  <span>
+                    {remoteClipboard.kind === "image"
+                      ? "Copy Mac Clipboard (Image)"
+                      : "Copy Mac Clipboard"}
+                  </span>
+                </button>
+              )}
+            </section>
           </div>
 
-          <div className="mt-5 flex justify-end">
-            <Dialog.Close className="rounded-lg bg-neutral-800 px-3 py-1.5 text-xs font-medium text-neutral-200 hover:bg-neutral-700">
+          {/* Footer */}
+          <div className="flex justify-end border-t border-[#333537] bg-[#1E1F20] px-6 py-4">
+            <Dialog.Close className="rounded-full bg-[#A8C7FA] px-6 py-2 text-xs font-medium text-[#062E6F] transition-colors hover:bg-[#D3E3FD] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA] focus-visible:ring-offset-2 focus-visible:ring-offset-[#1E1F20]">
               Done
             </Dialog.Close>
           </div>

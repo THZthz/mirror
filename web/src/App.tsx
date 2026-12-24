@@ -265,7 +265,7 @@ export function App() {
   }
 
   return (
-    <div className="relative flex h-screen w-screen items-center justify-center overflow-hidden bg-black select-none">
+    <div className="relative flex h-screen w-screen items-center justify-center overflow-hidden bg-[#131314] select-none">
       {/* Hidden editable target so desktop Chrome/Edge OS IME composition works cleanly. */}
       <textarea
         ref={imeInputRef}
