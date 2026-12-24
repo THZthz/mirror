@@ -203,6 +203,10 @@ pub struct Config {
     #[arg(long, env = "MIRROR_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
 
+    /// Directory for persistent runtime state such as login attempt logs (defaults to $XDG_STATE_HOME/mirror or ~/.local/state/mirror)
+    #[arg(long, env = "MIRROR_STATE_DIR")]
+    pub state_dir: Option<PathBuf>,
+
     /// Disable TLS (only allowed when binding to loopback, e.g. behind Tailscale Serve / Vite proxy)
     #[arg(long, env = "MIRROR_NO_TLS", default_value_t = false)]
     pub no_tls: bool,
@@ -257,6 +261,40 @@ impl Config {
         }
         PathBuf::from(".")
     }
+
+    /// Resolves the XDG state directory (`$XDG_STATE_HOME/mirror`, falling back to
+    /// `$HOME/.local/state/mirror`) unless explicitly overridden by `--state-dir`.
+    pub fn resolved_state_dir(&self) -> PathBuf {
+        resolve_state_dir_with(
+            self.state_dir.as_deref(),
+            std::env::var("XDG_STATE_HOME").ok().as_deref(),
+            std::env::var("HOME").ok().as_deref(),
+        )
+    }
+}
+
+fn resolve_state_dir_with(
+    override_dir: Option<&std::path::Path>,
+    xdg_state_home: Option<&str>,
+    home: Option<&str>,
+) -> PathBuf {
+    if let Some(dir) = override_dir {
+        return dir.to_path_buf();
+    }
+    // Per the XDG Base Directory Specification, relative XDG_STATE_HOME values must be ignored.
+    if let Some(xdg) = xdg_state_home.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = PathBuf::from(xdg);
+        if candidate.is_absolute() {
+            return candidate.join("mirror");
+        }
+    }
+    if let Some(home_dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(home_dir)
+            .join(".local")
+            .join("state")
+            .join("mirror");
+    }
+    PathBuf::from(".")
 }
 
 #[cfg(test)]
@@ -276,6 +314,7 @@ mod tests {
             color_range: ColorRange::Full,
             tls_sans: vec!["localhost".into()],
             data_dir: None,
+            state_dir: None,
             no_tls: true,
             trust_proxy: false,
             synthetic: false,
@@ -407,5 +446,32 @@ mod tests {
         // Valid 20-byte RFC 6238 secret with spaces/lowercase.
         cfg.totp_secret = Some("gezd gnbs gy3t qojq gezd gnbs gy3t qojq".into());
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn resolves_xdg_state_dir_with_fallback_and_override() {
+        let override_path = PathBuf::from("/tmp/custom-mirror-state");
+        assert_eq!(
+            resolve_state_dir_with(
+                Some(&override_path),
+                Some("/var/state"),
+                Some("/Users/alice")
+            ),
+            override_path
+        );
+        assert_eq!(
+            resolve_state_dir_with(None, Some("/var/state"), Some("/Users/alice")),
+            PathBuf::from("/var/state/mirror")
+        );
+        // Relative XDG_STATE_HOME must be ignored per XDG Base Directory Specification.
+        assert_eq!(
+            resolve_state_dir_with(None, Some("relative/state"), Some("/Users/alice")),
+            PathBuf::from("/Users/alice/.local/state/mirror")
+        );
+        assert_eq!(
+            resolve_state_dir_with(None, None, Some("/Users/alice")),
+            PathBuf::from("/Users/alice/.local/state/mirror")
+        );
+        assert_eq!(resolve_state_dir_with(None, None, None), PathBuf::from("."));
     }
 }

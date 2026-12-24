@@ -24,6 +24,7 @@ use crate::input::{InputInjector, ObservedInputInjector, RecordingInputSink};
 use crate::transport::{SessionParams, run_wss_session};
 
 pub mod auth;
+pub mod login_log;
 pub mod notify;
 pub mod tls;
 
@@ -789,6 +790,7 @@ mod tests {
             color_range: crate::config::ColorRange::Full,
             tls_sans: vec!["localhost".into()],
             data_dir: None,
+            state_dir: None,
             no_tls: true,
             trust_proxy: false,
             synthetic: true,

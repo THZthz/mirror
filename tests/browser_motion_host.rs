@@ -31,6 +31,7 @@ async fn serve_synthetic_motion() {
         color_range: ColorRange::Full,
         tls_sans: vec![],
         data_dir: Some("target/motion-browser-data".into()),
+        state_dir: None,
         no_tls: true,
         synthetic: true,
         trust_proxy: false,
