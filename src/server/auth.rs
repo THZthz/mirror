@@ -7,10 +7,16 @@ use argon2::{Argon2, Params};
 use axum::http::{HeaderMap, Uri, header};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
+use sha1::Sha1;
 use sha2::Sha256;
+use subtle::ConstantTimeEq;
 use tracing::{debug, info, warn};
 
 type HmacSha256 = Hmac<Sha256>;
+type HmacSha1 = Hmac<Sha1>;
+
+const TOTP_PERIOD_SECS: u64 = 30;
+const TOTP_DIGITS: u32 = 6;
 
 pub const SESSION_COOKIE_NAME: &str = "mirror_session";
 
@@ -59,9 +65,75 @@ pub enum LoginOutcome {
     RateLimited { retry_after_secs: u64 },
 }
 
-/// Manages password verification, HMAC-signed session cookies, revocation, and login rate limits.
+/// RFC 6238 TOTP verifier (HMAC-SHA1, 6 digits, 30s period, ±1 step skew) with replay protection.
+struct TotpVerifier {
+    secret: Vec<u8>,
+    last_used_step: Mutex<Option<u64>>,
+}
+
+impl TotpVerifier {
+    fn new(secret: Vec<u8>) -> Self {
+        Self {
+            secret,
+            last_used_step: Mutex::new(None),
+        }
+    }
+
+    fn verify(&self, code: &str) -> bool {
+        self.verify_at(code, unix_now_secs())
+    }
+
+    fn verify_at(&self, code: &str, now_secs: u64) -> bool {
+        let trimmed: String = code.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if trimmed.len() != TOTP_DIGITS as usize || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let current_step = now_secs / TOTP_PERIOD_SECS;
+        let candidates = [
+            current_step.saturating_sub(1),
+            current_step,
+            current_step.saturating_add(1),
+        ];
+
+        let mut matched_step: Option<u64> = None;
+        for step in candidates {
+            let expected = compute_totp_code(&self.secret, step);
+            if bool::from(expected.as_bytes().ct_eq(trimmed.as_bytes())) {
+                matched_step = Some(step);
+                break;
+            }
+        }
+
+        let Some(step) = matched_step else {
+            return false;
+        };
+
+        let mut last_used = self.last_used_step.lock().expect("totp replay lock");
+        if last_used.is_some_and(|used| step <= used) {
+            return false;
+        }
+        *last_used = Some(step);
+        true
+    }
+}
+
+fn compute_totp_code(secret: &[u8], counter: u64) -> String {
+    let mut mac = HmacSha1::new_from_slice(secret).expect("HMAC-SHA1 accepts any key size");
+    mac.update(&counter.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let offset = (digest[digest.len() - 1] & 0x0f) as usize;
+    let binary = ((u32::from(digest[offset]) & 0x7f) << 24)
+        | (u32::from(digest[offset + 1]) << 16)
+        | (u32::from(digest[offset + 2]) << 8)
+        | u32::from(digest[offset + 3]);
+    let otp = binary % 10u32.pow(TOTP_DIGITS);
+    format!("{otp:06}")
+}
+
+/// Manages password verification, optional TOTP MFA, HMAC-signed session cookies, revocation, and login rate limits.
 pub struct AuthManager {
     password_hash: String,
+    totp: Option<TotpVerifier>,
     signing_key: [u8; 32],
     secure_cookie: bool,
     /// Maps revoked session ID -> expiration unix timestamp (seconds).
@@ -71,6 +143,10 @@ pub struct AuthManager {
 
 impl AuthManager {
     pub fn new(password: &str, secure_cookie: bool) -> Self {
+        Self::with_totp(password, secure_cookie, None)
+    }
+
+    pub fn with_totp(password: &str, secure_cookie: bool, totp_secret: Option<Vec<u8>>) -> Self {
         let password_hash = if password.starts_with("$argon2") && PasswordHash::new(password).is_ok()
         {
             password.to_owned()
@@ -83,6 +159,7 @@ impl AuthManager {
 
         Self {
             password_hash,
+            totp: totp_secret.map(TotpVerifier::new),
             signing_key,
             secure_cookie,
             revoked_sessions: Mutex::new(HashMap::new()),
@@ -90,11 +167,30 @@ impl AuthManager {
         }
     }
 
-    pub fn verify_login(&self, client_key: &str, candidate: &str) -> LoginOutcome {
-        self.verify_login_at(client_key, candidate, Instant::now())
+    pub fn totp_required(&self) -> bool {
+        self.totp.is_some()
     }
 
-    fn verify_login_at(&self, client_key: &str, candidate: &str, now: Instant) -> LoginOutcome {
+    pub fn verify_login(&self, client_key: &str, candidate: &str) -> LoginOutcome {
+        self.verify_login_with_totp(client_key, candidate, None)
+    }
+
+    pub fn verify_login_with_totp(
+        &self,
+        client_key: &str,
+        candidate: &str,
+        totp_code: Option<&str>,
+    ) -> LoginOutcome {
+        self.verify_login_at(client_key, candidate, totp_code, Instant::now())
+    }
+
+    fn verify_login_at(
+        &self,
+        client_key: &str,
+        candidate: &str,
+        totp_code: Option<&str>,
+        now: Instant,
+    ) -> LoginOutcome {
         {
             let mut attempts = self.failed_attempts.lock().expect("rate limit lock");
             cleanup_failed_attempts(&mut attempts, now);
@@ -178,7 +274,12 @@ impl AuthManager {
             armed: true,
         };
 
-        let valid = verify_password_hash(&self.password_hash, candidate);
+        let password_valid = verify_password_hash(&self.password_hash, candidate);
+        let valid = password_valid
+            && match &self.totp {
+                Some(verifier) => totp_code.is_some_and(|code| verifier.verify(code)),
+                None => true,
+            };
 
         let mut attempts = self.failed_attempts.lock().expect("rate limit lock");
         guard.armed = false;
@@ -594,12 +695,12 @@ mod tests {
         // First streak: 5 failures -> 60s lockout.
         for _ in 0..RATE_LIMIT_MAX_FAILURES {
             assert_eq!(
-                auth.verify_login_at("10.0.0.9", "wrong", t0),
+                auth.verify_login_at("10.0.0.9", "wrong", None, t0),
                 LoginOutcome::InvalidPassword
             );
         }
         assert!(matches!(
-            auth.verify_login_at("10.0.0.9", "wrong", t0),
+            auth.verify_login_at("10.0.0.9", "wrong", None, t0),
             LoginOutcome::RateLimited { retry_after_secs } if retry_after_secs == 60
         ));
 
@@ -607,21 +708,65 @@ mod tests {
         let t1 = t0 + Duration::from_secs(61);
         for _ in 0..RATE_LIMIT_MAX_FAILURES {
             assert_eq!(
-                auth.verify_login_at("10.0.0.9", "wrong", t1),
+                auth.verify_login_at("10.0.0.9", "wrong", None, t1),
                 LoginOutcome::InvalidPassword
             );
         }
         assert!(matches!(
-            auth.verify_login_at("10.0.0.9", "wrong", t1),
+            auth.verify_login_at("10.0.0.9", "wrong", None, t1),
             LoginOutcome::RateLimited { retry_after_secs } if retry_after_secs == 120
         ));
 
         // After lockout expires, valid login clears streak.
         let t2 = t1 + Duration::from_secs(121);
         assert_eq!(
-            auth.verify_login_at("10.0.0.9", "top-secret", t2),
+            auth.verify_login_at("10.0.0.9", "top-secret", None, t2),
             LoginOutcome::Authenticated
         );
         assert!(auth.failed_attempts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn totp_matches_rfc6238_vector_allows_skew_and_blocks_replay() {
+        // RFC 6238 Appendix B SHA-1 test secret: ASCII "12345678901234567890"
+        let secret = b"12345678901234567890".to_vec();
+        // At t = 59 (step 1), RFC 6238 SHA-1 8-digit value is 94287082 -> 6-digit is 287082.
+        assert_eq!(compute_totp_code(&secret, 59 / 30), "287082");
+
+        let verifier = TotpVerifier::new(secret.clone());
+        assert!(!verifier.verify_at("000000", 59));
+        // Valid at exact step 1.
+        assert!(verifier.verify_at("287082", 59));
+        // Replay within the same step must be rejected.
+        assert!(!verifier.verify_at("287082", 59));
+
+        // Next step (step 2) accepted even with +1 step clock skew (at t = 59, step 1).
+        let step2_code = compute_totp_code(&secret, 2);
+        assert!(verifier.verify_at(&step2_code, 59));
+        assert!(!verifier.verify_at(&step2_code, 60));
+    }
+
+    #[test]
+    fn auth_manager_enforces_totp_when_configured() {
+        let secret = b"12345678901234567890".to_vec();
+        let auth = AuthManager::with_totp("top-secret", true, Some(secret.clone()));
+        assert!(auth.totp_required());
+
+        // Right password without TOTP fails.
+        assert_eq!(
+            auth.verify_login_with_totp("10.0.0.1", "top-secret", None),
+            LoginOutcome::InvalidPassword
+        );
+        // Wrong TOTP fails.
+        assert_eq!(
+            auth.verify_login_with_totp("10.0.0.1", "top-secret", Some("000000")),
+            LoginOutcome::InvalidPassword
+        );
+        // Valid current TOTP succeeds.
+        let code = compute_totp_code(&secret, unix_now_secs() / TOTP_PERIOD_SECS);
+        assert_eq!(
+            auth.verify_login_with_totp("10.0.0.1", "top-secret", Some(&code)),
+            LoginOutcome::Authenticated
+        );
     }
 }

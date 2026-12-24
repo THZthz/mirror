@@ -21,8 +21,13 @@ function MirrorMark() {
   );
 }
 
-export function LoginView() {
+export interface LoginViewProps {
+  totpRequired?: boolean;
+}
+
+export function LoginView({ totpRequired = false }: LoginViewProps) {
   const [password, setPassword] = useState("");
+  const [totpCode, setTotpCode] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const lastError = useMirrorStore((s) => s.lastError);
@@ -32,6 +37,7 @@ export function LoginView() {
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (!password.trim() || submitting) return;
+    if (totpRequired && !totpCode.trim()) return;
 
     setSubmitting(true);
     setLastError(null);
@@ -42,7 +48,7 @@ export function LoginView() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "same-origin",
-        body: JSON.stringify({ password }),
+        body: JSON.stringify(totpRequired ? { password, totp_code: totpCode.trim() } : { password }),
       });
 
       if (!resp.ok) {
@@ -59,6 +65,7 @@ export function LoginView() {
       }
 
       setPassword("");
+      setTotpCode("");
       setStatus("connecting");
     } catch {
       setLastError("Unable to reach Mirror host");
@@ -120,6 +127,29 @@ export function LoginView() {
               </button>
             </div>
           </div>
+
+          {totpRequired && (
+            <div className="space-y-1.5">
+              <label
+                htmlFor="totp-code"
+                className="block text-xs font-medium tracking-[0.02em] text-[#444746]"
+              >
+                Authenticator Code
+              </label>
+              <input
+                id="totp-code"
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value.replace(/[^0-9]/g, ""))}
+                placeholder="6-digit code"
+                disabled={submitting}
+                className="h-12 w-full rounded-xl border border-[#747775] bg-white px-4 text-sm tracking-[0.18em] text-[#1F1F1F] placeholder:tracking-normal placeholder:text-[#747775] transition-colors outline-none hover:border-[#1F1F1F] focus:border-2 focus:border-[#0B57D0] focus:px-[15px] disabled:border-[#E1E3E1] disabled:bg-[#F8F9FA] disabled:text-[#747775]"
+              />
+            </div>
+          )}
 
           {lastError && (
             <div

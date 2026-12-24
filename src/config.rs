@@ -30,6 +30,30 @@ pub enum ConfigError {
     AboveLinkBudget,
     #[error("max_bitrate_kbps ({max}) must be greater than or equal to bitrate_kbps ({avg})")]
     InvalidBitrateRange { avg: u32, max: u32 },
+    #[error(
+        "MIRROR_TOTP_SECRET must be valid Base32 encoding at least 10 bytes (80 bits) of secret material"
+    )]
+    InvalidTotpSecret,
+}
+
+/// Decodes a Base32-encoded TOTP secret (ignoring spaces, hyphens, case, and optional padding).
+pub fn decode_totp_secret(raw: &str) -> Option<Vec<u8>> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let unpadded = cleaned.trim_end_matches('=');
+    if unpadded.is_empty() {
+        return None;
+    }
+    let decoded = data_encoding::BASE32_NOPAD
+        .decode(unpadded.as_bytes())
+        .ok()?;
+    if decoded.len() < 10 {
+        return None;
+    }
+    Some(decoded)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +162,14 @@ pub struct Config {
     #[arg(long, env = "MIRROR_PASSWORD", default_value = "")]
     pub password: String,
 
+    /// Optional Base32-encoded RFC 6238 TOTP secret for 6-digit MFA codes
+    #[arg(long, env = "MIRROR_TOTP_SECRET")]
+    pub totp_secret: Option<String>,
+
+    /// Emit a local macOS notification on login, session connect, or session preemption
+    #[arg(long, env = "MIRROR_NOTIFY_ON_LOGIN", default_value_t = true, action = ArgAction::Set)]
+    pub notify_on_login: bool,
+
     /// Target capture/encode frame rate
     #[arg(long, env = "MIRROR_FPS", default_value_t = DEFAULT_FPS)]
     pub fps: u32,
@@ -207,6 +239,12 @@ impl Config {
                 max: self.max_bitrate_kbps,
             });
         }
+        if let Some(raw) = &self.totp_secret
+            && !raw.trim().is_empty()
+            && decode_totp_secret(raw).is_none()
+        {
+            return Err(ConfigError::InvalidTotpSecret);
+        }
         Ok(())
     }
 
@@ -229,6 +267,8 @@ mod tests {
         Config {
             bind: "127.0.0.1:8443".parse().unwrap(),
             password: String::new(),
+            totp_secret: None,
+            notify_on_login: false,
             fps: DEFAULT_FPS,
             bitrate_kbps: DEFAULT_BITRATE_KBPS,
             max_bitrate_kbps: DEFAULT_MAX_BITRATE_KBPS,
@@ -352,5 +392,20 @@ mod tests {
             (9_000, 17_000)
         );
         assert_eq!(QualityPreset::Medium.bitrates_kbps(), (9_000, 17_000));
+    }
+
+    #[test]
+    fn validates_optional_totp_secret() {
+        let mut cfg = test_config();
+        cfg.totp_secret = Some("not-valid-base32!!!".into());
+        assert!(matches!(cfg.validate(), Err(ConfigError::InvalidTotpSecret)));
+
+        // Too short (< 10 bytes decoded).
+        cfg.totp_secret = Some("MZXW6YTBOI".into());
+        assert!(matches!(cfg.validate(), Err(ConfigError::InvalidTotpSecret)));
+
+        // Valid 20-byte RFC 6238 secret with spaces/lowercase.
+        cfg.totp_secret = Some("gezd gnbs gy3t qojq gezd gnbs gy3t qojq".into());
+        assert!(cfg.validate().is_ok());
     }
 }

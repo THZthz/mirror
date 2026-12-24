@@ -40,6 +40,7 @@ export function App() {
   const [canvasKey, setCanvasKey] = useState(0);
   const appliedCanvasKeyRef = useRef(0);
   const [hostInputStatus, setHostInputStatus] = useState<HostInputStatus | null>(null);
+  const [totpRequired, setTotpRequired] = useState(false);
 
   // Restore an existing authenticated cookie session on page reload.
   useEffect(() => {
@@ -48,9 +49,15 @@ export function App() {
       try {
         const resp = await fetch("/api/session", { credentials: "same-origin" });
         if (!resp.ok || cancelled) return;
-        const body = (await resp.json()) as { authenticated?: boolean };
-        if (body.authenticated && !cancelled) {
-          setStatus("connecting");
+        const body = (await resp.json()) as {
+          authenticated?: boolean;
+          totp_required?: boolean;
+        };
+        if (!cancelled) {
+          setTotpRequired(Boolean(body.totp_required));
+          if (body.authenticated) {
+            setStatus("connecting");
+          }
         }
       } catch {
         // Stay on login screen if host is unreachable.
@@ -267,7 +274,7 @@ export function App() {
   }, []);
 
   if (status === "disconnected" || status === "authenticating") {
-    return <LoginView />;
+    return <LoginView totpRequired={totpRequired} />;
   }
 
   return (

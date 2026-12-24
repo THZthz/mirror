@@ -22,6 +22,8 @@ async fn serve_synthetic_motion() {
     let config = Config {
         bind,
         password: token,
+        totp_secret: None,
+        notify_on_login: false,
         fps: 30,
         bitrate_kbps: 9_000,
         max_bitrate_kbps: 17_000,

@@ -21,6 +21,8 @@ fn test_config(addr: SocketAddr) -> Config {
     Config {
         bind: addr,
         password: "integration-secret-password".into(),
+        totp_secret: None,
+        notify_on_login: false,
         fps: 30,
         bitrate_kbps: 4_000,
         max_bitrate_kbps: 8_000,

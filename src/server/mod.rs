@@ -24,6 +24,7 @@ use crate::input::{InputInjector, ObservedInputInjector, RecordingInputSink};
 use crate::transport::{SessionParams, run_wss_session};
 
 pub mod auth;
+pub mod notify;
 pub mod tls;
 
 use auth::{AuthManager, LoginOutcome, MAX_CONCURRENT_LOGINS, validate_websocket_origin};
@@ -188,7 +189,11 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: Config, backend: Arc<dyn SessionBackend>) -> Arc<Self> {
-        let auth = AuthManager::new(&config.password, !config.no_tls);
+        let totp_secret = config
+            .totp_secret
+            .as_deref()
+            .and_then(crate::config::decode_totp_secret);
+        let auth = AuthManager::with_totp(&config.password, !config.no_tls, totp_secret);
         let observed_input = Arc::new(ObservedInputInjector::new(backend.input_injector()));
         info!(post_event_access = ?observed_input.post_event_access(), "host input permission preflight");
         Arc::new(Self {
@@ -222,6 +227,12 @@ impl AppState {
                 prev_session_id = prev.id,
                 cancel_sent, "preempting existing active streaming session"
             );
+            if self.config.notify_on_login && !self.config.synthetic {
+                notify::notify_security_event(
+                    "Mirror Session Preempted",
+                    "A new remote connection replaced the active desktop session.",
+                );
+            }
             let wait_result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 while !*prev.done_rx.borrow() {
                     if prev.done_rx.changed().await.is_err() {
@@ -257,6 +268,12 @@ impl AppState {
             capture_observation: capture_observation.clone(),
         });
         info!(session_id, "registered active streaming session");
+        if self.config.notify_on_login && !self.config.synthetic {
+            notify::notify_security_event(
+                "Mirror Session Connected",
+                &format!("Remote desktop session #{session_id} is now active."),
+            );
+        }
         (session_id, cancel_rx, done_tx, capture_observation)
     }
 
@@ -280,11 +297,15 @@ struct HealthResponse {
 #[derive(Debug, Serialize)]
 struct SessionStatusResponse {
     authenticated: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    totp_required: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct LoginRequest {
     password: String,
+    #[serde(default)]
+    totp_code: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -337,6 +358,7 @@ async fn session_status_handler(
 ) -> Json<SessionStatusResponse> {
     Json(SessionStatusResponse {
         authenticated: state.auth.is_authenticated(&headers),
+        totp_required: state.auth.totp_required(),
     })
 }
 
@@ -547,9 +569,12 @@ async fn login_handler(
     let auth_state = Arc::clone(&state);
     let auth_client_key = client_key.clone();
     let password = body.password;
+    let totp_code = body.totp_code;
     let outcome = match tokio::task::spawn_blocking(move || {
         let _permit = _login_permit;
-        auth_state.auth.verify_login(&auth_client_key, &password)
+        auth_state
+            .auth
+            .verify_login_with_totp(&auth_client_key, &password, totp_code.as_deref())
     })
     .await
     {
@@ -568,11 +593,18 @@ async fn login_handler(
 
     match outcome {
         LoginOutcome::Authenticated => {
+            if state.config.notify_on_login && !state.config.synthetic {
+                notify::notify_security_event(
+                    "Mirror Login",
+                    &format!("New authenticated login from {client_key}."),
+                );
+            }
             let cookie = state.auth.issue_session_cookie();
             let mut resp = (
                 StatusCode::OK,
                 Json(SessionStatusResponse {
                     authenticated: true,
+                    totp_required: state.auth.totp_required(),
                 }),
             )
                 .into_response();
@@ -610,6 +642,7 @@ async fn logout_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         StatusCode::OK,
         Json(SessionStatusResponse {
             authenticated: false,
+            totp_required: state.auth.totp_required(),
         }),
     )
         .into_response();
@@ -745,6 +778,8 @@ mod tests {
         Config {
             bind: "127.0.0.1:8443".parse().unwrap(),
             password: "test-password".into(),
+            totp_secret: None,
+            notify_on_login: false,
             fps: 60,
             bitrate_kbps: 9_000,
             max_bitrate_kbps: 17_000,
@@ -1207,5 +1242,40 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "1");
+    }
+
+    #[tokio::test]
+    async fn session_reports_totp_required_and_login_rejects_missing_code() {
+        let mut cfg = test_config();
+        cfg.totp_secret = Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into());
+        let app = build_router(cfg);
+
+        let sess = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let sess_body = sess.into_body().collect().await.unwrap().to_bytes();
+        let sess_json: serde_json::Value = serde_json::from_slice(&sess_body).unwrap();
+        assert_eq!(sess_json["authenticated"], false);
+        assert_eq!(sess_json["totp_required"], true);
+
+        let missing_code = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"test-password"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_code.status(), StatusCode::UNAUTHORIZED);
     }
 }
