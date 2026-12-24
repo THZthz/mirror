@@ -21,6 +21,7 @@ import {
   type VideoCodecWire,
 } from "../engine";
 import { type QualityPreset, type StreamStats, useMirrorStore } from "../store/useMirrorStore";
+import { LoginAttemptsCard } from "./LoginAttemptsCard";
 import { TrafficStatsCard } from "./TrafficStatsCard";
 
 const PRESETS: { value: QualityPreset; label: string; detail: string }[] = [
@@ -575,6 +576,9 @@ export function SettingsDialog({
                 </button>
               )}
             </section>
+
+            {/* Login Attempts Card */}
+            <LoginAttemptsCard open={open} />
           </div>
 
           {/* Footer */}
