@@ -21,6 +21,7 @@ import {
   type VideoCodecWire,
 } from "../engine";
 import { type QualityPreset, type StreamStats, useMirrorStore } from "../store/useMirrorStore";
+import { TrafficStatsCard } from "./TrafficStatsCard";
 
 const PRESETS: { value: QualityPreset; label: string; detail: string }[] = [
   { value: "low", label: "Low", detail: "4 / 8 Mbps" },
@@ -325,6 +326,9 @@ export function SettingsDialog({
                 </div>
               </div>
             </section>
+
+            {/* Traffic Statistics Card */}
+            <TrafficStatsCard />
 
             {/* Image Enhancement Card */}
             <section className="space-y-3.5 rounded-2xl bg-[#282A2C] p-4">
