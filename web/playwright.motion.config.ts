@@ -11,7 +11,16 @@ export default defineConfig({
   testMatch: "motion_clarity.spec.ts",
   workers: 1,
   timeout: 90_000,
-  use: { baseURL, channel: "chrome", headless: true, actionTimeout: 12_000, viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 },
+  use: {
+    baseURL,
+    channel: "chrome",
+    headless: true,
+    actionTimeout: 12_000,
+    viewport: { width: 1280, height: 800 },
+    deviceScaleFactor: 2,
+    // Match Chrome's device-pixel content box to the emulated viewport density.
+    launchOptions: { args: ["--force-device-scale-factor=2"] },
+  },
   webServer: {
     command: "cargo test --release --locked --offline --test browser_motion_host -- serve_synthetic_motion --ignored --exact --nocapture",
     cwd: "..",

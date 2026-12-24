@@ -66,6 +66,8 @@ test("synthetic 4K stream at 75% retains coded pixels and fits viewport", async 
   await page.getByRole("button", { name: "Connect" }).click();
   const canvas = page.locator("canvas");
   await expect(canvas).toBeVisible();
+  // Keep Settings accessible while waiting for the decoder and the viewport resize.
+  await page.getByRole("button", { name: "Pin status bar", exact: true }).click();
   const settings = () => page.getByRole("button", { name: "Settings" }).click();
   await settings();
   await page.getByRole("button", { name: "75%", exact: true }).click();
@@ -92,14 +94,20 @@ test("synthetic 4K stream at 75% retains coded pixels and fits viewport", async 
     return Object.fromEntries(await Promise.all(["avc1.640033", "hvc1.1.6.L153.B0", "hvc1.4.10.L153.BD.8"].map(async codec => [codec, !!(await VideoDecoder.isConfigSupported({...config,codec}).catch(() => ({supported:false}))).supported])));
   });
   const initial = await metrics();
-  await expect.poll(async () => (await metrics()).acks).toBeGreaterThan(initial.acks+15);
+  await expect.poll(async () => (await metrics()).acks, {timeout: 30_000}).toBeGreaterThan(initial.acks+15);
   const landscape = await metrics();
+  expect([landscape.backingWidth, landscape.backingHeight]).toEqual([2560, 1440]);
   expect(landscape.cssWidth).toBeLessThanOrEqual(landscape.viewportWidth);
   expect(landscape.cssHeight).toBeLessThanOrEqual(landscape.viewportHeight);
   expect(landscape.cssWidth/landscape.cssHeight).toBeCloseTo(16/9, 2);
   expect(landscape.closed).toBe(landscape.output);
   expect(landscape.backingWidth / landscape.backingHeight).toBeCloseTo(16 / 9, 2);
   await page.setViewportSize({width: 800,height: 1200});
+  // Wait for both the CSS fit and the device-pixel backing store to follow the resize.
+  await expect.poll(async () => {
+    const m = await metrics();
+    return [m.cssWidth, m.cssHeight, m.backingWidth, m.backingHeight];
+  }).toEqual([800, 450, 1600, 900]);
   const portrait = await metrics();
   expect(portrait.cssWidth/portrait.cssHeight).toBeCloseTo(16/9, 2);
   expect(portrait.backingWidth / portrait.backingHeight).toBeCloseTo(16 / 9, 2);
