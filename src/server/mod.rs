@@ -628,7 +628,7 @@ async fn login_handler(
         LoginOutcome::InvalidPassword => (
             StatusCode::UNAUTHORIZED,
             Json(ErrorResponse {
-                error: "invalid password".to_owned(),
+                error: "invalid credentials".to_owned(),
             }),
         )
             .into_response(),

@@ -34,10 +34,11 @@ export function LoginView({ totpRequired = false }: LoginViewProps) {
   const setStatus = useMirrorStore((s) => s.setStatus);
   const setLastError = useMirrorStore((s) => s.setLastError);
 
+  const canSubmit = Boolean(password.trim()) && (!totpRequired || totpCode.length === 6);
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!password.trim() || submitting) return;
-    if (totpRequired && !totpCode.trim()) return;
+    if (!canSubmit || submitting) return;
 
     setSubmitting(true);
     setLastError(null);
@@ -168,7 +169,7 @@ export function LoginView({ totpRequired = false }: LoginViewProps) {
           <div className="flex items-center justify-end pt-2">
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || !canSubmit}
               className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-full bg-[#0B57D0] px-6 text-sm font-medium text-white transition-colors hover:bg-[#0842A0] active:bg-[#062E6F] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0B57D0] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-[#E1E3E1] disabled:text-[#747775]"
             >
               <span>{submitting ? "Connecting..." : "Connect"}</span>
