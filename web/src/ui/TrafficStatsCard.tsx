@@ -1,12 +1,13 @@
-import { type MouseEvent, useMemo, useState } from "react";
+import { type MouseEvent, useId, useMemo, useState } from "react";
 import { Activity, ArrowDown, ArrowUp, RotateCcw } from "lucide-react";
-import { MAX_TRAFFIC_SAMPLES, type TrafficSample, useMirrorStore } from "../store/useMirrorStore";
+import { type TrafficSample, useMirrorStore } from "../store/useMirrorStore";
 import {
   computeNiceAxisMaxKbps,
   computeTrafficSummary,
   formatBitrate,
   formatBitrateCompact,
   formatBytes,
+  formatDurationShort,
 } from "./trafficFormat";
 
 type TrafficViewMode = "all" | "rx" | "tx";
@@ -17,12 +18,13 @@ const VIEW_MODES: { value: TrafficViewMode; label: string }[] = [
   { value: "tx", label: "Uplink" },
 ];
 
+const DEFAULT_WINDOW_SEC = 60;
 const CHART_W = 460;
-const CHART_H = 112;
+const CHART_H = 124;
 const PAD_LEFT = 36;
 const PAD_RIGHT = 6;
 const PAD_TOP = 10;
-const PAD_BOTTOM = 8;
+const PAD_BOTTOM = 18;
 const PLOT_W = CHART_W - PAD_LEFT - PAD_RIGHT;
 const PLOT_H = CHART_H - PAD_TOP - PAD_BOTTOM;
 
@@ -30,16 +32,18 @@ function buildSeriesPath(
   samples: readonly TrafficSample[],
   pick: (s: TrafficSample) => number,
   axisMaxKbps: number,
+  windowSpanSec: number,
 ): { linePath: string; areaPath: string; points: { x: number; y: number }[] } {
   if (samples.length === 0) {
     return { linePath: "", areaPath: "", points: [] };
   }
-  const slotCount = MAX_TRAFFIC_SAMPLES - 1;
-  const startSlot = MAX_TRAFFIC_SAMPLES - samples.length;
+  const latestTs = samples[samples.length - 1].timestampMs;
+  const windowSpanMs = Math.max(1000, windowSpanSec * 1000);
   const baselineY = PAD_TOP + PLOT_H;
-  const points = samples.map((sample, idx) => {
-    const slot = startSlot + idx;
-    const x = PAD_LEFT + (slot / slotCount) * PLOT_W;
+  const points = samples.map((sample) => {
+    const ageMs = Math.max(0, latestTs - sample.timestampMs);
+    const xRatio = Math.max(0, Math.min(1, 1 - ageMs / windowSpanMs));
+    const x = PAD_LEFT + xRatio * PLOT_W;
     const val = Math.max(0, pick(sample));
     const ratio = Math.min(1, val / axisMaxKbps);
     const y = baselineY - ratio * PLOT_H;
@@ -66,14 +70,28 @@ export function TrafficStatsCard() {
   const trafficBytesOffset = useMirrorStore((s) => s.trafficBytesOffset);
   const resetTrafficHistory = useMirrorStore((s) => s.resetTrafficHistory);
 
+  const gradIdPrefix = useId();
+  const rxGradId = `${gradIdPrefix}-rx-fill`;
+  const txGradId = `${gradIdPrefix}-tx-fill`;
+
   const [viewMode, setViewMode] = useState<TrafficViewMode>("all");
-  const [hoverIndex, setHoverIndex] = useState<number | null>(null);
+  const [hoverRatio, setHoverRatio] = useState<number | null>(null);
 
   const summary = useMemo(() => computeTrafficSummary(trafficHistory), [trafficHistory]);
 
   const sessionRxBytes = Math.max(0, stats.totalRxBytes - trafficBytesOffset.rx);
   const sessionTxBytes = Math.max(0, stats.totalTxBytes - trafficBytesOffset.tx);
   const sessionTotalBytes = sessionRxBytes + sessionTxBytes;
+
+  const windowSpanSec = useMemo(() => {
+    if (trafficHistory.length < 2) {
+      return DEFAULT_WINDOW_SEC;
+    }
+    const oldest = trafficHistory[0];
+    const latest = trafficHistory[trafficHistory.length - 1];
+    const observedSec = Math.max(0, (latest.timestampMs - oldest.timestampMs) / 1000);
+    return Math.max(DEFAULT_WINDOW_SEC, Math.ceil(observedSec));
+  }, [trafficHistory]);
 
   const axisMaxKbps = useMemo(() => {
     let maxVal = 0;
@@ -95,12 +113,12 @@ export function TrafficStatsCard() {
   }, [trafficHistory, viewMode, stats.targetBitrateKbps]);
 
   const rxSeries = useMemo(
-    () => buildSeriesPath(trafficHistory, (s) => s.rxKbps, axisMaxKbps),
-    [trafficHistory, axisMaxKbps],
+    () => buildSeriesPath(trafficHistory, (s) => s.rxKbps, axisMaxKbps, windowSpanSec),
+    [trafficHistory, axisMaxKbps, windowSpanSec],
   );
   const txSeries = useMemo(
-    () => buildSeriesPath(trafficHistory, (s) => s.txKbps, axisMaxKbps),
-    [trafficHistory, axisMaxKbps],
+    () => buildSeriesPath(trafficHistory, (s) => s.txKbps, axisMaxKbps, windowSpanSec),
+    [trafficHistory, axisMaxKbps, windowSpanSec],
   );
 
   const targetLineY = useMemo(() => {
@@ -110,6 +128,27 @@ export function TrafficStatsCard() {
     const ratio = Math.min(1, stats.targetBitrateKbps / axisMaxKbps);
     return PAD_TOP + PLOT_H - ratio * PLOT_H;
   }, [viewMode, stats.targetBitrateKbps, axisMaxKbps]);
+
+  const hoverIndex = useMemo(() => {
+    if (hoverRatio === null || rxSeries.points.length === 0) {
+      return null;
+    }
+    const targetX = PAD_LEFT + hoverRatio * PLOT_W;
+    const firstX = rxSeries.points[0].x;
+    if (targetX < firstX - 8) {
+      return null;
+    }
+    let bestIdx = 0;
+    let bestDist = Math.abs(rxSeries.points[0].x - targetX);
+    for (let i = 1; i < rxSeries.points.length; i += 1) {
+      const dist = Math.abs(rxSeries.points[i].x - targetX);
+      if (dist <= bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }, [hoverRatio, rxSeries.points]);
 
   const hoveredSample =
     hoverIndex !== null && hoverIndex >= 0 && hoverIndex < trafficHistory.length
@@ -127,19 +166,20 @@ export function TrafficStatsCard() {
     const rect = e.currentTarget.getBoundingClientRect();
     if (rect.width <= 0) return;
     const svgX = ((e.clientX - rect.left) / rect.width) * CHART_W;
-    const clampedX = Math.max(PAD_LEFT, Math.min(PAD_LEFT + PLOT_W, svgX));
-    const slotFloat = ((clampedX - PAD_LEFT) / PLOT_W) * (MAX_TRAFFIC_SAMPLES - 1);
-    const startSlot = MAX_TRAFFIC_SAMPLES - trafficHistory.length;
-    const idx = Math.round(slotFloat - startSlot);
-    if (idx < 0 || idx >= trafficHistory.length) {
-      setHoverIndex(null);
+    if (svgX < PAD_LEFT || svgX > PAD_LEFT + PLOT_W) {
+      setHoverRatio(null);
       return;
     }
-    setHoverIndex(idx);
+    setHoverRatio((svgX - PAD_LEFT) / PLOT_W);
   }
 
   function handleChartMouseLeave() {
-    setHoverIndex(null);
+    setHoverRatio(null);
+  }
+
+  function handleReset() {
+    setHoverRatio(null);
+    resetTrafficHistory();
   }
 
   const activeRxKbps = hoveredSample ? hoveredSample.rxKbps : stats.rxKbps;
@@ -153,6 +193,7 @@ export function TrafficStatsCard() {
         : txSeries.points[hoverIndex]
       : null;
   const hoveredTxPoint = hoverIndex !== null && showTx ? txSeries.points[hoverIndex] : null;
+  const xAxisY = PAD_TOP + PLOT_H + 13;
 
   return (
     <section
@@ -175,6 +216,7 @@ export function TrafficStatsCard() {
                 <button
                   key={item.value}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => setViewMode(item.value)}
                   className={`px-2.5 py-0.5 text-[11px] font-medium transition-colors focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#A8C7FA] ${
                     active
@@ -189,7 +231,7 @@ export function TrafficStatsCard() {
           </div>
           <button
             type="button"
-            onClick={resetTrafficHistory}
+            onClick={handleReset}
             disabled={trafficHistory.length === 0 && sessionTotalBytes === 0}
             title="Reset traffic chart and session counters"
             aria-label="Reset traffic statistics"
@@ -281,8 +323,8 @@ export function TrafficStatsCard() {
           </div>
           <span className="font-mono tabular-nums text-[#8E918F]">
             {hoveredSample
-              ? `-${hoveredAgeSec}s · ${hoveredSample.fps}fps · ${hoveredSample.rttMs}ms`
-              : "Last 60s"}
+              ? `-${formatDurationShort(hoveredAgeSec ?? 0)} · ${hoveredSample.fps}fps · ${hoveredSample.rttMs}ms`
+              : `Last ${formatDurationShort(windowSpanSec)}`}
           </span>
         </div>
 
@@ -292,14 +334,14 @@ export function TrafficStatsCard() {
           aria-label="Real-time network traffic chart"
           onMouseMove={handleChartMouseMove}
           onMouseLeave={handleChartMouseLeave}
-          className="block h-[112px] w-full select-none"
+          className="block h-[124px] w-full select-none"
         >
           <defs>
-            <linearGradient id="mirror-rx-fill" x1="0" y1="0" x2="0" y2="1">
+            <linearGradient id={rxGradId} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="#A8C7FA" stopOpacity="0.30" />
               <stop offset="100%" stopColor="#A8C7FA" stopOpacity="0.02" />
             </linearGradient>
-            <linearGradient id="mirror-tx-fill" x1="0" y1="0" x2="0" y2="1">
+            <linearGradient id={txGradId} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="#81C995" stopOpacity="0.28" />
               <stop offset="100%" stopColor="#81C995" stopOpacity="0.02" />
             </linearGradient>
@@ -334,6 +376,38 @@ export function TrafficStatsCard() {
             );
           })}
 
+          {/* X-axis time labels aligned with plot left / mid / right */}
+          <text
+            x={PAD_LEFT}
+            y={xAxisY}
+            textAnchor="start"
+            fill="#8E918F"
+            fontSize="9"
+            fontFamily="var(--md-font-mono)"
+          >
+            -{formatDurationShort(windowSpanSec)}
+          </text>
+          <text
+            x={PAD_LEFT + PLOT_W / 2}
+            y={xAxisY}
+            textAnchor="middle"
+            fill="#8E918F"
+            fontSize="9"
+            fontFamily="var(--md-font-mono)"
+          >
+            -{formatDurationShort(windowSpanSec / 2)}
+          </text>
+          <text
+            x={PAD_LEFT + PLOT_W}
+            y={xAxisY}
+            textAnchor="end"
+            fill="#8E918F"
+            fontSize="9"
+            fontFamily="var(--md-font-mono)"
+          >
+            Now
+          </text>
+
           {/* Target bitrate reference line */}
           {targetLineY !== null && (
             <line
@@ -350,7 +424,7 @@ export function TrafficStatsCard() {
 
           {/* RX area & line */}
           {showRx && rxSeries.areaPath && (
-            <path d={rxSeries.areaPath} fill="url(#mirror-rx-fill)" />
+            <path d={rxSeries.areaPath} fill={`url(#${rxGradId})`} />
           )}
           {showRx && rxSeries.linePath && (
             <path
@@ -365,7 +439,7 @@ export function TrafficStatsCard() {
 
           {/* TX area (only in TX-only view) & line */}
           {viewMode === "tx" && txSeries.areaPath && (
-            <path d={txSeries.areaPath} fill="url(#mirror-tx-fill)" />
+            <path d={txSeries.areaPath} fill={`url(#${txGradId})`} />
           )}
           {showTx && txSeries.linePath && (
             <path
@@ -430,16 +504,16 @@ export function TrafficStatsCard() {
           )}
         </svg>
 
-        {/* Bottom time axis & RX/TX session breakdown */}
+        {/* Bottom RX/TX session breakdown */}
         <div className="mt-1 flex items-center justify-between font-mono text-[10px] text-[#8E918F] tabular-nums">
           <span>
             ↓ {formatBytes(sessionRxBytes)} · ↑ {formatBytes(sessionTxBytes)}
           </span>
-          <div className="flex items-center gap-4">
-            <span>-60s</span>
-            <span>-30s</span>
-            <span>Now</span>
-          </div>
+          {windowSpanSec > DEFAULT_WINDOW_SEC && (
+            <span title="Browser throttled background timers; X-axis scaled to actual elapsed span">
+              Throttled · {formatDurationShort(windowSpanSec)}
+            </span>
+          )}
         </div>
       </div>
     </section>

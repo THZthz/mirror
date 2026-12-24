@@ -9,35 +9,54 @@ export interface TrafficSummary {
 
 export function formatBitrate(kbps: number): string {
   const safe = Number.isFinite(kbps) && kbps > 0 ? kbps : 0;
-  if (safe >= 1000) {
+  if (Math.round(safe) >= 1000) {
     const mbps = safe / 1000;
-    return `${mbps >= 10 ? mbps.toFixed(1) : mbps.toFixed(2)} Mbps`;
+    return `${mbps >= 9.995 ? mbps.toFixed(1) : mbps.toFixed(2)} Mbps`;
   }
   return `${Math.round(safe)} Kbps`;
 }
 
 export function formatBitrateCompact(kbps: number): string {
   const safe = Number.isFinite(kbps) && kbps > 0 ? kbps : 0;
-  if (safe >= 1000) {
+  if (Math.round(safe) >= 1000) {
     const mbps = safe / 1000;
-    return `${mbps >= 10 ? mbps.toFixed(0) : mbps.toFixed(1)}M`;
+    return `${mbps >= 9.95 ? mbps.toFixed(0) : mbps.toFixed(1)}M`;
   }
   return `${Math.round(safe)}K`;
 }
 
 export function formatBytes(bytes: number): string {
   const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
-  if (safe < 1024) {
+  if (Math.round(safe) < 1024) {
     return `${Math.round(safe)} B`;
   }
   const units = ["KB", "MB", "GB", "TB"];
   let value = safe / 1024;
   let unitIdx = 0;
-  while (value >= 1024 && unitIdx < units.length - 1) {
+  while (
+    unitIdx < units.length - 1 &&
+    (value >= 1024 || (value >= 100 && Math.round(value) >= 1024))
+  ) {
     value /= 1024;
     unitIdx += 1;
   }
-  return `${value >= 100 ? value.toFixed(0) : value >= 10 ? value.toFixed(1) : value.toFixed(2)} ${units[unitIdx]}`;
+  const formatted =
+    value >= 99.95
+      ? value.toFixed(0)
+      : value >= 9.995
+        ? value.toFixed(1)
+        : value.toFixed(2);
+  return `${formatted} ${units[unitIdx]}`;
+}
+
+export function formatDurationShort(seconds: number): string {
+  const safe = Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds) : 0;
+  if (safe <= 60) {
+    return `${safe}s`;
+  }
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return secs === 0 ? `${mins}m` : `${mins}m ${secs}s`;
 }
 
 export function computeTrafficSummary(samples: readonly TrafficSample[]): TrafficSummary {
