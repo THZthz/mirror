@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,6 +47,7 @@ pub struct DisplayInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureReconfigure {
     pub fps: u32,
+    pub shows_cursor: bool,
     pub display_id: Option<u32>,
     pub scale: ResolutionScale,
     pub high_chroma_10bit: bool,
@@ -166,6 +168,7 @@ pub struct SyntheticFrameSource {
     seq: u64,
     next_timestamp_us: u64,
     fps: u32,
+    shows_cursor: Arc<AtomicBool>,
     pace: bool,
     last_frame_at: Option<std::time::Instant>,
 }
@@ -186,6 +189,7 @@ impl SyntheticFrameSource {
             seq: 0,
             next_timestamp_us: 0,
             fps: fps.max(1),
+            shows_cursor: Arc::new(AtomicBool::new(true)),
             pace: false,
             last_frame_at: None,
         }
@@ -195,6 +199,16 @@ impl SyntheticFrameSource {
     pub fn with_realtime_pacing(mut self, pace: bool) -> Self {
         self.pace = pace;
         self
+    }
+
+    pub fn with_cursor_observation(mut self, shows_cursor: Arc<AtomicBool>) -> Self {
+        shows_cursor.store(true, Ordering::Relaxed);
+        self.shows_cursor = shows_cursor;
+        self
+    }
+
+    pub fn shows_cursor(&self) -> bool {
+        self.shows_cursor.load(Ordering::Relaxed)
     }
 }
 
@@ -239,6 +253,7 @@ impl CaptureSource for SyntheticFrameSource {
             self.geometry.display_id = id;
         }
         self.fps = req.fps.max(1);
+        self.shows_cursor.store(req.shows_cursor, Ordering::Relaxed);
         self.geometry.pixel_width = req.scale.scale_even(self.base_width);
         self.geometry.pixel_height = req.scale.scale_even(self.base_height);
         Ok(self.geometry)

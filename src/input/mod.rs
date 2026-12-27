@@ -4,6 +4,8 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::cursor::{CursorKind, SyntheticCursorProvider};
+
 pub mod keymap;
 
 #[cfg(target_os = "macos")]
@@ -216,12 +218,20 @@ impl InputInjector for ObservedInputInjector {
 #[derive(Default)]
 pub struct RecordingInputSink {
     events: std::sync::Mutex<Vec<InputEvent>>,
+    cursor: Option<Arc<SyntheticCursorProvider>>,
     selected_display: std::sync::atomic::AtomicU32,
     session_starts: AtomicU64,
     session_ends: AtomicU64,
 }
 
 impl RecordingInputSink {
+    pub(crate) fn with_cursor(cursor: Arc<SyntheticCursorProvider>) -> Self {
+        Self {
+            cursor: Some(cursor),
+            ..Self::default()
+        }
+    }
+
     pub fn snapshot(&self) -> Vec<InputEvent> {
         self.events.lock().expect("poisoned lock").clone()
     }
@@ -245,6 +255,17 @@ impl InputInjector for RecordingInputSink {
         Some(true)
     }
     fn inject(&self, event: InputEvent) -> Result<(), InputError> {
+        // The synthetic desktop has text on the left, links on the right and a hidden bottom strip.
+        if let Some(cursor) = &self.cursor
+            && let InputEvent::MouseMove { x, y } = &event
+        {
+            let kind = if *x < 0.5 {
+                CursorKind::Text
+            } else {
+                CursorKind::Pointer
+            };
+            cursor.set(*y < 0.9, kind);
+        }
         self.events.lock().expect("poisoned lock").push(event);
         Ok(())
     }

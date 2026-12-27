@@ -17,6 +17,7 @@ interface InputEventRecord {
 
 interface SyntheticTelemetry {
   selected_display: number;
+  shows_cursor: boolean;
   input_events: InputEventRecord[];
   clipboard_text: string | null;
 }
@@ -504,6 +505,47 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     }
   });
 
+  test("follows cursor shape and visibility, switches capture live and restores the preference", async ({ page }) => {
+    await prepareSyntheticViewer(page);
+    await login(page);
+    const canvas = page.locator("canvas");
+    const settings = page.getByRole("button", { name: "Settings", exact: true });
+    const local = page.getByRole("button", { name: "Local (Low Latency)" });
+    const embedded = page.getByRole("button", { name: "Embedded (Host)" });
+    const ime = page.getByLabel("Remote IME input");
+    const showsCursor = async () => (await fetchSyntheticTelemetry(page)).shows_cursor;
+    await expect(ime).toBeFocused();
+    await expect.poll(showsCursor).toBe(false);
+    const box = await canvas.boundingBox();
+    if (!box) throw new Error("No canvas bounds");
+    const move = (x: number, y: number) =>
+      page.mouse.move(box.x + box.width * x, box.y + box.height * y);
+    await move(0.25, 0.5);
+    await expect(canvas).toHaveCSS("cursor", "text");
+    await move(0.75, 0.5);
+    await expect(canvas).toHaveCSS("cursor", "pointer");
+    await move(0.75, 0.95);
+    await expect(canvas).toHaveCSS("cursor", "none");
+    await ensureHudExpanded(page);
+    await settings.click();
+    await expect(local).toHaveAttribute("aria-pressed", "true");
+    await embedded.click();
+    await expect.poll(showsCursor).toBe(true);
+    await expect(canvas).toHaveCSS("cursor", "default");
+    await page.reload();
+    await expect(ime).toBeFocused();
+    await ensureHudExpanded(page);
+    await settings.click();
+    await expect(embedded).toHaveAttribute("aria-pressed", "true");
+    await expect.poll(showsCursor).toBe(true);
+    await local.click();
+    await expect.poll(showsCursor).toBe(false);
+    await page.getByRole("button", { name: "Done" }).click();
+    await expect(ime).toBeFocused();
+    await move(0.25, 0.5);
+    await expect(canvas).toHaveCSS("cursor", "text");
+  });
+
   test("restores the terminal preset and close preference after reload", async ({ page }) => {
     await prepareSyntheticViewer(page);
     await login(page);
@@ -725,7 +767,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await page.getByRole("button", { name: "50% (1x)" }).click();
     await page.getByRole("button", { name: "H.264", exact: true }).click();
     await page.getByRole("button", { name: /Synthetic Secondary Display/i }).click();
-    await page.getByRole("button", { name: "Low" }).click();
+    await page.getByRole("button", { name: /^Low \d/ }).click();
     await page.getByRole("button", { name: "Done" }).click();
 
     // Source resolution should become 640x360 on H.264 while physical canvas keeps 16:9 alignment.
@@ -750,6 +792,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await expect
       .poll(async () => (await fetchSyntheticTelemetry(page)).selected_display)
       .toBe(2);
+    expect((await fetchSyntheticTelemetry(page)).shows_cursor).toBe(false);
 
     const metricsBeforeDisconnect = await readFrameLeakMetrics(page);
     expect(metricsBeforeDisconnect.openFrames).toBe(0);

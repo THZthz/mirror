@@ -16,16 +16,18 @@ use crate::clipboard::{
     ClipboardContent, ClipboardImageStore, ClipboardProvider, PreparedImage, read_snapshot,
 };
 use crate::config::{ConnectionProfile, MAX_FPS, QualityPreset, ResolutionScale};
+use crate::cursor::CursorProvider;
 use crate::encode::{
     EncoderConfig, VideoCodec, VideoEncoder, create_platform_encoder_with_fallback,
 };
 use crate::input::SessionInput;
 use crate::protocol::{
-    ClientCapabilitiesPacket, DisplayListPacket, PipelineMetricsPacket, StreamInfoPacket,
-    VideoFramePacket, WireMessage,
+    ClientCapabilitiesPacket, CursorMode, DisplayListPacket, PipelineMetricsPacket,
+    StreamInfoPacket, VideoFramePacket, WireMessage,
 };
 
 pub mod abr;
+mod cursor;
 mod video_budget;
 
 use abr::{AdaptiveBitrateController, IdrRecoveryLimiter, RttAckTracker};
@@ -266,6 +268,7 @@ impl HeartbeatTracker {
 
 enum PipelineCommand {
     RequestKeyframe,
+    SetCursorMode(CursorMode),
     SetQualityPreset(QualityPreset),
     SetConnectionProfile(ConnectionProfile),
     SetTargetFps(u32),
@@ -584,6 +587,7 @@ pub(crate) async fn run_wss_session(
     input: Arc<SessionInput>,
     clipboard: Arc<dyn ClipboardProvider>,
     clipboard_images: Arc<ClipboardImageStore>,
+    cursor: Arc<dyn CursorProvider>,
     params: SessionParams,
 ) {
     if input.is_cancelled() {
@@ -629,6 +633,7 @@ pub(crate) async fn run_wss_session(
     let (control_tx, control_rx) = mpsc::channel::<WireMessage>(CONTROL_QUEUE_CAPACITY);
     let (ws_pong_tx, ws_pong_rx) = mpsc::channel::<Bytes>(8);
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<PipelineCommand>();
+    let (cursor_tx, cursor_rx) = watch::channel(CursorMode::Embedded);
 
     let (pipeline_generation, writer_generation) = watch::channel(StreamGeneration {
         id: 1,
@@ -672,6 +677,7 @@ pub(crate) async fn run_wss_session(
                 cmd_rx,
                 pipeline_failed_tx,
                 pipeline_generation,
+                cursor_tx,
                 queue_us,
                 pipeline_ack_tracker,
             );
@@ -684,6 +690,7 @@ pub(crate) async fn run_wss_session(
     let (mut clipboard_sync, clipboard_control) =
         ClipboardSyncState::new(clipboard, clipboard_images);
     let mut clipboard_poll_task = Some(clipboard_sync.spawn_poll_host_change());
+    let cursor_task = tokio::spawn(cursor::sync(cursor, cursor_rx, control_tx.clone()));
     let mut initial_poll = true;
     let (ws_sink, mut ws_stream) = socket.split();
     let (writer_cancel_tx, writer_cancel_rx) = oneshot::channel();
@@ -850,6 +857,7 @@ pub(crate) async fn run_wss_session(
 
     debug!(reason = reader_exit_reason, "WSS reader task exiting");
 
+    cursor_task.abort();
     let _ = writer_cancel_tx.send(close_frame);
     drop(session_guard);
     // A completed writer may already have been joined in the reader loop.
@@ -1057,6 +1065,9 @@ async fn handle_client_binary(
         WireMessage::KeyFrameRequest => {
             let _ = cmd_tx.send(PipelineCommand::RequestKeyframe);
         }
+        WireMessage::SetCursorMode { mode } => {
+            let _ = cmd_tx.send(PipelineCommand::SetCursorMode(mode));
+        }
         WireMessage::SetConnectionProfile { profile } => {
             let _ = cmd_tx.send(PipelineCommand::SetConnectionProfile(profile));
         }
@@ -1095,6 +1106,8 @@ async fn handle_client_binary(
         }
         WireMessage::HeartbeatPong { .. } => {}
         WireMessage::VideoFrame(_)
+        | WireMessage::CursorShape { .. }
+        | WireMessage::CursorState { .. }
         | WireMessage::PipelineMetrics(_)
         | WireMessage::StreamInfo(_)
         | WireMessage::DisplayList(_)
@@ -1138,6 +1151,7 @@ fn build_display_list(capture: &dyn CaptureSource, active_display_id: u32) -> Di
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VideoSettings {
     profile: ConnectionProfile,
+    cursor_mode: CursorMode,
     fps: u32,
     preset: Option<QualityPreset>,
     codec: VideoCodec,
@@ -1156,6 +1170,7 @@ impl VideoSettings {
     fn capture_config(self) -> CaptureReconfigure {
         CaptureReconfigure {
             display_id: Some(self.display_id),
+            shows_cursor: self.cursor_mode == CursorMode::Embedded,
             scale: self.scale,
             fps: self.fps,
             high_chroma_10bit: self.codec == VideoCodec::Hevc422,
@@ -1198,6 +1213,7 @@ fn run_capture_encode_loop(
     cmd_rx: std::sync::mpsc::Receiver<PipelineCommand>,
     pipeline_failed_tx: oneshot::Sender<String>,
     stream_generation: watch::Sender<StreamGeneration>,
+    cursor_tx: watch::Sender<CursorMode>,
     queue_us: Arc<AtomicU32>,
     ack_tracker: Arc<Mutex<RttAckTracker>>,
 ) {
@@ -1211,6 +1227,7 @@ fn run_capture_encode_loop(
     let mut announced_codec = encoder.codec_string();
     let mut settings = VideoSettings {
         profile: params.profile,
+        cursor_mode: CursorMode::Embedded,
         fps: params.fps,
         preset: None,
         codec: encoder.codec(),
@@ -1226,9 +1243,14 @@ fn run_capture_encode_loop(
     while !input.is_cancelled() {
         let mut next = settings;
         let mut preset_requested = false;
+        let mut cursor_toggled = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 PipelineCommand::RequestKeyframe => idr_pending = true,
+                PipelineCommand::SetCursorMode(mode) => {
+                    cursor_toggled |= next.cursor_mode != mode;
+                    next.cursor_mode = mode;
+                }
                 PipelineCommand::SetQualityPreset(preset) => {
                     next.preset = Some(preset);
                     preset_requested = true;
@@ -1248,20 +1270,38 @@ fn run_capture_encode_loop(
             }
         }
 
-        if next != settings || preset_requested {
-            let reconfigure =
-                next.capture_config() != settings.capture_config() || next.codec != settings.codec;
-            let mut fps_updated_in_place = false;
-            if reconfigure {
-                let requested = next.capture_config();
-                let mut next_geometry = match capture.reconfigure(requested) {
+        if next != settings || preset_requested || cursor_toggled {
+            // Apply simultaneous capture changes in one SCStream update. Cursor composition
+            // alone does not alter the encoder, adaptive rates or decoder state.
+            let same_video = VideoSettings {
+                cursor_mode: next.cursor_mode,
+                ..settings
+            };
+            let requested = next.capture_config();
+            let video_changed =
+                requested != same_video.capture_config() || next.codec != settings.codec;
+            let mut next_geometry = geometry;
+            if video_changed || next.cursor_mode != settings.cursor_mode {
+                next_geometry = match capture.reconfigure(requested) {
                     Ok(g) => g,
                     Err(err) => {
                         warn!(error = %err, ?next, "capture reconfiguration failed");
                         continue;
                     }
                 };
-                // Preserve the encoder and its current adaptive rates on an FPS-only change.
+            }
+            let reconfigure = video_changed || next_geometry != geometry;
+            if cursor_toggled {
+                // Keep the accepted composition across encoder rollback. A quick switch away
+                // and back also needs a fresh state even if the final mode is unchanged.
+                settings.cursor_mode = next.cursor_mode;
+                cursor_tx.send_replace(settings.cursor_mode);
+                if !reconfigure && next == settings && !preset_requested {
+                    continue;
+                }
+            }
+            let mut fps_updated_in_place = false;
+            if reconfigure {
                 let fps_only =
                     next == VideoSettings {
                         fps: next.fps,

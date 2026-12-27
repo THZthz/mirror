@@ -47,12 +47,13 @@ const click = (pressed: boolean, button = 0) => ({ type: "mouse_button", button,
 const move = { type: "mouse_move", x: 0.25, y: 0.5 };
 const scroll = { type: "mouse_wheel", dx: 16, dy: -32 };
 
-function capture(options: Partial<InputCaptureOptions> = {}) {
+function capture(options: Partial<InputCaptureOptions> = {}, raw?: "window" | "canvas") {
   const win = { ...makeTarget(), innerWidth: 1280, innerHeight: 800 };
   const doc = { ...makeTarget(), hidden: false, body: { tabIndex: 0 }, documentElement: { tabIndex: 0 } };
   vi.stubGlobal("window", win);
   vi.stubGlobal("document", doc);
   const canvas = { ...makeTarget(), tabIndex: 0 };
+  if (raw) Object.assign(raw === "window" ? win : canvas, { onpointerrawupdate: null });
   const ime = { ...makeTarget(), tagName: "TEXTAREA", value: "", style: { left: "", top: "" } };
   const events: ClientInputEvent[] = [];
   const controller = new InputCaptureController({
@@ -981,6 +982,160 @@ describe("InputCaptureController IME and Unicode", () => {
       text("，"), press("ShiftLeft"), text("……"), text("——"), release("ShiftLeft"),
       press("Comma"), release("Comma"),
     ]);
+  });
+});
+
+describe("InputCaptureController high-frequency movement", () => {
+  it.each(["window", "canvas", undefined] as const)("uses exactly one movement stream with support on %s", (raw) => {
+    const { canvas, events, controller } = capture({}, raw);
+    const active = raw ? "pointerrawupdate" : "pointermove";
+    const inactive = raw ? "pointermove" : "pointerrawupdate";
+    expect(canvas.addEventListener.mock.calls.map(([type]) => type)).not.toContain(inactive);
+    canvas.dispatch(inactive, { ...pointer, clientX: 90 });
+    canvas.dispatch(active, pointer);
+    expect(events).toEqual([move]);
+    controller.detach();
+    canvas.dispatch(active, pointer);
+    expect(events).toEqual([move, reset]);
+    expect(canvas.removeEventListener).toHaveBeenCalledWith(active, expect.any(Function));
+  });
+
+  it("sends an idle leading edge immediately and only the latest position every four milliseconds", () => {
+    vi.useFakeTimers();
+    const { canvas, events } = capture({}, "window");
+    const send = (clientX: number) => canvas.dispatch("pointerrawupdate", { ...pointer, clientX });
+    send(25);
+    expect(events).toEqual([move]);
+    for (let x = 26; x <= 45; x++) send(x);
+    vi.advanceTimersByTime(3);
+    send(50);
+    expect(events).toEqual([move]);
+    vi.advanceTimersByTime(1);
+    expect(events).toEqual([move, { ...move, x: 0.5 }]);
+    send(80);
+    vi.advanceTimersByTime(4);
+    expect(events.at(-1)).toEqual({ ...move, x: 0.8 });
+    vi.advanceTimersByTime(50);
+    send(105);
+    expect(events).toEqual([move, { ...move, x: 0.5 }, { ...move, x: 0.8 }, { ...move, x: 1 }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("flushes the last move synchronously ahead of down, up and wheel without a delayed duplicate", () => {
+    vi.useFakeTimers();
+    const { canvas, events } = capture();
+    canvas.dispatch("pointermove", pointer);
+    canvas.dispatch("pointermove", { ...pointer, clientX: 35 });
+    canvas.dispatch("pointermove", { ...pointer, clientX: 40 });
+    canvas.dispatch("pointerdown", { ...pointer, clientX: 40 });
+    canvas.dispatch("pointermove", { ...pointer, clientX: 60, buttons: 1 });
+    canvas.dispatch("pointerup", { ...pointer, clientX: 60 });
+    canvas.dispatch("pointermove", { ...pointer, clientX: 85 });
+    canvas.dispatch("wheel", wheel);
+    expect(events).toEqual([
+      move, { ...move, x: 0.4 }, { ...click(true), x: 0.4 },
+      { ...move, x: 0.6 }, { ...click(false), x: 0.6 }, { ...move, x: 0.85 }, scroll,
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("measures once until resize, captured scroll, fullscreen, observer or canvas replacement", () => {
+    const disconnect = vi.fn();
+    const observe = vi.fn();
+    let notify!: () => void;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(cb: () => void) { notify = cb; }
+      observe = observe;
+      disconnect = disconnect;
+    });
+    const { win, doc, canvas, controller, events } = capture();
+    const measure = vi.spyOn(canvas, "getBoundingClientRect");
+    expect(observe).toHaveBeenCalledWith(canvas);
+    expect(win.addEventListener).toHaveBeenCalledWith("scroll", expect.any(Function), true);
+    for (let i = 0; i < 100; i++) canvas.dispatch("pointermove", pointer);
+    expect(measure).toHaveBeenCalledTimes(1);
+    let calls = 1;
+    for (const invalidate of [
+      () => win.dispatch("resize"), () => win.dispatch("scroll"),
+      () => doc.dispatch("fullscreenchange"), () => notify(),
+    ]) {
+      invalidate();
+      measure.mockReturnValue({ left: 5, top: 10, width: 40, height: 50 });
+      canvas.dispatch("pointermove", pointer);
+      canvas.dispatch("pointerdown", pointer);
+      canvas.dispatch("pointerup", pointer);
+      expect(measure).toHaveBeenCalledTimes(++calls);
+      expect(events.at(-1)).toEqual({ ...click(false), x: 0.5, y: 0.8 });
+    }
+    const next = makeTarget();
+    controller.rebindCanvas(next as unknown as HTMLCanvasElement);
+    expect(disconnect).toHaveBeenCalledOnce();
+    expect(observe).toHaveBeenLastCalledWith(next);
+    next.dispatch("pointermove", pointer);
+    expect(events.at(-1)).toEqual(move);
+    controller.detach();
+    expect(disconnect).toHaveBeenCalledTimes(2);
+    expect(win.removeEventListener).toHaveBeenCalledWith("resize", expect.any(Function));
+    expect(win.removeEventListener).toHaveBeenCalledWith("scroll", expect.any(Function), true);
+    expect(doc.removeEventListener).toHaveBeenCalledWith("fullscreenchange", expect.any(Function));
+  });
+
+  it("holds one move under pressure and preserves keys, forced positions, buttons and wheel", () => {
+    vi.useFakeTimers();
+    let busy = true;
+    const { canvas, events, down, up } = capture({ isMoveBackpressured: () => busy });
+    for (let x = 0; x <= 25; x++) canvas.dispatch("pointermove", { ...pointer, clientX: x });
+    vi.advanceTimersByTime(40);
+    expect(events).toEqual([]);
+    expect(vi.getTimerCount()).toBe(1);
+    down("KeyA");
+    up("KeyA");
+    expect(events).toEqual([press("KeyA"), release("KeyA")]);
+    canvas.dispatch("pointerdown", pointer);
+    canvas.dispatch("pointermove", { ...pointer, buttons: 1 });
+    canvas.dispatch("pointerup", pointer);
+    canvas.dispatch("pointermove", pointer);
+    canvas.dispatch("wheel", wheel);
+    expect(events.slice(2)).toEqual([move, click(true), move, click(false), move, scroll]);
+    canvas.dispatch("pointermove", pointer);
+    vi.advanceTimersByTime(10);
+    canvas.dispatch("pointermove", { ...pointer, clientX: 90 });
+    busy = false;
+    vi.advanceTimersByTime(20);
+    expect(events.slice(8)).toEqual([{ ...move, x: 0.9 }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps only the latest adjacent move while a paste holds the FIFO", async () => {
+    vi.useFakeTimers();
+    const paste = deferredPaste();
+    const { canvas, events, down } = capture({ onBeforePaste: () => paste.promise });
+    down("MetaLeft", meta);
+    down("KeyV", meta);
+    for (let x = 1; x <= 25; x++) {
+      canvas.dispatch("pointermove", { ...pointer, ...meta, clientX: x });
+      vi.advanceTimersByTime(5);
+    }
+    canvas.dispatch("pointerdown", { ...pointer, ...meta });
+    expect(events).toEqual([press("MetaLeft")]);
+    paste.resolve(true);
+    await paste.promise;
+    expect(events).toEqual([press("MetaLeft"), press("KeyV"), move, click(true)]);
+  });
+
+  it.each(["blur", "detach", "rebind", "pause"])("discards a pending move on %s", (reason) => {
+    vi.useFakeTimers();
+    let paused = false;
+    const { canvas, controller, events, win } = capture({ isPaused: () => paused });
+    canvas.dispatch("pointermove", pointer);
+    canvas.dispatch("pointermove", { ...pointer, clientX: 90 });
+    if (reason === "blur") win.dispatch("blur");
+    if (reason === "detach") controller.detach();
+    if (reason === "rebind") controller.rebindCanvas(makeTarget() as unknown as HTMLCanvasElement);
+    if (reason === "pause") paused = true;
+    vi.advanceTimersByTime(20);
+    expect(events.filter((e) => e.type === "mouse_move")).toEqual([move]);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

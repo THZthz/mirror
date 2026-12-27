@@ -29,6 +29,8 @@ function isDirectUnicodeKey(key: string): boolean {
 
 // Indexed by PointerEvent.button. The buttons mask puts right before middle.
 const BUTTON_MASKS = [1, 4, 2, 8, 16, 32];
+const MOVE_INTERVAL_MS = 4;
+const MOVE_RETRY_MS = 16;
 
 // Windows may identify a synthetic Left Ctrl only on the following AltGraph event.
 const ALTGR_PREFIX_WAIT_MS = 30;
@@ -83,6 +85,7 @@ export interface InputCaptureOptions {
   imeInput?: HTMLTextAreaElement | null;
   onEvent: (event: ClientInputEvent) => void;
   isPaused: () => boolean;
+  isMoveBackpressured?: () => boolean;
   getModifierMode?: () => EffectiveModifierMode;
   /** Reserve Ctrl+Alt+Shift+K for the local keyboard menu. */
   onToggleKeyboardMenu?: () => void;
@@ -101,6 +104,7 @@ export class InputCaptureController {
   private readonly imeInput: HTMLTextAreaElement | null;
   private readonly onEvent: (event: ClientInputEvent) => void;
   private readonly isPaused: () => boolean;
+  private readonly isMoveBackpressured: () => boolean;
   private readonly getModifierMode: () => EffectiveModifierMode;
   private readonly onToggleKeyboardMenu?: () => void;
   private readonly onBeforePaste?: () => Promise<boolean | void>;
@@ -115,6 +119,12 @@ export class InputCaptureController {
   private readonly commandChordKeys = new Set<HeldKey>();
   private readonly suppressedKeyUps = new Set<string>();
   private readonly activePointers = new Map<number, { buttons: number; point: NormalizedPoint }>();
+  private moveEvent: "pointerrawupdate" | "pointermove" = "pointermove";
+  private canvasRect: DOMRect | null = null;
+  private rectObserver: ResizeObserver | null = null;
+  private pendingMove: NormalizedPoint | null = null;
+  private moveTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastMoveAt = -Infinity;
   private readonly queue: InputOperation[] = [];
   private queueGeneration = 0;
   private composing = false;
@@ -126,6 +136,7 @@ export class InputCaptureController {
     this.imeInput = options.imeInput ?? null;
     this.onEvent = options.onEvent;
     this.isPaused = options.isPaused;
+    this.isMoveBackpressured = options.isMoveBackpressured ?? (() => false);
     this.getModifierMode = options.getModifierMode ?? (() => "passthrough");
     this.onToggleKeyboardMenu = options.onToggleKeyboardMenu;
     this.onBeforePaste = options.onBeforePaste;
@@ -137,6 +148,9 @@ export class InputCaptureController {
     this.attached = true;
 
     this.attachCanvas();
+    window.addEventListener("resize", this.invalidateCanvasRect);
+    window.addEventListener("scroll", this.invalidateCanvasRect, true);
+    document.addEventListener("fullscreenchange", this.invalidateCanvasRect);
     this.imeInput?.addEventListener("input", this.handleImeInput);
     window.addEventListener("keydown", this.handleKeyDown, true);
     window.addEventListener("keyup", this.handleKeyUp, true);
@@ -154,6 +168,9 @@ export class InputCaptureController {
 
     this.loseKeyboardOwnership();
     this.detachCanvas();
+    window.removeEventListener("resize", this.invalidateCanvasRect);
+    window.removeEventListener("scroll", this.invalidateCanvasRect, true);
+    document.removeEventListener("fullscreenchange", this.invalidateCanvasRect);
     this.imeInput?.removeEventListener("input", this.handleImeInput);
     window.removeEventListener("keydown", this.handleKeyDown, true);
     window.removeEventListener("keyup", this.handleKeyUp, true);
@@ -165,7 +182,13 @@ export class InputCaptureController {
   }
 
   private attachCanvas(): void {
-    this.canvas.addEventListener("pointermove", this.handlePointerMove);
+    this.moveEvent = "onpointerrawupdate" in window || "onpointerrawupdate" in this.canvas
+      ? "pointerrawupdate" : "pointermove";
+    this.canvas.addEventListener(this.moveEvent, this.handlePointerMove);
+    if (typeof ResizeObserver !== "undefined") {
+      this.rectObserver = new ResizeObserver(this.invalidateCanvasRect);
+      this.rectObserver.observe(this.canvas);
+    }
     this.canvas.addEventListener("pointerdown", this.handlePointerDown);
     this.canvas.addEventListener("pointerup", this.handlePointerUp);
     this.canvas.addEventListener("pointercancel", this.handlePointerCancel);
@@ -175,7 +198,11 @@ export class InputCaptureController {
   }
 
   private detachCanvas(): void {
-    this.canvas.removeEventListener("pointermove", this.handlePointerMove);
+    this.cancelMove();
+    this.rectObserver?.disconnect();
+    this.rectObserver = null;
+    this.invalidateCanvasRect();
+    this.canvas.removeEventListener(this.moveEvent, this.handlePointerMove);
     this.canvas.removeEventListener("pointerdown", this.handlePointerDown);
     this.canvas.removeEventListener("pointerup", this.handlePointerUp);
     this.canvas.removeEventListener("pointercancel", this.handlePointerCancel);
@@ -198,6 +225,7 @@ export class InputCaptureController {
   }
 
   releaseAll(): void {
+    this.cancelMove();
     this.queueGeneration++;
     this.queue.length = 0;
     this.cancelControlPrefix();
@@ -215,6 +243,7 @@ export class InputCaptureController {
   }
 
   releaseIfActive(): void {
+    this.cancelMove();
     if (this.queue.length || this.activeKeys.size || this.activePointers.size || this.composing) {
       this.releaseAll();
     }
@@ -251,9 +280,43 @@ export class InputCaptureController {
     this.imeInput.style.top = `${y}px`;
   }
 
+  private invalidateCanvasRect = (): void => {
+    this.canvasRect = null;
+  };
+
   private getPoint(e: PointerEvent): NormalizedPoint {
-    return normalizeClientPoint(e.clientX, e.clientY, this.canvas.getBoundingClientRect());
+    this.canvasRect ??= this.canvas.getBoundingClientRect();
+    return normalizeClientPoint(e.clientX, e.clientY, this.canvasRect);
   }
+
+  private cancelMove(): void {
+    if (this.moveTimer !== null) clearTimeout(this.moveTimer);
+    this.moveTimer = null;
+    this.pendingMove = null;
+    this.lastMoveAt = -Infinity;
+  }
+
+  // A button or scroll makes the preceding position mandatory, even on a busy socket.
+  private flushMove(): void {
+    const point = this.pendingMove;
+    if (!point) return;
+    this.cancelMove();
+    this.lastMoveAt = performance.now();
+    this.enqueue({ type: "mouse_move", ...point });
+  }
+
+  private dispatchMove = (): void => {
+    this.moveTimer = null;
+    if (!this.attached || !this.pendingMove || this.paused()) return;
+    const remaining = MOVE_INTERVAL_MS - (performance.now() - this.lastMoveAt);
+    if (remaining > 0) {
+      this.moveTimer = setTimeout(this.dispatchMove, Math.ceil(remaining));
+    } else if (this.isMoveBackpressured()) {
+      this.moveTimer = setTimeout(this.dispatchMove, MOVE_RETRY_MS);
+    } else {
+      this.flushMove();
+    }
+  };
 
   private cancelControlPrefix(): void {
     if (!this.pendingControl) return;
@@ -276,7 +339,12 @@ export class InputCaptureController {
 
   private queueOrTransmit(op: InputOperation): void {
     if (this.queue.length) {
-      this.queue.push(op);
+      // Keep only the newest adjacent position behind an asynchronous clipboard transfer.
+      if (op.type === "mouse_move" && this.queue.at(-1)?.type === "mouse_move") {
+        this.queue[this.queue.length - 1] = op;
+      } else {
+        this.queue.push(op);
+      }
     } else if (op.type === "key" && op.action === "paste") {
       this.queue.push(op);
       void this.drainQueue(this.queueGeneration);
@@ -409,23 +477,27 @@ export class InputCaptureController {
     }
   }
 
-  private handlePointerMove = (e: PointerEvent): void => {
+  private handlePointerMove = (event: Event): void => {
     if (this.paused()) return;
+    const e = event as PointerEvent;
     const point = this.getPoint(e);
     const pointer = this.activePointers.get(e.pointerId);
     if (pointer) {
       pointer.point = point;
       if (e.buttons !== undefined && e.buttons !== pointer.buttons) {
+        this.flushMove();
         this.reconcileModifiers(e);
         this.setPointerButtons(e.pointerId, e.buttons, point);
       }
     }
-    this.enqueue({ type: "mouse_move", ...point });
+    this.pendingMove = point;
+    if (this.moveTimer === null) this.dispatchMove();
   };
 
   private handlePointerDown = (e: PointerEvent): void => {
     if (this.paused()) return;
     e.preventDefault();
+    this.flushMove();
     this.positionImeInput(e.clientX, e.clientY);
     this.focusInputTarget();
     try {
@@ -451,12 +523,16 @@ export class InputCaptureController {
 
   private releasePointer(pointerId: number, point?: NormalizedPoint): void {
     const held = this.activePointers.get(pointerId);
-    if (held) this.setPointerButtons(pointerId, 0, point ?? held.point);
+    if (held) {
+      this.flushMove();
+      this.setPointerButtons(pointerId, 0, point ?? held.point);
+    }
   }
 
   private handlePointerUp = (e: PointerEvent): void => {
     if (this.paused() || !this.activePointers.has(e.pointerId)) return;
     e.preventDefault();
+    this.flushMove();
     this.reconcileModifiers(e);
     this.releasePointer(e.pointerId, this.getPoint(e));
   };
@@ -468,6 +544,7 @@ export class InputCaptureController {
   private handleWheel = (e: WheelEvent): void => {
     if (this.paused()) return;
     e.preventDefault();
+    this.flushMove();
     // A trackpad pinch reports ctrlKey without a physical Ctrl press or release.
     this.reconcileModifiers(e, { inferCtrl: false });
     const factor = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 120 : 1;

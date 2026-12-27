@@ -5,10 +5,15 @@ import { selectActiveFilter, WebGpuVideoRenderer } from "./renderer";
 import {
   CAP_FLAG_HEVC_420,
   CAP_FLAG_HEVC_422,
+  CSS_CURSORS,
+  CURSOR_CACHE_SIZE,
   encodeClipboardImageReady,
   encodeClipboardText,
+  encodeCursorShape,
+  encodeCursorState,
   encodeHeartbeatPong,
   encodeInputEvent,
+  encodeSetCursorMode,
   MessageType,
   STREAM_INFO_HEADER_LEN,
   VIDEO_FRAME_HEADER_LEN,
@@ -76,6 +81,115 @@ function clipboardItem(type: string, contents: string): ClipboardItem {
     getType: async () => new Blob([contents], { type }),
   };
 }
+
+describe("MirrorClient cursor and pointer transport", () => {
+  const base64 = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAC0lEQVR4nGNgwAUAABoAAbw84EEAAAAASUVORK5CYII=";
+  const image = (shapeId: bigint) => encodeCursorShape({
+    shapeId, width: 3, height: 2, hotspotX: 2, hotspotY: 1,
+    pngBytes: Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)),
+  });
+  const state = (shapeId: bigint, visible = true, cssKind = 0) =>
+    encodeCursorState({ shapeId, visible, cssKind });
+  const custom = `url("data:image/png;base64,${base64}") 2 1, default`;
+
+  function openSession(options: Partial<MirrorClientOptions> = {}) {
+    vi.useFakeTimers();
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    const onCursorChange = vi.fn();
+    const session = clipboardSession({}, { onCursorChange, ...options });
+    Object.assign(session.win, { setInterval: globalThis.setInterval });
+    const open = () => {
+      const ws = session.client["ws"]!;
+      ws.onopen?.(new Event("open"));
+      return ws;
+    };
+    const ws = open();
+    return { ...session, ws, open, onCursorChange };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("sends the preference on each open and disables late state updates while embedded", () => {
+    const { client, packets, open, onCursorChange } = openSession({ initialCursorMode: "embedded" });
+    expect(packets).toEqual([encodeSetCursorMode("embedded")]);
+    client["handleBinaryMessage"](state(0n, true, 1));
+    expect(onCursorChange).not.toHaveBeenCalled();
+    client.setCursorMode("local");
+    client.setCursorMode("local");
+    expect(packets).toEqual([encodeSetCursorMode("embedded"), encodeSetCursorMode("local")]);
+    CSS_CURSORS.forEach((css, cssKind) => {
+      client["handleBinaryMessage"](state(0n, true, cssKind));
+      if (cssKind !== 0) expect(onCursorChange).toHaveBeenLastCalledWith(css);
+    });
+    client.setCursorMode("embedded");
+    expect(packets.at(-1)).toEqual(encodeSetCursorMode("embedded"));
+    client["handleBinaryMessage"](state(0n, false));
+    expect(onCursorChange).toHaveBeenLastCalledWith("default");
+    client.connect();
+    open();
+    expect(packets.at(-1)).toEqual(encodeSetCursorMode("embedded"));
+    client.disconnect();
+  });
+
+  it("renders custom hotspots, visibility and cache hits and drops image references on close", () => {
+    const { client, packets, ws, open, onCursorChange } = openSession();
+    expect(packets).toEqual([encodeSetCursorMode("local")]);
+    const id = 0xffffffffffffffffn;
+    client["handleBinaryMessage"](image(id));
+    expect(onCursorChange).not.toHaveBeenCalled();
+    client["handleBinaryMessage"](state(id));
+    client["handleBinaryMessage"](state(id, false));
+    client["handleBinaryMessage"](state(id));
+    expect(onCursorChange.mock.calls).toEqual([[custom], ["none"], [custom]]);
+    ws.onclose?.({ code: 1000, reason: "", wasClean: true } as CloseEvent);
+    expect(onCursorChange).toHaveBeenLastCalledWith("default");
+    client.connect();
+    open();
+    client["handleBinaryMessage"](state(id));
+    expect(onCursorChange).toHaveBeenLastCalledWith("default");
+    client["handleBinaryMessage"](state(0n, true, 2));
+    expect(onCursorChange).toHaveBeenLastCalledWith("pointer");
+    client.disconnect();
+    expect(onCursorChange).toHaveBeenLastCalledWith("default");
+  });
+
+  it("refreshes recency on hidden references and evicts the least recently used shape", () => {
+    const { client, onCursorChange } = openSession();
+    for (let i = 1; i <= CURSOR_CACHE_SIZE; i++) client["handleBinaryMessage"](image(BigInt(i)));
+    client["handleBinaryMessage"](state(1n, false));
+    client["handleBinaryMessage"](image(BigInt(CURSOR_CACHE_SIZE + 1)));
+    client["handleBinaryMessage"](state(1n));
+    expect(onCursorChange).toHaveBeenLastCalledWith(custom);
+    client["handleBinaryMessage"](state(2n));
+    expect(onCursorChange).toHaveBeenLastCalledWith("default");
+    client.disconnect();
+  });
+
+  it("uses the socket's buffered byte count for moves and clears delayed input on disconnect", () => {
+    const canvas = Object.assign(new EventTarget(), {
+      getContext: () => null, focus: vi.fn(),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+    });
+    const { client, packets, ws } = openSession({ canvas: canvas as unknown as HTMLCanvasElement });
+    const move = () => canvas.dispatchEvent(Object.assign(new Event("pointermove"), { clientX: 25, clientY: 50 }));
+    Object.assign(ws, { bufferedAmount: 65537 });
+    move();
+    vi.advanceTimersByTime(32);
+    expect(packets).toHaveLength(1);
+    Object.assign(ws, { bufferedAmount: 65536 });
+    vi.advanceTimersByTime(16);
+    expect(packets[1]).toEqual(encodeInputEvent({ type: "mouse_move", x: 0.25, y: 0.5 }));
+    move();
+    client.disconnect();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(packets).toHaveLength(3);
+    expect(packets[2]).toEqual(encodeInputEvent({ type: "release_all_modifiers" }));
+  });
+});
 
 describe("MirrorClient pipeline telemetry", () => {
   afterEach(() => {

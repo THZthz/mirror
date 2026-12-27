@@ -3,9 +3,11 @@ import { MODIFIER_MAP_SETTINGS, type RenderDiagnostics } from "../engine";
 import {
   CONFIRM_BEFORE_UNLOAD_STORAGE_KEY,
   CONNECTION_PROFILE_STORAGE_KEY,
+  CURSOR_MODE_STORAGE_KEY,
   TARGET_FPS_STORAGE_KEY,
   getReconnectSyncPreferences,
   loadConnectionProfile,
+  loadCursorMode,
   loadTargetFps,
   IMAGE_ENHANCEMENT_STORAGE_KEY,
   MAX_TRAFFIC_SAMPLES,
@@ -75,6 +77,29 @@ describe("stream overrides", () => {
     storage.setItem(TARGET_FPS_STORAGE_KEY, "360");
     expect(loadConnectionProfile()).toBeNull();
     expect(loadTargetFps()).toBeNull();
+  });
+
+  it("defaults to local and remembers valid cursor preferences across sessions", () => {
+    const storage = createMemoryStorage();
+    vi.stubGlobal("localStorage", storage);
+    expect(useMirrorStore.getInitialState().cursorMode).toBe("local");
+    storage.setItem(CURSOR_MODE_STORAGE_KEY, "unknown");
+    expect(loadCursorMode()).toBe("local");
+    const store = useMirrorStore.getState();
+    store.setCursorMode("embedded");
+    store.setCursorMode("invalid" as "local");
+    store.endSession();
+    expect(loadCursorMode()).toBe("embedded");
+    expect(useMirrorStore.getState().cursorMode).toBe("embedded");
+    store.setCursorMode("local");
+    expect(storage.getItem(CURSOR_MODE_STORAGE_KEY)).toBe("local");
+    vi.stubGlobal("localStorage", {
+      getItem() { throw new Error("SecurityError"); },
+      setItem() { throw new Error("QuotaExceededError"); },
+    });
+    expect(loadCursorMode()).toBe("local");
+    store.setCursorMode("embedded");
+    expect(useMirrorStore.getState().cursorMode).toBe("embedded");
   });
 });
 

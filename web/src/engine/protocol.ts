@@ -7,6 +7,12 @@ export const SELECT_DISPLAY_LEN = 8;
 export const STREAM_INFO_HEADER_LEN = 24;
 export const PIPELINE_METRICS_HEADER_LEN = 24;
 export const CLIPBOARD_IMAGE_READY_LEN = 16;
+export const CURSOR_SHAPE_HEADER_LEN = 20;
+export const CURSOR_STATE_LEN = 12;
+export const MAX_CURSOR_BYTES = 64 * 1024;
+export const MAX_CURSOR_DIMENSION = 128;
+export const CURSOR_CACHE_SIZE = 32;
+const MIN_PNG_BYTES = 8 + 25 + 12 + 12; // Signature, IHDR, IDAT framing and IEND.
 
 export const FLAG_KEYFRAME = 0x01;
 export const FLAG_CODEC_CONFIG = 0x02;
@@ -41,9 +47,34 @@ export const MessageType = {
   SetConnectionProfile: 0x11,
   SetTargetFps: 0x12,
   PipelineMetrics: 0x13,
+  SetCursorMode: 0x14,
+  CursorShape: 0x15,
+  CursorState: 0x16,
   HeartbeatPing: 0x20,
   HeartbeatPong: 0x21,
 } as const;
+
+export const CURSOR_MODES = ["embedded", "local"] as const;
+export type CursorMode = (typeof CURSOR_MODES)[number];
+export const CSS_CURSORS = [
+  "default", "text", "pointer", "grab", "grabbing", "crosshair",
+  "ew-resize", "ns-resize", "nwse-resize", "nesw-resize", "not-allowed", "none",
+] as const;
+
+export interface CursorShape {
+  shapeId: bigint;
+  width: number;
+  height: number;
+  hotspotX: number;
+  hotspotY: number;
+  pngBytes: Uint8Array;
+}
+
+export interface CursorState {
+  visible: boolean;
+  cssKind: number;
+  shapeId: bigint;
+}
 
 // Indices are the protocol's unsigned profile identifiers.
 export const CONNECTION_PROFILES = ["tunnel", "wifi-lan", "wired-lan", "direct"] as const;
@@ -108,6 +139,8 @@ export interface ClientCapabilitiesPacket {
 }
 
 export type ServerMessage =
+  | ({ type: "cursor_shape" } & CursorShape)
+  | ({ type: "cursor_state" } & CursorState)
   | { type: "video_frame"; packet: VideoFramePacket }
   | { type: "stream_info"; info: StreamInfoPacket }
   | { type: "pipeline_metrics"; metrics: PipelineMetricsPacket }
@@ -193,6 +226,43 @@ export function decodeServerMessage(buffer: ArrayBuffer): ServerMessage {
           maxBitrateKbps,
           codecString,
         },
+      };
+    }
+
+    case MessageType.CursorShape: {
+      const length = buffer.byteLength - CURSOR_SHAPE_HEADER_LEN;
+      if (length < MIN_PNG_BYTES || length > MAX_CURSOR_BYTES || view.getUint16(2) !== 0) {
+        throw new Error("Invalid CursorShape header or payload length");
+      }
+      const shapeId = view.getBigUint64(4);
+      const width = view.getUint16(12);
+      const height = view.getUint16(14);
+      const hotspotX = view.getUint16(16);
+      const hotspotY = view.getUint16(18);
+      const pngBytes = new Uint8Array(buffer, CURSOR_SHAPE_HEADER_LEN);
+      const png = new DataView(buffer, CURSOR_SHAPE_HEADER_LEN);
+      // Check the PNG signature, IHDR dimensions and IEND before creating a data URL.
+      if (shapeId === 0n || width > MAX_CURSOR_DIMENSION || height > MAX_CURSOR_DIMENSION ||
+          hotspotX >= width || hotspotY >= height ||
+          png.getBigUint64(0) !== 0x89504e470d0a1a0an ||
+          png.getUint32(8) !== 13 || png.getUint32(12) !== 0x49484452 ||
+          png.getUint32(16) !== width || png.getUint32(20) !== height ||
+          png.getUint32(length - 12) !== 0 || png.getBigUint64(length - 8) !== 0x49454e44ae426082n) {
+        throw new Error("Invalid CursorShape image or hotspot");
+      }
+      return { type: "cursor_shape", shapeId, width, height, hotspotX, hotspotY, pngBytes };
+    }
+
+    case MessageType.CursorState: {
+      if (buffer.byteLength !== CURSOR_STATE_LEN ||
+          view.getUint8(2) > 1 || view.getUint8(3) >= CSS_CURSORS.length) {
+        throw new Error("Invalid CursorState");
+      }
+      return {
+        type: "cursor_state",
+        visible: view.getUint8(2) === 1,
+        cssKind: view.getUint8(3),
+        shapeId: view.getBigUint64(4),
       };
     }
 
@@ -291,6 +361,37 @@ export function encodeSetConnectionProfile(profile: ConnectionProfile): ArrayBuf
   const id = CONNECTION_PROFILES.indexOf(profile);
   if (id < 0) throw new RangeError("Unknown connection profile");
   return new Uint8Array([PROTOCOL_VERSION, MessageType.SetConnectionProfile, id, 0]).buffer;
+}
+
+export function encodeSetCursorMode(mode: CursorMode): ArrayBuffer {
+  const id = CURSOR_MODES.indexOf(mode);
+  if (id < 0) throw new RangeError("Invalid cursor mode");
+  return new Uint8Array([PROTOCOL_VERSION, MessageType.SetCursorMode, id, 0]).buffer;
+}
+
+export function encodeCursorShape(shape: CursorShape): ArrayBuffer {
+  const buf = new ArrayBuffer(CURSOR_SHAPE_HEADER_LEN + shape.pngBytes.byteLength);
+  const view = new DataView(buf);
+  view.setUint8(0, PROTOCOL_VERSION);
+  view.setUint8(1, MessageType.CursorShape);
+  view.setBigUint64(4, shape.shapeId);
+  view.setUint16(12, shape.width);
+  view.setUint16(14, shape.height);
+  view.setUint16(16, shape.hotspotX);
+  view.setUint16(18, shape.hotspotY);
+  new Uint8Array(buf, CURSOR_SHAPE_HEADER_LEN).set(shape.pngBytes);
+  return buf;
+}
+
+export function encodeCursorState(state: CursorState): ArrayBuffer {
+  const buf = new ArrayBuffer(CURSOR_STATE_LEN);
+  const view = new DataView(buf);
+  view.setUint8(0, PROTOCOL_VERSION);
+  view.setUint8(1, MessageType.CursorState);
+  view.setUint8(2, Number(state.visible));
+  view.setUint8(3, state.cssKind);
+  view.setBigUint64(4, state.shapeId);
+  return buf;
 }
 
 export function encodeSetTargetFps(fps: number): ArrayBuffer {

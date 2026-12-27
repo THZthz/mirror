@@ -5,6 +5,7 @@ import {
   ClipboardPaste,
   Keyboard,
   Monitor,
+  MousePointer2,
   SlidersHorizontal,
   Sparkles,
   X,
@@ -113,6 +114,8 @@ export function SettingsDialog({
   const setCasSharpness = useMirrorStore((s) => s.setCasSharpness);
   const renderDiagnostics = useMirrorStore((s) => s.renderDiagnostics);
   const stats = useMirrorStore((s) => s.stats);
+  const cursorMode = useMirrorStore((s) => s.cursorMode);
+  const setCursorMode = useMirrorStore((s) => s.setCursorMode);
   const modifierMode = useMirrorStore((s) => s.modifierMode);
   const setModifierMode = useMirrorStore((s) => s.setModifierMode);
   const confirmBeforeUnload = useMirrorStore((s) => s.confirmBeforeUnload);
@@ -175,7 +178,7 @@ export function SettingsDialog({
                   Stream Settings
                 </Dialog.Title>
                 <Dialog.Description className="mt-0.5 text-xs text-[#C4C7C5]">
-                  Configure video quality, scaling, display, and keyboard input.
+                  Configure video quality, scaling, display, cursor, and keyboard input.
                 </Dialog.Description>
               </div>
             </div>
@@ -568,6 +571,35 @@ export function SettingsDialog({
                 </div>
               </section>
             )}
+
+            <section className="space-y-2.5 rounded-2xl bg-[#282A2C] p-4">
+              <h3 className="flex items-center gap-1.5 text-xs font-medium text-[#E3E3E3]">
+                <MousePointer2 className="h-3.5 w-3.5 text-[#A8C7FA]" aria-hidden="true" />
+                Cursor
+              </h3>
+              <div role="group" aria-label="Cursor mode" className="grid grid-cols-2 gap-2">
+                {(["local", "embedded"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={cursorMode === mode}
+                    onClick={() => setCursorMode(mode)}
+                    className={`rounded-xl border px-2 py-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA] ${
+                      cursorMode === mode
+                        ? "border-[#A8C7FA] bg-[#004A77] text-[#C2E7FF]"
+                        : "border-[#444746] bg-[#1E1F20] text-[#E3E3E3] hover:bg-[#333537]"
+                    }`}
+                  >
+                    {mode === "local" ? "Local (Low Latency)" : "Embedded (Host)"}
+                  </button>
+                ))}
+              </div>
+              <p className="text-[11px] leading-4 text-[#C4C7C5]">
+                {cursorMode === "local"
+                  ? "The browser moves the cursor immediately and follows the Mac’s cursor shape."
+                  : "The Mac includes its cursor in the video stream."}
+              </p>
+            </section>
 
             {/* Modifier Remapping */}
             <section className="space-y-2.5 rounded-2xl bg-[#282A2C] p-4">

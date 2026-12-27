@@ -3,6 +3,7 @@ use thiserror::Error;
 
 use crate::capture::DisplayInfo;
 use crate::config::{ConnectionProfile, QualityPreset, ResolutionScale};
+use crate::cursor::{CursorKind, MAX_CURSOR_BYTES, valid_cursor_png};
 use crate::encode::{CodecPreference, EncodedFrame, VideoCodec};
 use crate::input::InputEvent;
 
@@ -38,6 +39,17 @@ pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 /// Fixed packet length for ClipboardImageReady notifications: common header (4) + image_id (8) + byte_len (4) = 16 bytes.
 pub const CLIPBOARD_IMAGE_READY_LEN: usize = 16;
 
+pub const CURSOR_SHAPE_HEADER_LEN: usize = COMMON_HEADER_LEN + 8 + 4 * 2;
+pub const CURSOR_STATE_LEN: usize = COMMON_HEADER_LEN + 8;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CursorMode {
+    #[default]
+    Embedded = 0,
+    Local = 1,
+}
+
 pub const FLAG_KEYFRAME: u8 = 0x01;
 pub const FLAG_CODEC_CONFIG: u8 = 0x02;
 
@@ -71,6 +83,9 @@ pub enum MessageType {
     SetConnectionProfile = 0x11,
     SetTargetFps = 0x12,
     PipelineMetrics = 0x13,
+    SetCursorMode = 0x14,
+    CursorShape = 0x15,
+    CursorState = 0x16,
     HeartbeatPing = 0x20,
     HeartbeatPong = 0x21,
 }
@@ -95,6 +110,9 @@ impl TryFrom<u8> for MessageType {
             0x11 => Ok(Self::SetConnectionProfile),
             0x12 => Ok(Self::SetTargetFps),
             0x13 => Ok(Self::PipelineMetrics),
+            0x14 => Ok(Self::SetCursorMode),
+            0x15 => Ok(Self::CursorShape),
+            0x16 => Ok(Self::CursorState),
             0x20 => Ok(Self::HeartbeatPing),
             0x21 => Ok(Self::HeartbeatPong),
             other => Err(ProtocolError::UnknownMessageType(other)),
@@ -118,6 +136,8 @@ pub enum ProtocolError {
     InvalidConnectionProfile(u8),
     #[error("expected a short ASCII capture pixel format")]
     InvalidPixelFormat,
+    #[error("invalid cursor mode, state or shape")]
+    InvalidCursor,
     #[error("invalid resolution scale: {0}")]
     InvalidResolutionScale(u8),
     #[error("invalid codec identifier: {0}")]
@@ -292,18 +312,47 @@ pub enum WireMessage {
     KeyFrameRequest,
     StreamInfo(StreamInfoPacket),
     SetQualityPreset(QualityPreset),
-    SetConnectionProfile { profile: ConnectionProfile },
-    SetTargetFps { fps: u16 },
+    SetConnectionProfile {
+        profile: ConnectionProfile,
+    },
+    SetTargetFps {
+        fps: u16,
+    },
     PipelineMetrics(PipelineMetricsPacket),
+    SetCursorMode {
+        mode: CursorMode,
+    },
+    CursorShape {
+        shape_id: u64,
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        png_bytes: Bytes,
+    },
+    CursorState {
+        visible: bool,
+        css_kind: u8,
+        shape_id: u64,
+    },
     ClientCapabilities(ClientCapabilitiesPacket),
     SetResolutionScale(ResolutionScale),
     DisplayList(DisplayListPacket),
-    SelectDisplay { display_id: u32 },
+    SelectDisplay {
+        display_id: u32,
+    },
     ClipboardText(String),
-    ClipboardImageReady { image_id: u64, byte_len: u32 },
+    ClipboardImageReady {
+        image_id: u64,
+        byte_len: u32,
+    },
     InputEvent(InputEvent),
-    HeartbeatPing { timestamp_ms: u64 },
-    HeartbeatPong { timestamp_ms: u64 },
+    HeartbeatPing {
+        timestamp_ms: u64,
+    },
+    HeartbeatPong {
+        timestamp_ms: u64,
+    },
 }
 
 /// Truncates `text` to at most `max_bytes` without splitting a multi-byte UTF-8 character.
@@ -361,6 +410,45 @@ impl WireMessage {
             Self::SetTargetFps { fps } => {
                 let [hi, lo] = fps.to_be_bytes();
                 Bytes::copy_from_slice(&[PROTOCOL_VERSION, MessageType::SetTargetFps as u8, hi, lo])
+            }
+            Self::SetCursorMode { mode } => Bytes::copy_from_slice(&[
+                PROTOCOL_VERSION,
+                MessageType::SetCursorMode as u8,
+                *mode as u8,
+                0,
+            ]),
+            Self::CursorShape {
+                shape_id,
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                png_bytes,
+            } => {
+                let mut buf = BytesMut::with_capacity(CURSOR_SHAPE_HEADER_LEN + png_bytes.len());
+                buf.put_slice(&[PROTOCOL_VERSION, MessageType::CursorShape as u8, 0, 0]);
+                buf.put_u64(*shape_id);
+                buf.put_u16(*width);
+                buf.put_u16(*height);
+                buf.put_u16(*hotspot_x);
+                buf.put_u16(*hotspot_y);
+                buf.put_slice(png_bytes);
+                buf.freeze()
+            }
+            Self::CursorState {
+                visible,
+                css_kind,
+                shape_id,
+            } => {
+                let mut buf = BytesMut::with_capacity(CURSOR_STATE_LEN);
+                buf.put_slice(&[
+                    PROTOCOL_VERSION,
+                    MessageType::CursorState as u8,
+                    u8::from(*visible),
+                    *css_kind,
+                ]);
+                buf.put_u64(*shape_id);
+                buf.freeze()
             }
             Self::PipelineMetrics(metrics) => {
                 let format = metrics.capture_pixel_format.as_bytes();
@@ -532,6 +620,64 @@ impl WireMessage {
             MessageType::SetTargetFps => Ok(Self::SetTargetFps {
                 fps: u16::from_be_bytes([data[2], data[3]]),
             }),
+            MessageType::SetCursorMode => {
+                let mode = match &data[..] {
+                    [_, _, 0, 0] => CursorMode::Embedded,
+                    [_, _, 1, 0] => CursorMode::Local,
+                    _ => return Err(ProtocolError::InvalidCursor),
+                };
+                Ok(Self::SetCursorMode { mode })
+            }
+            MessageType::CursorShape => {
+                if data.len() < CURSOR_SHAPE_HEADER_LEN {
+                    return Err(ProtocolError::Truncated {
+                        expected: CURSOR_SHAPE_HEADER_LEN,
+                        actual: data.len(),
+                    });
+                }
+                if data.len() > CURSOR_SHAPE_HEADER_LEN + MAX_CURSOR_BYTES {
+                    return Err(ProtocolError::PayloadTooLarge {
+                        max: MAX_CURSOR_BYTES,
+                        actual: data.len() - CURSOR_SHAPE_HEADER_LEN,
+                    });
+                }
+                if data[2..4] != [0, 0] {
+                    return Err(ProtocolError::InvalidCursor);
+                }
+                data.advance(COMMON_HEADER_LEN);
+                let shape_id = data.get_u64();
+                let width = data.get_u16();
+                let height = data.get_u16();
+                let hotspot_x = data.get_u16();
+                let hotspot_y = data.get_u16();
+                if shape_id == 0 || !valid_cursor_png(width, height, hotspot_x, hotspot_y, &data) {
+                    return Err(ProtocolError::InvalidCursor);
+                }
+                Ok(Self::CursorShape {
+                    shape_id,
+                    width,
+                    height,
+                    hotspot_x,
+                    hotspot_y,
+                    png_bytes: data,
+                })
+            }
+            MessageType::CursorState => {
+                if data.len() != CURSOR_STATE_LEN
+                    || data[2] > 1
+                    || data[3] > CursorKind::LAST_CSS_KIND
+                {
+                    return Err(ProtocolError::InvalidCursor);
+                }
+                let visible = data[2] != 0;
+                let css_kind = data[3];
+                data.advance(COMMON_HEADER_LEN);
+                Ok(Self::CursorState {
+                    visible,
+                    css_kind,
+                    shape_id: data.get_u64(),
+                })
+            }
             MessageType::PipelineMetrics => {
                 if data.len() < PIPELINE_METRICS_HEADER_LEN {
                     return Err(ProtocolError::Truncated {
@@ -848,6 +994,133 @@ mod tests {
             let pong = WireMessage::HeartbeatPong { timestamp_ms };
             prop_assert_eq!(WireMessage::decode(pong.encode()).unwrap(), pong);
         }
+    }
+
+    #[test]
+    fn cursor_packets_match_browser_layout() {
+        for mode in [CursorMode::Embedded, CursorMode::Local] {
+            let message = WireMessage::SetCursorMode { mode };
+            assert_eq!(message.encode()[..], [1, 0x14, mode as u8, 0]);
+            assert_eq!(WireMessage::decode(message.encode()).unwrap(), message);
+        }
+        let shape_id = 0xfedc_ba98_7654_3210;
+        let shape = WireMessage::CursorShape {
+            shape_id,
+            width: 3,
+            height: 2,
+            hotspot_x: 2,
+            hotspot_y: 1,
+            png_bytes: crate::cursor::test_png(),
+        };
+        let encoded = shape.encode();
+        assert_eq!(
+            encoded[..CURSOR_SHAPE_HEADER_LEN],
+            [
+                1, 0x15, 0, 0, 254, 220, 186, 152, 118, 84, 50, 16, 0, 3, 0, 2, 0, 2, 0, 1,
+            ]
+        );
+        assert_eq!(WireMessage::decode(encoded).unwrap(), shape);
+        for visible in [true, false] {
+            for css_kind in 0..=CursorKind::LAST_CSS_KIND {
+                let state = WireMessage::CursorState {
+                    visible,
+                    css_kind,
+                    shape_id: 0,
+                };
+                assert_eq!(WireMessage::decode(state.encode()).unwrap(), state);
+            }
+            let state = WireMessage::CursorState {
+                visible,
+                css_kind: 0,
+                shape_id,
+            };
+            assert_eq!(
+                state.encode()[..],
+                [
+                    1,
+                    0x16,
+                    u8::from(visible),
+                    0,
+                    254,
+                    220,
+                    186,
+                    152,
+                    118,
+                    84,
+                    50,
+                    16,
+                ]
+            );
+            assert_eq!(WireMessage::decode(state.encode()).unwrap(), state);
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_cursor_packets() {
+        let mode = WireMessage::SetCursorMode {
+            mode: CursorMode::Local,
+        }
+        .encode();
+        let state = WireMessage::CursorState {
+            visible: true,
+            css_kind: 0,
+            shape_id: 0,
+        }
+        .encode();
+        let shape = WireMessage::CursorShape {
+            shape_id: 1,
+            width: 3,
+            height: 2,
+            hotspot_x: 2,
+            hotspot_y: 1,
+            png_bytes: crate::cursor::test_png(),
+        }
+        .encode();
+        for packet in [&mode, &state, &shape] {
+            for len in 0..packet.len() {
+                assert!(WireMessage::decode(packet.slice(..len)).is_err());
+            }
+            let mut trailing = packet.to_vec();
+            trailing.push(0);
+            assert!(WireMessage::decode(trailing.into()).is_err());
+        }
+        let reject = |packet: &Bytes, offset: usize, value: u8| {
+            let mut invalid = packet.to_vec();
+            invalid[offset] = value;
+            assert_eq!(
+                WireMessage::decode(invalid.into()),
+                Err(ProtocolError::InvalidCursor)
+            );
+        };
+        reject(&mode, 2, 2);
+        reject(&mode, 3, 1);
+        reject(&state, 2, 2);
+        reject(&state, 3, 12);
+        for (offset, value) in [
+            (2, 1),
+            (3, 1),
+            (11, 0),
+            (13, 0),
+            (15, 0),
+            (13, 129),
+            (15, 129),
+            (17, 3),
+            (19, 2),
+            (20, 0),
+            (39, 1),
+            (43, 1),
+        ] {
+            reject(&shape, offset, value);
+        }
+        let mut oversized = shape.to_vec();
+        oversized.resize(CURSOR_SHAPE_HEADER_LEN + MAX_CURSOR_BYTES + 1, 0);
+        assert_eq!(
+            WireMessage::decode(oversized.into()),
+            Err(ProtocolError::PayloadTooLarge {
+                max: MAX_CURSOR_BYTES,
+                actual: MAX_CURSOR_BYTES + 1,
+            })
+        );
     }
 
     #[test]

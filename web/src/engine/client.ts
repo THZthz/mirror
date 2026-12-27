@@ -3,6 +3,8 @@ import { InputCaptureController } from "./input";
 import type { EffectiveModifierMode } from "./keymap";
 import {
   COMMON_HEADER_LEN,
+  CSS_CURSORS,
+  CURSOR_CACHE_SIZE,
   decodeServerMessage,
   encodeClientCapabilities,
   encodeClipboardText,
@@ -13,11 +15,14 @@ import {
   encodeKeyFrameRequest,
   encodeSelectDisplay,
   encodeSetConnectionProfile,
+  encodeSetCursorMode,
   encodeSetTargetFps,
   encodeSetQualityPreset,
   encodeSetResolutionScale,
   type CodecPreferenceWire,
   type ConnectionProfile,
+  type CursorMode,
+  type CursorShape,
   type TargetFps,
   type DisplayListPacket,
   type QualityPresetWire,
@@ -82,6 +87,8 @@ export interface MirrorClientOptions {
   imeInput?: HTMLTextAreaElement | null;
   wsUrl?: string;
   initialCodecPreference?: CodecPreferenceWire;
+  initialCursorMode?: CursorMode;
+  onCursorChange?: (cursor: string) => void;
   initialRendererOptions?: Partial<RendererOptions>;
   isInputPaused: () => boolean;
   getModifierMode?: () => EffectiveModifierMode;
@@ -104,6 +111,7 @@ type ClipboardSyncResult = "sent" | "skipped" | "failed";
 
 const STATS_INTERVAL_MS = 500;
 const HEARTBEAT_PING_INTERVAL_MS = 2_000;
+const MOVE_BACKPRESSURE_BYTES = 64 * 1024;
 
 const PASTE_SYNC_TIMEOUT_MS = 1500;
 const MAX_CLIPBOARD_TEXT_BYTES = 1024 * 1024;
@@ -114,6 +122,14 @@ const HEVC422_BACKPRESSURE_THRESHOLD = 3;
 const RESIZE_KEYFRAME_DEBOUNCE_MS = 150;
 
 export const RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000] as const;
+
+function cursorCss({ pngBytes, hotspotX, hotspotY }: CursorShape): string {
+  let binary = "";
+  for (let i = 0; i < pngBytes.length; i += 8192) {
+    binary += String.fromCharCode(...pngBytes.subarray(i, i + 8192));
+  }
+  return `url("data:image/png;base64,${btoa(binary)}") ${hotspotX} ${hotspotY}, default`;
+}
 
 // The responder echoes the opaque heartbeat value. Local pings use monotonic microseconds.
 function heartbeatTimestampUs(): bigint {
@@ -162,6 +178,9 @@ export class MirrorClient {
   private readonly decoder: MirrorVideoDecoder;
   private readonly inputCapture: InputCaptureController;
   private ws: WebSocket | null = null;
+  private cursorMode: CursorMode;
+  private activeCursor = "default";
+  private readonly cursorShapes = new Map<bigint, string>();
   // Async clipboard and codec work belongs to a single WebSocket connection.
   private connection = new AbortController();
   private viewerId = "";
@@ -226,6 +245,7 @@ export class MirrorClient {
     this.options = options;
     this.canvas = options.canvas;
     this.preferredCodec = options.initialCodecPreference ?? "auto";
+    this.cursorMode = options.initialCursorMode ?? "local";
     this.rendererOptions = {
       ...DEFAULT_RENDERER_OPTIONS,
       ...options.initialRendererOptions,
@@ -317,6 +337,7 @@ export class MirrorClient {
       canvas: this.canvas,
       imeInput: options.imeInput,
       isPaused: options.isInputPaused,
+      isMoveBackpressured: () => (this.ws?.bufferedAmount ?? 0) > MOVE_BACKPRESSURE_BYTES,
       getModifierMode: options.getModifierMode,
       onToggleKeyboardMenu: options.onToggleKeyboardMenu,
       onEvent: (event) => {
@@ -376,6 +397,7 @@ export class MirrorClient {
       this.pendingAckSeqs.clear();
       this.pipeline = { ...DEFAULT_PIPELINE_STATS };
       this.lastStatsAt = performance.now();
+      this.sendBinary(encodeSetCursorMode(this.cursorMode));
       this.inputCapture.attach();
       this.startTimers();
       this.scheduleCapabilityProbeFallback();
@@ -405,6 +427,7 @@ export class MirrorClient {
         expectedClose: this.closed,
       });
       this.stopTimers();
+      this.detachCanvasObservers();
       this.inputCapture.detach();
       this.decoder.close();
       this.pendingStreamInfo = null;
@@ -436,6 +459,28 @@ export class MirrorClient {
         this.options.onDisconnected?.(displayReason);
       }
     };
+  }
+
+  setCursorMode(mode: CursorMode): void {
+    if (mode === this.cursorMode) return;
+    this.cursorMode = mode;
+    this.updateCursor("default");
+    this.sendBinary(encodeSetCursorMode(mode));
+  }
+
+  private updateCursor(cursor: string): void {
+    if (this.activeCursor === cursor) return;
+    this.activeCursor = cursor;
+    this.options.onCursorChange?.(cursor);
+  }
+
+  private cacheCursor(id: bigint, css: string): void {
+    this.cursorShapes.delete(id);
+    this.cursorShapes.set(id, css);
+    if (this.cursorShapes.size > CURSOR_CACHE_SIZE) {
+      const oldest = this.cursorShapes.keys().next().value;
+      if (oldest !== undefined) this.cursorShapes.delete(oldest);
+    }
   }
 
   setConnectionProfile(profile: ConnectionProfile): void {
@@ -533,6 +578,8 @@ export class MirrorClient {
 
   private abortConnection(): void {
     this.connection.abort();
+    this.cursorShapes.clear();
+    this.updateCursor("default");
     this.cancelClipboardSync();
     this.clipboardRevision++;
     this.lastConfirmedBrowserText = null;
@@ -1189,6 +1236,21 @@ export class MirrorClient {
     }
 
     switch (msg.type) {
+      case "cursor_shape":
+        this.cacheCursor(msg.shapeId, cursorCss(msg));
+        break;
+
+      case "cursor_state": {
+        // Mirror the host's LRU order even for hidden cursors and in-flight mode changes.
+        const custom = this.cursorShapes.get(msg.shapeId);
+        if (custom) this.cacheCursor(msg.shapeId, custom);
+        if (this.cursorMode === "local") {
+          const css = msg.shapeId === 0n ? CSS_CURSORS[msg.cssKind] : custom ?? "default";
+          this.updateCursor(msg.visible ? css : "none");
+        }
+        break;
+      }
+
       case "stream_info": {
         this.reconnectAttempt = 0;
         this.clearProbeFallbackTimer();

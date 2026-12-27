@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use axum::{
     Extension, Json, Router,
@@ -27,6 +27,7 @@ use crate::clipboard::{
     MAX_CLIPBOARD_IMAGE_BYTES, PreparedImage,
 };
 use crate::config::Config;
+use crate::cursor::{CursorProvider, SyntheticCursorProvider};
 use crate::input::{InputInjector, ObservedInputInjector, RecordingInputSink, SessionInput};
 use crate::transport::{SessionParams, run_wss_session, start_session_resource};
 
@@ -47,6 +48,7 @@ struct WebAssets;
 #[derive(Debug, Clone, Serialize)]
 pub struct SyntheticTelemetry {
     pub selected_display: u32,
+    pub shows_cursor: bool,
     pub input_events: Vec<crate::input::InputEvent>,
     pub clipboard_text: Option<String>,
     pub clipboard_image_bytes: Option<usize>,
@@ -60,6 +62,9 @@ pub trait SessionBackend: Send + Sync {
     fn create_capture(&self, config: &Config) -> Result<Box<dyn CaptureSource>, CaptureError>;
     fn input_injector(&self) -> Arc<dyn InputInjector>;
     fn clipboard(&self) -> Arc<dyn ClipboardProvider>;
+    fn cursor(&self) -> Arc<dyn CursorProvider> {
+        Arc::new(SyntheticCursorProvider::default())
+    }
     fn allow_software_encoder_fallback(&self) -> bool;
     fn synthetic_telemetry(&self) -> Option<SyntheticTelemetry> {
         None
@@ -99,6 +104,11 @@ impl LiveSessionBackend {
 }
 
 impl SessionBackend for LiveSessionBackend {
+    #[cfg(target_os = "macos")]
+    fn cursor(&self) -> Arc<dyn CursorProvider> {
+        Arc::new(crate::cursor::MacOsCursorProvider::default())
+    }
+
     fn create_capture(&self, config: &Config) -> Result<Box<dyn CaptureSource>, CaptureError> {
         #[cfg(target_os = "macos")]
         {
@@ -135,23 +145,33 @@ pub struct SyntheticSessionBackend {
     height: u32,
     pub input_sink: Arc<RecordingInputSink>,
     pub clipboard: Arc<InMemoryClipboard>,
+    pub cursor: Arc<SyntheticCursorProvider>,
+    shows_cursor: Arc<AtomicBool>,
 }
 
 impl SyntheticSessionBackend {
     pub fn new(width: u32, height: u32) -> Self {
+        let cursor = Arc::new(SyntheticCursorProvider::default());
         Self {
             width,
             height,
-            input_sink: Arc::new(RecordingInputSink::default()),
+            input_sink: Arc::new(RecordingInputSink::with_cursor(cursor.clone())),
             clipboard: Arc::new(InMemoryClipboard::new()),
+            cursor,
+            shows_cursor: Arc::new(AtomicBool::new(true)),
         }
     }
 }
 
 impl SessionBackend for SyntheticSessionBackend {
+    fn cursor(&self) -> Arc<dyn CursorProvider> {
+        self.cursor.clone()
+    }
+
     fn create_capture(&self, config: &Config) -> Result<Box<dyn CaptureSource>, CaptureError> {
         Ok(Box::new(
             SyntheticFrameSource::new(self.width, self.height, config.fps)
+                .with_cursor_observation(self.shows_cursor.clone())
                 .with_realtime_pacing(true),
         ))
     }
@@ -171,6 +191,7 @@ impl SessionBackend for SyntheticSessionBackend {
     fn synthetic_telemetry(&self) -> Option<SyntheticTelemetry> {
         Some(SyntheticTelemetry {
             selected_display: self.input_sink.selected_display(),
+            shows_cursor: self.shows_cursor.load(Ordering::Relaxed),
             input_events: self.input_sink.snapshot(),
             clipboard_text: self.clipboard.read_text(),
             clipboard_image_bytes: self.clipboard.read_image_png().map(|b| b.len()),
@@ -814,7 +835,17 @@ async fn ws_handler(
             };
             let capture = Box::new(ObservedCapture::new(capture, capture_observation));
             let clipboard_images = Arc::clone(&state.clipboard_images);
-            run_wss_session(socket, capture, input, clipboard, clipboard_images, params).await;
+            let cursor = state.backend.cursor();
+            run_wss_session(
+                socket,
+                capture,
+                input,
+                clipboard,
+                clipboard_images,
+                cursor,
+                params,
+            )
+            .await;
         }
         info!(session_id, "streaming session disconnected");
         let _ = done_tx.send(true);

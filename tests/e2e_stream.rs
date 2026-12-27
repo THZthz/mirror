@@ -17,9 +17,10 @@ use mirror::capture::{
 };
 use mirror::clipboard::{ClipboardProvider, InMemoryClipboard};
 use mirror::config::{ColorRange, Config, ConnectionProfile, QualityPreset, ResolutionScale};
+use mirror::cursor::{CursorKind, CursorProvider};
 use mirror::encode::{CodecPreference, VideoCodec};
 use mirror::input::{InputEvent, InputInjector};
-use mirror::protocol::{ClientCapabilitiesPacket, DecodeAckPacket, WireMessage};
+use mirror::protocol::{ClientCapabilitiesPacket, CursorMode, DecodeAckPacket, WireMessage};
 use mirror::server::tls::LowLatencyTcpAcceptor;
 use mirror::server::{SessionBackend, SyntheticSessionBackend, build_router_with_backend};
 
@@ -73,10 +74,10 @@ async fn login_and_get_cookie(addr: SocketAddr, password: &str) -> String {
         .expect("Set-Cookie header present")
 }
 
-async fn connect_ws(
-    addr: SocketAddr,
-    cookie: &str,
-) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>> {
+type ClientSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+async fn connect_ws(addr: SocketAddr, cookie: &str) -> ClientSocket {
     let url = format!("ws://{addr}/ws");
     let mut req = url.into_client_request().unwrap();
     req.headers_mut()
@@ -88,6 +89,105 @@ async fn connect_ws(
         .expect("WS connect");
     assert_eq!(resp.status().as_u16(), 101);
     ws
+}
+
+async fn next_cursor_message(ws: &mut ClientSocket) -> WireMessage {
+    loop {
+        if let WsMessage::Binary(data) = ws.next().await.unwrap().unwrap() {
+            match WireMessage::decode(data).unwrap() {
+                cursor @ (WireMessage::CursorShape { .. } | WireMessage::CursorState { .. }) => {
+                    return cursor;
+                }
+                WireMessage::VideoFrame(pkt) => {
+                    let ack = WireMessage::DecodeAck(DecodeAckPacket {
+                        seq: pkt.seq,
+                        timestamp_us: pkt.timestamp_us,
+                    });
+                    ws.send(WsMessage::Binary(ack.encode())).await.unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cursor_mode_follows_capture_and_caches_shapes_per_viewer() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let backend = Arc::new(SyntheticSessionBackend::new(320, 180));
+    let app = build_router_with_backend(test_config(addr), backend.clone());
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let cookie = login_and_get_cookie(addr, "integration-secret-password").await;
+    let shows_cursor = || backend.synthetic_telemetry().unwrap().shows_cursor;
+    let mode = |mode| WsMessage::Binary(WireMessage::SetCursorMode { mode }.encode());
+    let custom = CursorKind::CustomPng {
+        width: 1,
+        height: 1,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        png_bytes: transparent_png().into(),
+    };
+    backend.cursor.set(true, custom.clone());
+    let id = backend.cursor.snapshot().shape_id();
+    assert_ne!(id, 0);
+
+    timeout(Duration::from_secs(8), async {
+        for _ in 0..2 {
+            let mut ws = connect_ws(addr, &cookie).await;
+            loop {
+                if let WsMessage::Binary(data) = ws.next().await.unwrap().unwrap() {
+                    match WireMessage::decode(data).unwrap() {
+                        WireMessage::CursorState { .. } | WireMessage::CursorShape { .. } => {
+                            panic!("embedded capture must not publish cursor messages")
+                        }
+                        WireMessage::VideoFrame(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+            assert!(shows_cursor());
+            ws.send(mode(CursorMode::Local)).await.unwrap();
+            assert!(matches!(next_cursor_message(&mut ws).await,
+                WireMessage::CursorShape { shape_id, .. } if shape_id == id));
+            let state = WireMessage::CursorState {
+                visible: true,
+                css_kind: 0,
+                shape_id: id,
+            };
+            assert_eq!(next_cursor_message(&mut ws).await, state);
+            assert!(!shows_cursor());
+            backend.cursor.set(false, CursorKind::Text);
+            assert_eq!(
+                next_cursor_message(&mut ws).await,
+                WireMessage::CursorState {
+                    visible: false,
+                    css_kind: 1,
+                    shape_id: 0,
+                }
+            );
+            backend.cursor.set(true, custom.clone());
+            assert_eq!(next_cursor_message(&mut ws).await, state);
+            ws.send(mode(CursorMode::Embedded)).await.unwrap();
+            while !shows_cursor() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            backend.cursor.set(true, CursorKind::Grab);
+            assert!(
+                timeout(Duration::from_millis(100), next_cursor_message(&mut ws))
+                    .await
+                    .is_err()
+            );
+            backend.cursor.set(true, custom.clone());
+            ws.send(mode(CursorMode::Local)).await.unwrap();
+            assert_eq!(next_cursor_message(&mut ws).await, state);
+            assert!(!shows_cursor());
+            ws.close(None).await.unwrap();
+        }
+    })
+    .await
+    .expect("timed out waiting for cursor synchronization");
+    server.abort();
 }
 
 /// One fresh desktop frame, then only explicit requests can produce another sample.
@@ -760,14 +860,18 @@ async fn end_to_end_hevc_scaling_multidisplay_and_clipboard() {
     let _ = timeout(Duration::from_secs(2), server_task).await;
 }
 
-fn sample_png_bytes(marker: u8) -> Vec<u8> {
-    let mut png = vec![
+fn transparent_png() -> Vec<u8> {
+    vec![
         0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
         b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
         0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00,
         0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I',
         b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
-    ];
+    ]
+}
+
+fn sample_png_bytes(marker: u8) -> Vec<u8> {
+    let mut png = transparent_png();
     png.push(marker);
     png
 }

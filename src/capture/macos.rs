@@ -377,10 +377,12 @@ fn fourcc_to_string(code: u32) -> String {
 /// ScreenCaptureKit capture source with display selection and resolution scaling.
 pub struct ScreenCaptureKitSource {
     fps: u32,
+    shows_cursor: bool,
     hidpi: bool,
     color_range: ColorRange,
     scale: ResolutionScale,
-    high_chroma_10bit: bool,
+    // Track the request separately so an accepted fallback format survives live updates.
+    requested_high_chroma_10bit: bool,
     active_pixel_format: u32,
     geometry: DisplayGeometry,
     active: ActiveStream,
@@ -406,7 +408,7 @@ impl ScreenCaptureKitSource {
             display_id = self.geometry.display_id,
             width = self.geometry.pixel_width,
             height = self.geometry.pixel_height,
-            high_chroma_10bit = self.high_chroma_10bit,
+            high_chroma_10bit = self.requested_high_chroma_10bit,
             color_range = ?self.color_range,
             "capture reconfigure failed; attempting to restore previous ScreenCaptureKit stream"
         );
@@ -415,13 +417,13 @@ impl ScreenCaptureKitSource {
             self.geometry,
             self.fps,
             self.hidpi,
-            self.high_chroma_10bit,
+            self.requested_high_chroma_10bit,
             self.color_range,
+            self.shows_cursor,
         ) {
             Ok((restored, pixel_format)) => {
                 self.active = restored;
                 self.active_pixel_format = pixel_format;
-                self.high_chroma_10bit = is_high_chroma_10bit_format(pixel_format);
                 info!(
                     display_id = self.geometry.display_id,
                     pixel_format = %fourcc_to_string(pixel_format),
@@ -444,15 +446,24 @@ impl ScreenCaptureKitSource {
         let scale = ResolutionScale::Native100;
         let geometry = query_display_geometry(display_id, hidpi, scale);
 
-        let (active, active_pixel_format) =
-            start_sc_stream(display_id, geometry, fps, hidpi, false, color_range)?;
+        let shows_cursor = true;
+        let (active, active_pixel_format) = start_sc_stream(
+            display_id,
+            geometry,
+            fps,
+            hidpi,
+            false,
+            color_range,
+            shows_cursor,
+        )?;
 
         Ok(Self {
             fps,
+            shows_cursor,
             hidpi,
             color_range,
             scale,
-            high_chroma_10bit: is_high_chroma_10bit_format(active_pixel_format),
+            requested_high_chroma_10bit: false,
             active_pixel_format,
             geometry,
             active,
@@ -474,6 +485,7 @@ fn stream_configuration(
     fps: u32,
     hidpi: bool,
     pixel_format: u32,
+    shows_cursor: bool,
 ) -> Retained<SCStreamConfiguration> {
     let config = unsafe { SCStreamConfiguration::new() };
     unsafe {
@@ -492,7 +504,7 @@ fn stream_configuration(
         if uses_ycbcr_color_matrix_override(pixel_format) {
             config.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
         }
-        config.setShowsCursor(true);
+        config.setShowsCursor(shows_cursor);
         config.setQueueDepth(3);
         config.setCaptureResolution(if hidpi {
             SCCaptureResolutionType::Best
@@ -511,6 +523,7 @@ fn start_sc_stream(
     hidpi: bool,
     high_chroma_10bit: bool,
     color_range: ColorRange,
+    shows_cursor: bool,
 ) -> Result<(ActiveStream, u32), CaptureError> {
     let (tx, rx) = mpsc::sync_channel::<Result<Retained<SCDisplay>, String>>(1);
     let completion = RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
@@ -565,7 +578,7 @@ fn start_sc_stream(
     let mut last_error: Option<CaptureError> = None;
 
     for (idx, &pixel_format) in candidates.iter().enumerate() {
-        let config = stream_configuration(geometry, fps, hidpi, pixel_format);
+        let config = stream_configuration(geometry, fps, hidpi, pixel_format, shows_cursor);
         let state = Arc::new((
             Mutex::new(SharedCaptureState {
                 latest: None,
@@ -712,14 +725,15 @@ impl CaptureSource for ScreenCaptureKitSource {
         let next_geometry = query_display_geometry(next_display, self.hidpi, req.scale);
         if next_geometry == self.geometry
             && req.scale == self.scale
-            && req.high_chroma_10bit == self.high_chroma_10bit
+            && req.high_chroma_10bit == self.requested_high_chroma_10bit
         {
-            if req.fps != self.fps {
+            if req.fps != self.fps || req.shows_cursor != self.shows_cursor {
                 let config = stream_configuration(
                     self.geometry,
                     req.fps,
                     self.hidpi,
                     self.active_pixel_format,
+                    req.shows_cursor,
                 );
                 let (tx, rx) = mpsc::sync_channel(1);
                 let completion = RcBlock::new(move |err: *mut NSError| {
@@ -731,15 +745,26 @@ impl CaptureSource for ScreenCaptureKitSource {
                     };
                     let _ = tx.send(result);
                 });
+                if self.shows_cursor != req.shows_cursor
+                    && let Ok(mut state) = self.active.state.0.lock()
+                {
+                    state.latest = None;
+                }
                 unsafe {
                     self.active
                         .stream
                         .updateConfiguration_completionHandler(&config, Some(&completion));
                 }
                 rx.recv_timeout(Duration::from_secs(2)).map_err(|_| {
-                    CaptureError::StreamFailed("timed out updating SCStream frame rate".into())
+                    CaptureError::StreamFailed("timed out updating SCStream configuration".into())
                 })??;
                 self.fps = req.fps;
+                if self.shows_cursor != req.shows_cursor {
+                    self.shows_cursor = req.shows_cursor;
+                    // A still refresh must use a frame with the active cursor composition.
+                    self.last_sent_buffer = None;
+                    self.still_refresh_pending = false;
+                }
             }
             return Ok(self.geometry);
         }
@@ -763,6 +788,7 @@ impl CaptureSource for ScreenCaptureKitSource {
             self.hidpi,
             req.high_chroma_10bit,
             self.color_range,
+            req.shows_cursor,
         ) {
             Ok(started) => started,
             Err(err) => {
@@ -773,10 +799,11 @@ impl CaptureSource for ScreenCaptureKitSource {
 
         self.active = next_stream;
         self.fps = req.fps;
+        self.shows_cursor = req.shows_cursor;
         self.active_pixel_format = active_pixel_format;
         self.geometry = next_geometry;
         self.scale = req.scale;
-        self.high_chroma_10bit = is_high_chroma_10bit_format(active_pixel_format);
+        self.requested_high_chroma_10bit = req.high_chroma_10bit;
         self.last_sent_buffer = None;
         self.refresh_requested = false;
         self.still_refresh_pending = false;
@@ -937,12 +964,15 @@ mod tests {
             scale_factor: 1,
         };
         for fps in [60, 90, 120] {
+            let shows_cursor = fps == 60;
             let config = stream_configuration(
                 geometry,
                 fps,
                 false,
                 kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                shows_cursor,
             );
+            assert_eq!(unsafe { config.showsCursor() }, shows_cursor);
             let interval = unsafe { config.minimumFrameInterval() };
             let (value, timescale) = (interval.value, interval.timescale);
             assert_eq!((value, timescale), (1, fps as i32));

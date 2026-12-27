@@ -27,6 +27,8 @@ function isInputPaused(state: ReturnType<typeof useMirrorStore.getState>) {
 
 export function App() {
   const status = useMirrorStore((s) => s.status);
+  const cursorMode = useMirrorStore((s) => s.cursorMode);
+  const [cursor, setCursor] = useState("default");
   const confirmBeforeUnload = useMirrorStore((s) => s.confirmBeforeUnload);
   const keyboardLocked = useMirrorStore((s) => s.keyboardLocked);
   const setStatus = useMirrorStore((s) => s.setStatus);
@@ -118,6 +120,8 @@ export function App() {
       canvas,
       imeInput: imeInputRef.current,
       initialCodecPreference: initialState.codecPreference,
+      initialCursorMode: initialState.cursorMode,
+      onCursorChange: setCursor,
       initialRendererOptions: {
         scalingMode: initialState.scalingMode,
         casSharpness: initialState.casSharpness,
@@ -187,6 +191,9 @@ export function App() {
     clientRef.current = client;
     // Release remote input before local controls take focus or the mapping changes.
     const unsubscribe = useMirrorStore.subscribe((state, previous) => {
+      if (state.cursorMode !== previous.cursorMode) {
+        client.setCursorMode(state.cursorMode);
+      }
       if (state.connectionProfileOverride !== null && state.connectionProfileOverride !== previous.connectionProfileOverride) {
         client.setConnectionProfile(state.connectionProfileOverride);
       }
@@ -340,7 +347,8 @@ export function App() {
         key={canvasKey}
         ref={canvasRef}
         tabIndex={0}
-        className="block max-h-full max-w-full cursor-default outline-none"
+        style={{ cursor: status === "connected" && cursorMode === "local" ? cursor : "default" }}
+        className="block max-h-full max-w-full outline-none"
       />
     </div>
   );

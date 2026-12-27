@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import {
   CONNECTION_PROFILES,
+  CURSOR_MODES,
   DEFAULT_PIPELINE_STATS,
   DEFAULT_RENDERER_OPTIONS,
   TARGET_FPS_OPTIONS,
@@ -9,6 +10,7 @@ import {
   type ClientStatsSnapshot,
   type CodecPreferenceWire,
   type ConnectionProfile,
+  type CursorMode,
   type DisplayInfo,
   type ModifierMapSetting,
   type RenderDiagnostics,
@@ -22,6 +24,7 @@ export type QualityPreset = "low" | "medium" | "high";
 export type KeyboardLockState = "inactive" | "locked" | "unsupported" | "failed";
 
 export const CONNECTION_PROFILE_STORAGE_KEY = "mirror.connectionProfile.v1";
+export const CURSOR_MODE_STORAGE_KEY = "mirror.cursorMode.v1";
 export const TARGET_FPS_STORAGE_KEY = "mirror.targetFps.v1";
 export const IMAGE_ENHANCEMENT_STORAGE_KEY = "mirror.imageEnhancement.v1";
 export const MODIFIER_MODE_STORAGE_KEY = "mirror.modifierMode.v1";
@@ -46,6 +49,11 @@ function savePreference(key: string, value: string | number | boolean): void {
 export function loadConnectionProfile(): ConnectionProfile | null {
   const saved = readPreference(CONNECTION_PROFILE_STORAGE_KEY);
   return CONNECTION_PROFILES.find((profile) => profile === saved) ?? null;
+}
+
+export function loadCursorMode(): CursorMode {
+  const saved = readPreference(CURSOR_MODE_STORAGE_KEY);
+  return CURSOR_MODES.find((mode) => mode === saved) ?? "local";
 }
 
 export function loadTargetFps(): TargetFps | null {
@@ -164,6 +172,7 @@ interface MirrorState {
   qualityPresetOverridden: boolean;
   resolutionScale: ResolutionScaleWire;
   codecPreference: CodecPreferenceWire;
+  cursorMode: CursorMode;
   modifierMode: ModifierMapSetting;
   confirmBeforeUnload: boolean;
   scalingMode: ScalingMode;
@@ -189,6 +198,7 @@ interface MirrorState {
   setQualityPreset: (preset: QualityPreset) => void;
   setResolutionScale: (scale: ResolutionScaleWire) => void;
   setCodecPreference: (pref: CodecPreferenceWire) => void;
+  setCursorMode: (mode: CursorMode) => void;
   setModifierMode: (mode: ModifierMapSetting) => void;
   setConfirmBeforeUnload: (enabled: boolean) => void;
   setScalingMode: (mode: ScalingMode) => void;
@@ -253,6 +263,7 @@ export const useMirrorStore = create<MirrorState>((set) => ({
   qualityPresetOverridden: false,
   resolutionScale: 100,
   codecPreference: "auto",
+  cursorMode: loadCursorMode(),
   modifierMode: loadModifierMode(),
   confirmBeforeUnload: loadConfirmBeforeUnload(),
   scalingMode: initialImagePrefs.scalingMode,
@@ -273,6 +284,11 @@ export const useMirrorStore = create<MirrorState>((set) => ({
   setQualityPreset: (qualityPreset) => set({ qualityPreset, qualityPresetOverridden: true }),
   setResolutionScale: (resolutionScale) => set({ resolutionScale }),
   setCodecPreference: (codecPreference) => set({ codecPreference }),
+  setCursorMode: (cursorMode) => {
+    if (!CURSOR_MODES.includes(cursorMode)) return;
+    savePreference(CURSOR_MODE_STORAGE_KEY, cursorMode);
+    set({ cursorMode });
+  },
   setModifierMode: (modifierMode) => {
     if (!MODIFIER_MAP_SETTINGS.includes(modifierMode)) return;
     savePreference(MODIFIER_MODE_STORAGE_KEY, modifierMode);
