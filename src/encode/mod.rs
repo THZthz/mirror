@@ -12,6 +12,14 @@ pub mod videotoolbox;
 pub enum EncodeError {
     #[error("video encoder not available on this platform")]
     UnsupportedPlatform,
+    #[error("encoder has been flushed")]
+    Closed,
+    #[error("timed out waiting for a video encoder slot")]
+    Timeout,
+    #[error("encoder did not produce the requested {0:?} profile")]
+    UnsupportedProfile(VideoCodec),
+    #[error("invalid compressed video sample")]
+    InvalidSample,
     #[error("invalid video dimensions: {width}x{height}")]
     InvalidDimensions { width: u32, height: u32 },
     #[error("VideoToolbox error status: {0}")]
@@ -23,6 +31,8 @@ pub enum VideoCodec {
     H264,
     Hevc420,
     Hevc422,
+    HevcMain10,
+    Hevc444,
 }
 
 impl VideoCodec {
@@ -31,6 +41,8 @@ impl VideoCodec {
             Self::H264 => 0,
             Self::Hevc420 => 1,
             Self::Hevc422 => 2,
+            Self::HevcMain10 => 3,
+            Self::Hevc444 => 4,
         }
     }
 
@@ -39,17 +51,21 @@ impl VideoCodec {
             0 => Some(Self::H264),
             1 => Some(Self::Hevc420),
             2 => Some(Self::Hevc422),
+            3 => Some(Self::HevcMain10),
+            4 => Some(Self::Hevc444),
             _ => None,
         }
     }
 
     pub fn is_hevc(self) -> bool {
-        matches!(self, Self::Hevc420 | Self::Hevc422)
+        self != Self::H264
     }
 
     /// Returns an ordered fallback chain ending in `H264`.
     pub fn fallback_chain(self) -> Vec<Self> {
         match self {
+            Self::Hevc444 => vec![Self::Hevc444, Self::Hevc422, Self::Hevc420, Self::H264],
+            Self::HevcMain10 => vec![Self::HevcMain10, Self::Hevc420, Self::H264],
             Self::Hevc422 => vec![Self::Hevc422, Self::Hevc420, Self::H264],
             Self::Hevc420 => vec![Self::Hevc420, Self::H264],
             Self::H264 => vec![Self::H264],
@@ -64,6 +80,8 @@ pub enum CodecPreference {
     H264,
     Hevc420,
     Hevc422,
+    HevcMain10,
+    Hevc444,
 }
 
 impl CodecPreference {
@@ -73,6 +91,8 @@ impl CodecPreference {
             Self::H264 => 1,
             Self::Hevc420 => 2,
             Self::Hevc422 => 3,
+            Self::HevcMain10 => 4,
+            Self::Hevc444 => 5,
         }
     }
 
@@ -82,6 +102,8 @@ impl CodecPreference {
             1 => Some(Self::H264),
             2 => Some(Self::Hevc420),
             3 => Some(Self::Hevc422),
+            4 => Some(Self::HevcMain10),
+            5 => Some(Self::Hevc444),
             _ => None,
         }
     }
@@ -95,6 +117,7 @@ pub struct EncoderConfig {
     pub bitrate_kbps: u32,
     pub max_bitrate_kbps: u32,
     pub codec: VideoCodec,
+    pub max_allowed_frame_qp: Option<i32>,
     /// Allow Apple software encoder fallback on virtualized macOS CI runners.
     pub allow_software_fallback: bool,
 }
@@ -108,6 +131,7 @@ impl EncoderConfig {
             bitrate_kbps: DEFAULT_BITRATE_KBPS,
             max_bitrate_kbps: DEFAULT_MAX_BITRATE_KBPS,
             codec: VideoCodec::H264,
+            max_allowed_frame_qp: None,
             allow_software_fallback: false,
         }
     }
@@ -154,7 +178,14 @@ pub struct EncodedFrame {
 }
 
 pub trait VideoEncoder: Send {
+    /// Submit without waiting for this frame, returning any completed output.
+    fn submit(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError>;
+    fn drain_ready(&mut self) -> Result<Vec<EncodedFrame>, EncodeError>;
+    fn has_pending(&self) -> bool;
+    fn last_encode_duration(&self) -> std::time::Duration;
+    /// Synchronous entry point for callers requiring output through the submitted frame.
     fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError>;
+    /// Finish all outstanding work and close the session. Repeated calls are safe.
     fn flush(&mut self) -> Result<Vec<EncodedFrame>, EncodeError>;
     fn request_keyframe(&mut self);
     fn update_fps(&mut self, fps: u32) -> Result<(), EncodeError>;
@@ -164,8 +195,7 @@ pub trait VideoEncoder: Send {
     fn codec_string(&self) -> String;
 }
 
-/// Creates a platform encoder, falling back from HEVC 4:2:2 -> HEVC 4:2:0 -> H.264 if a profile
-/// is unavailable on the host hardware.
+/// Try the requested profile and its hardware fallbacks in order.
 pub fn create_platform_encoder_with_fallback(
     mut config: EncoderConfig,
 ) -> Result<Box<dyn VideoEncoder>, EncodeError> {

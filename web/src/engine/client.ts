@@ -54,6 +54,7 @@ export interface PipelineStats {
   queueMs: number;
   decodeMs: number;
   renderMs: number;
+  skippedPresentations: number;
 }
 
 export const DEFAULT_PIPELINE_STATS: Readonly<PipelineStats> = {
@@ -67,6 +68,7 @@ export const DEFAULT_PIPELINE_STATS: Readonly<PipelineStats> = {
   queueMs: 0,
   decodeMs: 0,
   renderMs: 0,
+  skippedPresentations: 0,
 };
 
 export interface ClientStatsSnapshot extends PipelineStats {
@@ -122,10 +124,9 @@ const MOVE_BACKPRESSURE_BYTES = 64 * 1024;
 const PASTE_SYNC_TIMEOUT_MS = 1500;
 const MAX_CLIPBOARD_TEXT_BYTES = 1024 * 1024;
 const MAX_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
-const CAPABILITY_PROBE_FALLBACK_MS = 500;
 const HEVC422_BACKPRESSURE_WINDOW_MS = 15_000;
 const HEVC422_BACKPRESSURE_THRESHOLD = 3;
-const RESIZE_KEYFRAME_DEBOUNCE_MS = 150;
+const IDLE_REFRESH_DELAY_MS = 150;
 
 export const RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000] as const;
 
@@ -196,8 +197,7 @@ export class MirrorClient {
   private statsTimer: number | null = null;
   private pingTimer: number | null = null;
   private reconnectTimer: number | null = null;
-  private probeFallbackTimer: number | null = null;
-  private resizeKeyframeTimer: number | null = null;
+  private idleRefreshTimer: number | null = null;
   private reconnectAttempt = 0;
   private closed = false;
 
@@ -208,7 +208,6 @@ export class MirrorClient {
   private hasObservedDevicePixels = false;
   private lastPhysicalWidth = 0;
   private lastPhysicalHeight = 0;
-  private lastFrameRenderedAt = 0;
 
   private framesInWindow = 0;
   private bytesInWindow = 0;
@@ -229,6 +228,8 @@ export class MirrorClient {
     h264: true,
     hevc420: false,
     hevc422: false,
+    hevcMain10: false,
+    hevc444: false,
   };
   private hasAnnouncedCapabilities = false;
   private readonly videoProbeCache = new Map<string, Promise<ProbedVideoCapabilities>>();
@@ -281,10 +282,16 @@ export class MirrorClient {
     }
 
     this.decoder = new MirrorVideoDecoder(this.renderer, {
-      onFrameRendered: (width, height, timestampUs, decodedAt, renderMs) => {
+      onFrameSkipped: (timestampUs, decodedAt) => {
+        this.consecutiveDecodeErrors = 0;
+        this.pipeline.skippedPresentations++;
+        this.acknowledgeFrame(timestampUs, decodedAt, true);
+        this.scheduleIdleRefresh();
+      },
+      onFrameRendered: (width, height, timestampUs, decodedAt, renderMs, pressure) => {
         this.consecutiveDecodeErrors = 0;
         this.framesInWindow += 1;
-        this.lastFrameRenderedAt = performance.now();
+        this.clearIdleRefreshTimer();
         const sizeChanged = this.width !== width || this.height !== height;
         this.width = width;
         this.height = height;
@@ -292,25 +299,14 @@ export class MirrorClient {
           this.syncCanvasLayout();
         }
         this.emitDiagnosticsIfChanged();
-        const ack = this.pendingAckSeqs.get(timestampUs);
-        if (ack) {
-          this.pendingAckSeqs.delete(timestampUs);
-          this.pipeline.decodeMs = smoothDuration(this.pipeline.decodeMs, Math.max(0, decodedAt - ack.submittedAt));
-          this.pipeline.renderMs = smoothDuration(this.pipeline.renderMs, renderMs);
-          this.sendBinary(encodeDecodeAck(ack.seq, ack.timestampUs));
-        }
+        this.acknowledgeFrame(timestampUs, decodedAt, pressure, renderMs);
       },
       onError: () => {
         this.droppedFrames += 1;
         this.consecutiveDecodeErrors += 1;
-        // If an HEVC stream fails repeatedly on this client GPU, downgrade permanently for this session.
-        if (this.consecutiveDecodeErrors >= 3 && this.videoCodec !== "h264") {
-          console.warn(
-            `[mirror-engine] repeated decode errors on ${this.videoCodec}; requesting fallback codec`,
-          );
+        if (this.videoCodec === "hevc_444" ||
+            (this.consecutiveDecodeErrors >= 3 && this.videoCodec !== "h264")) {
           this.downgradeCodec(this.videoCodec);
-          this.decoder.reconfigure();
-          this.requestKeyframe();
           return;
         }
         // On software-only browsers (e.g. --disable-gpu), hardware H.264 fails immediately;
@@ -425,11 +421,12 @@ export class MirrorClient {
       this.rttMs = 0;
       this.pendingAckSeqs.clear();
       this.pipeline = { ...DEFAULT_PIPELINE_STATS, transportMode: dual ? null : mode };
+      this.decoder.setConnectionProfile(this.pipeline.connectionProfile);
       this.lastStatsAt = performance.now();
       this.sendBinary(encodeSetCursorMode(this.cursorMode));
       this.inputCapture.attach();
       this.startTimers();
-      this.scheduleCapabilityProbeFallback();
+      void this.ensureCapabilitiesProbedForResolution(this.width, this.height);
       this.emitDiagnosticsIfChanged();
       if (dual) this.waitForVideo(ws);
       this.options.onPipelineMetrics?.({ ...this.pipeline });
@@ -569,6 +566,7 @@ export class MirrorClient {
   }
 
   setConnectionProfile(profile: ConnectionProfile): void {
+    this.decoder.setConnectionProfile(profile);
     this.sendBinary(encodeSetConnectionProfile(profile));
   }
 
@@ -595,6 +593,8 @@ export class MirrorClient {
 
   setRendererOptions(opts: Partial<RendererOptions>): void {
     const prevScalingMode = this.rendererOptions.scalingMode;
+    const enableCas = this.rendererOptions.casSharpness === 0 &&
+      this.renderer.getDiagnostics().mode === "webgpu-direct";
     let scalingModeChanged = false;
     if (opts.scalingMode !== undefined) {
       scalingModeChanged = opts.scalingMode !== prevScalingMode;
@@ -607,11 +607,9 @@ export class MirrorClient {
     this.renderer.rerenderLastFrame();
     this.emitDiagnosticsIfChanged();
 
-    // Changing scalingMode affects Pass 1 (resampling from a decoded VideoFrame), whereas
-    // casSharpness re-runs Pass 2 locally via rerenderLastFrame(). Request a keyframe only
-    // when scalingMode changes on an active WebGPU renderer so still desktops update promptly.
+    // Direct draws have no retained resampled texture for sharpening a stationary desktop.
     if (
-      scalingModeChanged &&
+      (scalingModeChanged || (enableCas && this.rendererOptions.casSharpness > 0)) &&
       this.renderer.backend === "webgpu" &&
       this.rendererReady &&
       !this.closed &&
@@ -996,10 +994,10 @@ export class MirrorClient {
     }
   }
 
-  private clearResizeKeyframeTimer(): void {
-    if (this.resizeKeyframeTimer !== null) {
-      window.clearTimeout(this.resizeKeyframeTimer);
-      this.resizeKeyframeTimer = null;
+  private clearIdleRefreshTimer(): void {
+    if (this.idleRefreshTimer !== null) {
+      window.clearTimeout(this.idleRefreshTimer);
+      this.idleRefreshTimer = null;
     }
   }
 
@@ -1008,7 +1006,7 @@ export class MirrorClient {
     this.closed = true;
     this.abortConnection();
     this.clearReconnectTimer();
-    this.clearResizeKeyframeTimer();
+    this.clearIdleRefreshTimer();
     this.reconnectAttempt = 0;
     this.stopTimers();
     this.detachCanvasObservers();
@@ -1205,21 +1203,24 @@ export class MirrorClient {
     this.renderer.resize(physicalW, physicalH);
     this.emitDiagnosticsIfChanged();
 
-    const resizedAt = performance.now();
-    this.clearResizeKeyframeTimer();
+    this.scheduleIdleRefresh();
+  }
+
+  // Get a fresh still if a resize or a skipped presentation was the last desktop update.
+  private scheduleIdleRefresh(): void {
+    this.clearIdleRefreshTimer();
     if (typeof window !== "undefined" && typeof window.setTimeout === "function") {
-      this.resizeKeyframeTimer = window.setTimeout(() => {
-        this.resizeKeyframeTimer = null;
+      this.idleRefreshTimer = window.setTimeout(() => {
+        this.idleRefreshTimer = null;
         if (
           !this.closed &&
           this.rendererReady &&
           this.ws &&
-          this.ws.readyState === WebSocket.OPEN &&
-          this.lastFrameRenderedAt < resizedAt
+          this.ws.readyState === WebSocket.OPEN
         ) {
           this.requestKeyframe();
         }
-      }, RESIZE_KEYFRAME_DEBOUNCE_MS);
+      }, IDLE_REFRESH_DELAY_MS);
     }
   }
 
@@ -1229,23 +1230,6 @@ export class MirrorClient {
     if (!renderDiagnosticsEqual(this.lastEmittedDiagnostics, next)) {
       this.lastEmittedDiagnostics = next;
       this.options.onRenderDiagnostics(next);
-    }
-  }
-
-  private scheduleCapabilityProbeFallback(): void {
-    this.clearProbeFallbackTimer();
-    this.probeFallbackTimer = window.setTimeout(() => {
-      this.probeFallbackTimer = null;
-      if (!this.hasAnnouncedCapabilities) {
-        void this.ensureCapabilitiesProbedForResolution(1920, 1080);
-      }
-    }, CAPABILITY_PROBE_FALLBACK_MS);
-  }
-
-  private clearProbeFallbackTimer(): void {
-    if (this.probeFallbackTimer !== null) {
-      window.clearTimeout(this.probeFallbackTimer);
-      this.probeFallbackTimer = null;
     }
   }
 
@@ -1277,12 +1261,16 @@ export class MirrorClient {
       h264: video.h264,
       hevc420: video.hevc420 && !this.permanentlyDisabledCodecs.has("hevc_420"),
       hevc422: video.hevc422 && !this.permanentlyDisabledCodecs.has("hevc_422"),
+      hevcMain10: video.hevcMain10 && !this.permanentlyDisabledCodecs.has("hevc_main10"),
+      hevc444: video.hevc444 && !this.permanentlyDisabledCodecs.has("hevc_444"),
     };
     const changed =
       !this.hasAnnouncedCapabilities ||
       nextCaps.h264 !== this.probedCaps.h264 ||
       nextCaps.hevc420 !== this.probedCaps.hevc420 ||
-      nextCaps.hevc422 !== this.probedCaps.hevc422;
+      nextCaps.hevc422 !== this.probedCaps.hevc422 ||
+      nextCaps.hevcMain10 !== this.probedCaps.hevcMain10 ||
+      nextCaps.hevc444 !== this.probedCaps.hevc444;
 
     this.lastProbedResolutionKey = key;
     if (changed) {
@@ -1296,8 +1284,7 @@ export class MirrorClient {
   private sendCapabilities(): void {
     this.sendBinary(
       encodeClientCapabilities({
-        hevc420: this.probedCaps.hevc420,
-        hevc422: this.probedCaps.hevc422,
+        ...this.probedCaps,
         preferredCodec: this.preferredCodec,
       }),
     );
@@ -1341,7 +1328,6 @@ export class MirrorClient {
 
       case "stream_info": {
         this.reconnectAttempt = 0;
-        this.clearProbeFallbackTimer();
         const info = msg.info;
         const nextCodecString = info.codecString || "avc1.640033";
         const sameFormat =
@@ -1381,6 +1367,7 @@ export class MirrorClient {
 
       case "pipeline_metrics": {
         const m = msg.metrics;
+        this.decoder.setConnectionProfile(m.profile);
         this.pipeline = {
           ...this.pipeline,
           connectionProfile: m.profile,
@@ -1469,6 +1456,17 @@ export class MirrorClient {
     }
   }
 
+  private acknowledgeFrame(timestampUs: number, decodedAt: number, pressure: boolean, renderMs?: number): void {
+    const ack = this.pendingAckSeqs.get(timestampUs);
+    if (!ack) return;
+    this.pendingAckSeqs.delete(timestampUs);
+    this.pipeline.decodeMs = smoothDuration(this.pipeline.decodeMs, Math.max(0, decodedAt - ack.submittedAt));
+    if (renderMs !== undefined) {
+      this.pipeline.renderMs = smoothDuration(this.pipeline.renderMs, renderMs);
+    }
+    this.sendBinary(encodeDecodeAck(ack.seq, ack.timestampUs, pressure));
+  }
+
   private configureDecoderWithFallback(info: StreamInfoPacket): void {
     const codec = info.codecString || "avc1.640033";
     const config: VideoDecoderConfig = {
@@ -1494,7 +1492,8 @@ export class MirrorClient {
     if (info.codec !== "h264") {
       const { signal } = this.connection;
       void MirrorVideoDecoder.isCodecSupported(codec, info.width, info.height).then((supported) => {
-        if (!signal.aborted && !supported && this.videoCodec === info.codec) {
+        if (!signal.aborted && !supported && this.videoCodec === info.codec &&
+            this.codecString === codec && this.width === info.width && this.height === info.height) {
           console.warn(
             `[mirror-engine] VideoDecoder rejected ${codec}; requesting fallback codec`,
           );
@@ -1522,13 +1521,12 @@ export class MirrorClient {
   }
 
   private downgradeCodec(failed: VideoCodecWire): void {
-    if (failed === "h264") return;
+    if (failed === "h264" || this.permanentlyDisabledCodecs.has(failed)) return;
     this.permanentlyDisabledCodecs.add(failed);
-    if (failed === "hevc_422") {
-      this.probedCaps.hevc422 = false;
-    } else {
-      this.probedCaps.hevc420 = false;
-    }
+    const key = {
+      hevc_420: "hevc420", hevc_422: "hevc422", hevc_main10: "hevcMain10", hevc_444: "hevc444",
+    } as const;
+    this.probedCaps = { ...this.probedCaps, [key[failed]]: false };
     this.hevc422BackpressureTimestamps = [];
     this.options.onCapabilitiesProbed?.(this.probedCaps);
     this.sendCapabilities();
@@ -1594,8 +1592,7 @@ export class MirrorClient {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
-    this.clearProbeFallbackTimer();
-    this.clearResizeKeyframeTimer();
+    this.clearIdleRefreshTimer();
   }
 }
 

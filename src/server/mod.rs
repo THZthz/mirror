@@ -23,8 +23,8 @@ use tokio::time::{Instant, timeout};
 use tracing::{info, warn};
 
 use crate::capture::{
-    CaptureError, CaptureObservation, CaptureSource, CaptureStatus, ObservedCapture,
-    SyntheticFrameSource,
+    CaptureError, CaptureObservation, CaptureReconfigure, CaptureSource, CaptureStatus,
+    ObservedCapture, SyntheticFrameSource,
 };
 use crate::clipboard::{
     ClipboardImageStore, ClipboardProvider, ClipboardWriteError, InMemoryClipboard,
@@ -34,7 +34,7 @@ use crate::config::Config;
 use crate::cursor::{CursorProvider, SyntheticCursorProvider};
 use crate::input::{InputInjector, ObservedInputInjector, RecordingInputSink, SessionInput};
 use crate::protocol::{COMMON_HEADER_LEN, VIDEO_TOKEN_LEN, WireMessage};
-use crate::transport::{SessionParams, SessionSockets, run_wss_session, start_session_resource};
+use crate::transport::{SessionParams, SessionSockets, run_wss_session};
 
 pub mod auth;
 pub mod login_log;
@@ -65,6 +65,15 @@ pub struct SyntheticTelemetry {
 /// + `RecordingInputSink` in headless/CI integration tests.
 pub trait SessionBackend: Send + Sync {
     fn create_capture(&self, config: &Config) -> Result<Box<dyn CaptureSource>, CaptureError>;
+    fn create_configured_capture(
+        &self,
+        config: &Config,
+        req: CaptureReconfigure,
+    ) -> Result<Box<dyn CaptureSource>, CaptureError> {
+        let mut source = self.create_capture(config)?;
+        source.reconfigure(req)?;
+        Ok(source)
+    }
     fn input_injector(&self) -> Arc<dyn InputInjector>;
     fn clipboard(&self) -> Arc<dyn ClipboardProvider>;
     fn cursor(&self) -> Arc<dyn CursorProvider> {
@@ -129,6 +138,21 @@ impl SessionBackend for LiveSessionBackend {
             let _ = config;
             Err(CaptureError::UnsupportedPlatform)
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn create_configured_capture(
+        &self,
+        config: &Config,
+        req: CaptureReconfigure,
+    ) -> Result<Box<dyn CaptureSource>, CaptureError> {
+        Ok(Box::new(
+            crate::capture::macos::ScreenCaptureKitSource::start_configured(
+                config.hidpi,
+                config.color_range,
+                req,
+            )?,
+        ))
     }
 
     fn input_injector(&self) -> Arc<dyn InputInjector> {
@@ -890,36 +914,29 @@ async fn ws_handler(
             video,
         };
         let capture_state = Arc::clone(&state);
-        let capture = start_session_resource(sockets, &input, move || {
-            capture_state
-                .backend
-                .create_capture(&capture_state.config)
-                .map_err(|err| format_capture_close_reason(&err))
-        })
+        let params = SessionParams {
+            profile: state.config.profile,
+            fps: state.config.fps,
+            bitrate_kbps: state.config.bitrate_kbps,
+            max_bitrate_kbps: state.config.max_bitrate_kbps,
+            allow_software_fallback: state.backend.allow_software_encoder_fallback(),
+        };
+        run_wss_session(
+            sockets,
+            move |req| {
+                let capture = capture_state
+                    .backend
+                    .create_configured_capture(&capture_state.config, req)
+                    .map_err(|err| format_capture_close_reason(&err))?;
+                Ok(Box::new(ObservedCapture::new(capture, capture_observation)))
+            },
+            input,
+            state.backend.clipboard(),
+            Arc::clone(&state.clipboard_images),
+            state.backend.cursor(),
+            params,
+        )
         .await;
-        if let Some((sockets, capture)) = capture {
-            let clipboard = state.backend.clipboard();
-            let params = SessionParams {
-                profile: state.config.profile,
-                fps: state.config.fps,
-                bitrate_kbps: state.config.bitrate_kbps,
-                max_bitrate_kbps: state.config.max_bitrate_kbps,
-                allow_software_fallback: state.backend.allow_software_encoder_fallback(),
-            };
-            let capture = Box::new(ObservedCapture::new(capture, capture_observation));
-            let clipboard_images = Arc::clone(&state.clipboard_images);
-            let cursor = state.backend.cursor();
-            run_wss_session(
-                sockets,
-                capture,
-                input,
-                clipboard,
-                clipboard_images,
-                cursor,
-                params,
-            )
-            .await;
-        }
         info!(session_id, "streaming session disconnected");
         let _ = done_tx.send(true);
         state.clear_session(session_id).await;

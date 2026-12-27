@@ -41,6 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         bitrate_kbps: avg,
         max_bitrate_kbps: max,
         codec,
+        max_allowed_frame_qp: None,
         allow_software_fallback: false,
     };
     let mut enc = create_platform_encoder(config)?;

@@ -50,7 +50,7 @@ pub struct CaptureReconfigure {
     pub shows_cursor: bool,
     pub display_id: Option<u32>,
     pub scale: ResolutionScale,
-    pub high_chroma_10bit: bool,
+    pub codec: crate::encode::VideoCodec,
 }
 
 #[derive(Debug, Clone)]

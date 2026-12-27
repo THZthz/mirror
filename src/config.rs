@@ -46,6 +46,14 @@ impl ConnectionProfile {
         }
     }
 
+    pub const fn max_allowed_frame_qp(self) -> Option<i32> {
+        match self {
+            Self::Tunnel | Self::WifiLan => None,
+            Self::WiredLan => Some(36),
+            Self::Direct => Some(32),
+        }
+    }
+
     pub const fn max_video_kbps(self) -> u32 {
         match self {
             Self::Tunnel => MAX_VIDEO_KBPS,
@@ -135,15 +143,35 @@ impl QualityPreset {
         use ConnectionProfile::*;
         let presets = match (profile, codec) {
             (Tunnel, VideoCodec::Hevc420) => [(2_500, 5_000), (5_000, 10_000), (9_000, 15_000)],
+            (Tunnel, VideoCodec::HevcMain10) => [(3_000, 6_000), (6_000, 12_000), (10_000, 17_000)],
+            (Tunnel, VideoCodec::Hevc444) => [(4_000, 8_000), (9_000, 17_000), (14_000, 20_000)],
             (Tunnel, _) => [(4_000, 8_000), (9_000, 17_000), (14_000, 20_000)],
             (WifiLan, VideoCodec::Hevc420) => [(8_000, 14_000), (16_000, 28_000), (26_000, 45_000)],
+            (WifiLan, VideoCodec::HevcMain10) => {
+                [(9_000, 16_000), (18_000, 32_000), (30_000, 50_000)]
+            }
+            (WifiLan, VideoCodec::Hevc444) => {
+                [(14_000, 24_000), (26_000, 45_000), (40_000, 65_000)]
+            }
             (WifiLan, _) => [(12_000, 20_000), (22_000, 38_000), (36_000, 60_000)],
             (WiredLan, VideoCodec::Hevc420) => {
                 [(18_000, 32_000), (35_000, 60_000), (60_000, 100_000)]
             }
+            (WiredLan, VideoCodec::HevcMain10) => {
+                [(20_000, 36_000), (40_000, 70_000), (70_000, 110_000)]
+            }
+            (WiredLan, VideoCodec::Hevc444) => {
+                [(30_000, 50_000), (60_000, 100_000), (100_000, 150_000)]
+            }
             (WiredLan, _) => [(25_000, 45_000), (50_000, 85_000), (85_000, 130_000)],
             (Direct, VideoCodec::Hevc420) => {
                 [(30_000, 50_000), (55_000, 95_000), (95_000, 160_000)]
+            }
+            (Direct, VideoCodec::HevcMain10) => {
+                [(35_000, 60_000), (65_000, 105_000), (105_000, 175_000)]
+            }
+            (Direct, VideoCodec::Hevc444) => {
+                [(50_000, 80_000), (95_000, 160_000), (160_000, 250_000)]
             }
             (Direct, _) => [(40_000, 70_000), (80_000, 130_000), (130_000, 210_000)],
         };
@@ -463,11 +491,11 @@ mod tests {
             Config::try_parse_from(["mirror"]).unwrap().profile,
             ConnectionProfile::Tunnel
         );
-        for (id, (name, ceiling, budget)) in [
-            ("tunnel", 24_000, 23_000),
-            ("wifi-lan", 70_000, 75_000),
-            ("wired-lan", 150_000, 160_000),
-            ("direct", 250_000, 270_000),
+        for (id, (name, ceiling, budget, qp)) in [
+            ("tunnel", 24_000, 23_000, None),
+            ("wifi-lan", 70_000, 75_000, None),
+            ("wired-lan", 150_000, 160_000, Some(36)),
+            ("direct", 250_000, 270_000, Some(32)),
         ]
         .into_iter()
         .enumerate()
@@ -479,6 +507,7 @@ mod tests {
             assert_eq!(profile.to_wire(), id as u8);
             assert_eq!(serde_json::to_value(profile).unwrap(), name);
             assert_eq!(profile.writer_budget_kbps(), budget);
+            assert_eq!(profile.max_allowed_frame_qp(), qp);
             let mut cfg = Config {
                 profile,
                 fps: 240,
@@ -502,12 +531,13 @@ mod tests {
                 QualityPreset::High,
             ] {
                 let label = serde_json::to_value(preset).unwrap();
-                for codec in [VideoCodec::H264, VideoCodec::Hevc420, VideoCodec::Hevc422] {
-                    let key = if codec == VideoCodec::Hevc420 {
-                        "hevc_420"
-                    } else {
-                        "h264_hevc_422"
-                    };
+                for (codec, key) in [
+                    (VideoCodec::H264, "h264_hevc_422"),
+                    (VideoCodec::Hevc422, "h264_hevc_422"),
+                    (VideoCodec::Hevc420, "hevc_420"),
+                    (VideoCodec::HevcMain10, "hevc_main10"),
+                    (VideoCodec::Hevc444, "hevc_444"),
+                ] {
                     let rates = preset.bitrates_for_profile_and_codec(profile, codec);
                     assert!(rates.0 <= rates.1 && rates.1 <= ceiling);
                     assert_eq!(

@@ -35,6 +35,8 @@ describe("buildPipelineStatus", () => {
       expect(presetBitrates("direct", codec, "high")).toEqual([130000, 210000]);
     }
     expect(presetBitrates("wired-lan", "hevc_420", "high")).toEqual([60000, 100000]);
+    expect(presetBitrates("direct", "hevc_main10", "high")).toEqual([105000, 175000]);
+    expect(presetBitrates("wired-lan", "hevc_444", "medium")).toEqual([60000, 100000]);
     const [avg, peak] = presetBitrates("tunnel", "hevc_420", "low");
     expect(bitratePair(avg, peak)).toBe("2.5 / 5 Mbps");
   });
@@ -72,6 +74,7 @@ describe("buildPipelineStatus", () => {
   it("extracts WebGPU renderer, resolution, and limited color range cleanly", () => {
     const diagnostics: RenderDiagnostics = {
       backend: "webgpu",
+      mode: "webgpu-cas",
       canvasFormat: "rgba16float",
       activeFilter: "lanczos2",
       sourceSize: { width: 3840, height: 2160 },
@@ -88,7 +91,7 @@ describe("buildPipelineStatus", () => {
       connection: "Wired LAN · 90 Hz",
       capturePixelFormat: "xf44",
       activeBitrate: "9 / 17 Mbps",
-      rendererLabel: "WebGPU",
+      rendererLabel: "WebGPU · CAS",
       rendererFormat: "rgba16float",
       isWebGpu: true,
       codecLabel: "HEVC 4:2:2",
@@ -103,6 +106,7 @@ describe("buildPipelineStatus", () => {
   it("handles Canvas2D fallback and full-range color space", () => {
     const diagnostics: RenderDiagnostics = {
       backend: "canvas2d",
+      mode: "canvas2d",
       canvasFormat: "2d",
       activeFilter: "canvas2d",
       sourceSize: { width: 1280, height: 720 },

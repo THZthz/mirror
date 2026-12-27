@@ -218,6 +218,7 @@ describe("useMirrorStore image enhancement persistence & diagnostics", () => {
 
     const sampleDiag: RenderDiagnostics = {
       backend: "webgpu",
+      mode: "webgpu-cas",
       canvasFormat: "rgba16float",
       sourceSize: { width: 3840, height: 2160 },
       outputPhysicalSize: { width: 2560, height: 1440 },
@@ -307,6 +308,7 @@ describe("useMirrorStore image enhancement persistence & diagnostics", () => {
   it("deduplicates identical renderDiagnostics updates and supports resetting to null", () => {
     const diag: RenderDiagnostics = {
       backend: "webgpu",
+      mode: "webgpu-cas",
       canvasFormat: "rgba16float",
       sourceSize: { width: 1280, height: 720 },
       outputPhysicalSize: { width: 1280, height: 720 },
@@ -394,7 +396,7 @@ describe("useMirrorStore session lifecycle", () => {
     store.setResolutionScale(75);
     store.setQualityPreset("high");
     store.setSettingsOpen(true);
-    store.setCapabilities({ hevc420: true, hevc422: true });
+    store.setCapabilities({ hevc420: true, hevc422: true, hevcMain10: true, hevc444: true });
     store.setRemoteClipboard({ kind: "text", text: "private text" });
     store.recordStatsSnapshot({ width: 1920, height: 1080, fps: 60, totalRxBytes: 2048 });
 
@@ -403,7 +405,7 @@ describe("useMirrorStore session lifecycle", () => {
       status: "disconnected",
       lastError: "Another connection took over",
       settingsOpen: false,
-      capabilities: { hevc420: false, hevc422: false },
+      capabilities: { hevc420: false, hevc422: false, hevcMain10: false, hevc444: false },
       remoteClipboard: null,
       stats: useMirrorStore.getInitialState().stats,
       trafficHistory: [],

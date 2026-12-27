@@ -9,6 +9,7 @@ import {
 
 export class Canvas2DVideoRenderer implements VideoRenderer {
   readonly backend = "canvas2d" as const;
+  readonly pendingSubmissions = 0;
 
   private readonly canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D | null = null;
@@ -89,6 +90,7 @@ export class Canvas2DVideoRenderer implements VideoRenderer {
     const outH = this.targetHeight > 0 ? this.targetHeight : (this.canvas.height || this.sourceHeight);
     return {
       backend: this.backend,
+      mode: "canvas2d",
       canvasFormat: "2d",
       sourceSize: { width: this.sourceWidth, height: this.sourceHeight },
       outputPhysicalSize: { width: outW, height: outH },

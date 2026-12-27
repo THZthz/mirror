@@ -170,6 +170,8 @@ export function App() {
         setCapabilities({
           hevc420: caps.hevc420,
           hevc422: caps.hevc422,
+          hevcMain10: caps.hevcMain10,
+          hevc444: caps.hevc444,
         });
       },
       onRenderDiagnostics: (diagnostics) => {

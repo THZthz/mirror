@@ -56,6 +56,9 @@ pub const FLAG_CODEC_CONFIG: u8 = 0x02;
 
 pub const CAP_FLAG_HEVC_420: u8 = 0x01;
 pub const CAP_FLAG_HEVC_422: u8 = 0x02;
+pub const CAP_FLAG_HEVC_MAIN10: u8 = 0x04;
+pub const CAP_FLAG_HEVC_444: u8 = 0x08;
+pub const ACK_FLAG_CLIENT_PRESSURE: u8 = 0x01;
 
 const INPUT_SUBTYPE_MOUSE_MOVE: u8 = 0x01;
 const INPUT_SUBTYPE_MOUSE_BUTTON: u8 = 0x02;
@@ -244,6 +247,7 @@ impl VideoFramePacket {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeAckPacket {
+    pub client_pressure: bool,
     pub seq: u32,
     pub timestamp_us: u64,
 }
@@ -275,34 +279,34 @@ pub struct PipelineMetricsPacket {
 pub struct ClientCapabilitiesPacket {
     pub hevc_420: bool,
     pub hevc_422: bool,
+    pub hevc_main10: bool,
+    pub hevc_444: bool,
     pub preferred_codec: CodecPreference,
 }
 
 impl ClientCapabilitiesPacket {
-    /// Selects the video codec honoring the client's preference.
-    ///
-    /// `Auto` prefers HEVC 4:2:2 10-bit when supported by the client, falling back to
-    /// HEVC 4:2:0 and then H.264.
+    /// Browser-supported profiles in preference order. Experimental 4:4:4 requires opt-in.
+    pub fn video_codecs(self) -> impl Iterator<Item = VideoCodec> {
+        use VideoCodec::*;
+        let candidates: &[VideoCodec] = match self.preferred_codec {
+            CodecPreference::Auto => &[Hevc422, HevcMain10, Hevc420, H264],
+            CodecPreference::H264 => &[H264],
+            CodecPreference::Hevc420 => &[Hevc420, H264],
+            CodecPreference::Hevc422 => &[Hevc422, Hevc420, H264],
+            CodecPreference::HevcMain10 => &[HevcMain10, Hevc420, H264],
+            CodecPreference::Hevc444 => &[Hevc444, Hevc422, Hevc420, H264],
+        };
+        candidates.iter().copied().filter(move |codec| match codec {
+            H264 => true,
+            Hevc420 => self.hevc_420,
+            Hevc422 => self.hevc_422,
+            HevcMain10 => self.hevc_main10,
+            Hevc444 => self.hevc_444,
+        })
+    }
+
     pub fn negotiate_video_codec(&self) -> VideoCodec {
-        match self.preferred_codec {
-            CodecPreference::H264 => VideoCodec::H264,
-            CodecPreference::Hevc420 => {
-                if self.hevc_420 {
-                    VideoCodec::Hevc420
-                } else {
-                    VideoCodec::H264
-                }
-            }
-            CodecPreference::Auto | CodecPreference::Hevc422 => {
-                if self.hevc_422 {
-                    VideoCodec::Hevc422
-                } else if self.hevc_420 {
-                    VideoCodec::Hevc420
-                } else {
-                    VideoCodec::H264
-                }
-            }
-        }
+        self.video_codecs().next().unwrap_or(VideoCodec::H264)
     }
 }
 
@@ -396,7 +400,11 @@ impl WireMessage {
                 let mut buf = BytesMut::with_capacity(DECODE_ACK_LEN);
                 buf.put_u8(PROTOCOL_VERSION);
                 buf.put_u8(MessageType::DecodeAck as u8);
-                buf.put_u8(0);
+                buf.put_u8(if ack.client_pressure {
+                    ACK_FLAG_CLIENT_PRESSURE
+                } else {
+                    0
+                });
                 buf.put_u8(0);
                 buf.put_u32(ack.seq);
                 buf.put_u64(ack.timestamp_us);
@@ -506,6 +514,12 @@ impl WireMessage {
                 if caps.hevc_422 {
                     flags |= CAP_FLAG_HEVC_422;
                 }
+                if caps.hevc_main10 {
+                    flags |= CAP_FLAG_HEVC_MAIN10;
+                }
+                if caps.hevc_444 {
+                    flags |= CAP_FLAG_HEVC_444;
+                }
                 let mut buf = BytesMut::with_capacity(COMMON_HEADER_LEN);
                 buf.put_u8(PROTOCOL_VERSION);
                 buf.put_u8(MessageType::ClientCapabilities as u8);
@@ -614,10 +628,15 @@ impl WireMessage {
                         actual: data.len(),
                     });
                 }
+                let client_pressure = data[2] & ACK_FLAG_CLIENT_PRESSURE != 0;
                 data.advance(COMMON_HEADER_LEN);
                 let seq = data.get_u32();
                 let timestamp_us = data.get_u64();
-                Ok(Self::DecodeAck(DecodeAckPacket { seq, timestamp_us }))
+                Ok(Self::DecodeAck(DecodeAckPacket {
+                    seq,
+                    timestamp_us,
+                    client_pressure,
+                }))
             }
             MessageType::KeyFrameRequest => Ok(Self::KeyFrameRequest),
             MessageType::StreamInfo => {
@@ -760,6 +779,8 @@ impl WireMessage {
                 Ok(Self::ClientCapabilities(ClientCapabilitiesPacket {
                     hevc_420: (flags & CAP_FLAG_HEVC_420) != 0,
                     hevc_422: (flags & CAP_FLAG_HEVC_422) != 0,
+                    hevc_main10: (flags & CAP_FLAG_HEVC_MAIN10) != 0,
+                    hevc_444: (flags & CAP_FLAG_HEVC_444) != 0,
                     preferred_codec,
                 }))
             }
@@ -1021,8 +1042,12 @@ mod tests {
             seq in any::<u32>(),
             timestamp_us in any::<u64>(),
             timestamp_ms in any::<u64>(),
+            client_pressure in any::<bool>(),
         ) {
-            let ack = WireMessage::DecodeAck(DecodeAckPacket { seq, timestamp_us });
+            let ack = WireMessage::DecodeAck(DecodeAckPacket { seq, timestamp_us, client_pressure });
+            let bytes = ack.encode();
+            prop_assert_eq!(bytes.len(), 16);
+            prop_assert_eq!(&bytes[2..4], &[u8::from(client_pressure), 0]);
             prop_assert_eq!(WireMessage::decode(ack.encode()).unwrap(), ack);
 
             let ping = WireMessage::HeartbeatPing { timestamp_ms };
@@ -1264,6 +1289,7 @@ mod tests {
                 hevc_420: true,
                 hevc_422: true,
                 preferred_codec: CodecPreference::Auto,
+                ..Default::default()
             }),
             WireMessage::SetResolutionScale(ResolutionScale::Scale75),
             WireMessage::DisplayList(DisplayListPacket {
@@ -1332,11 +1358,70 @@ mod tests {
     }
 
     #[test]
+    fn codec_ids_and_capability_bits_are_independent_of_preference_ids() {
+        for (codec, preference, id, flag) in [
+            (VideoCodec::H264, CodecPreference::H264, 0, 0),
+            (VideoCodec::Hevc420, CodecPreference::Hevc420, 1, 1),
+            (VideoCodec::Hevc422, CodecPreference::Hevc422, 2, 2),
+            (VideoCodec::HevcMain10, CodecPreference::HevcMain10, 3, 4),
+            (VideoCodec::Hevc444, CodecPreference::Hevc444, 4, 8),
+        ] {
+            assert_eq!(codec.to_wire(), id);
+            assert_eq!(VideoCodec::from_wire(id), Some(codec));
+            assert_eq!(preference.to_wire(), id + 1);
+            let bytes =
+                Bytes::copy_from_slice(&[1, MessageType::ClientCapabilities as u8, flag, id + 1]);
+            let message = WireMessage::decode(bytes.clone()).unwrap();
+            assert_eq!(message.encode(), bytes);
+            let WireMessage::ClientCapabilities(caps) = message else {
+                unreachable!()
+            };
+            assert_eq!(caps.preferred_codec, preference);
+            assert_eq!(caps.negotiate_video_codec(), codec);
+        }
+    }
+
+    #[test]
+    fn auto_skips_experimental_chroma_and_filters_unsupported_host_fallbacks() {
+        use VideoCodec::*;
+        let mut caps = ClientCapabilitiesPacket {
+            hevc_420: true,
+            hevc_422: true,
+            hevc_main10: true,
+            hevc_444: true,
+            preferred_codec: CodecPreference::Auto,
+        };
+        assert_eq!(
+            caps.video_codecs().collect::<Vec<_>>(),
+            [Hevc422, HevcMain10, Hevc420, H264]
+        );
+        caps.hevc_422 = false;
+        assert_eq!(caps.negotiate_video_codec(), HevcMain10);
+        caps.hevc_420 = false;
+        caps.hevc_main10 = false;
+        assert_eq!(caps.negotiate_video_codec(), H264);
+        caps.preferred_codec = CodecPreference::Hevc444;
+        assert_eq!(caps.video_codecs().collect::<Vec<_>>(), [Hevc444, H264]);
+        caps.hevc_420 = true;
+        caps.hevc_422 = true;
+        caps.hevc_main10 = true;
+        assert_eq!(
+            caps.video_codecs().collect::<Vec<_>>(),
+            [Hevc444, Hevc422, Hevc420, H264]
+        );
+        caps.hevc_444 = false;
+        assert_eq!(caps.negotiate_video_codec(), Hevc422);
+        caps.hevc_422 = false;
+        assert_eq!(caps.negotiate_video_codec(), Hevc420);
+    }
+
+    #[test]
     fn negotiates_best_supported_codec() {
         let full = ClientCapabilitiesPacket {
             hevc_420: true,
             hevc_422: true,
             preferred_codec: CodecPreference::Auto,
+            ..Default::default()
         };
         assert_eq!(full.negotiate_video_codec(), VideoCodec::Hevc422);
 
@@ -1344,6 +1429,7 @@ mod tests {
             hevc_420: true,
             hevc_422: false,
             preferred_codec: CodecPreference::Auto,
+            ..Default::default()
         };
         assert_eq!(auto_420_only.negotiate_video_codec(), VideoCodec::Hevc420);
 
@@ -1351,6 +1437,7 @@ mod tests {
             hevc_420: true,
             hevc_422: true,
             preferred_codec: CodecPreference::Hevc420,
+            ..Default::default()
         };
         assert_eq!(explicit_420.negotiate_video_codec(), VideoCodec::Hevc420);
 
@@ -1358,6 +1445,7 @@ mod tests {
             hevc_420: true,
             hevc_422: true,
             preferred_codec: CodecPreference::Hevc422,
+            ..Default::default()
         };
         assert_eq!(opt_in_422.negotiate_video_codec(), VideoCodec::Hevc422);
 
@@ -1365,6 +1453,7 @@ mod tests {
             hevc_420: true,
             hevc_422: false,
             preferred_codec: CodecPreference::Hevc422,
+            ..Default::default()
         };
         assert_eq!(hevc_only.negotiate_video_codec(), VideoCodec::Hevc420);
 
@@ -1372,6 +1461,7 @@ mod tests {
             hevc_420: false,
             hevc_422: false,
             preferred_codec: CodecPreference::Auto,
+            ..Default::default()
         };
         assert_eq!(h264_only.negotiate_video_codec(), VideoCodec::H264);
     }

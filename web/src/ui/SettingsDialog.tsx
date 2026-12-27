@@ -44,8 +44,10 @@ const SCALES: { value: ResolutionScaleWire; label: string }[] = [
 const CODECS: { value: CodecPreferenceWire; label: string }[] = [
   { value: "auto", label: "Auto" },
   { value: "hevc_422", label: "HEVC 4:2:2" },
+  { value: "hevc_main10", label: "HEVC Main 10" },
   { value: "hevc_420", label: "HEVC 4:2:0" },
   { value: "h264", label: "H.264" },
+  { value: "hevc_444", label: "HEVC 4:4:4 (Exp)" },
 ];
 
 const CAS_PRESETS: { value: number; label: string }[] = [
@@ -305,13 +307,14 @@ export function SettingsDialog({
                     Video Codec
                   </h3>
                   <span className="text-[11px] text-[#C4C7C5]">
-                    HEVC 4:2:2: {capabilities.hevc422 ? "supported" : "no"} · HEVC:{" "}
-                    {capabilities.hevc420 ? "supported" : "no"}
+                    Unsupported codecs are dimmed
                   </span>
                 </div>
-                <div className="mt-2 grid grid-cols-4 gap-2">
+                <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
                   {CODECS.map((item) => {
                     const disabled =
+                      (item.value === "hevc_444" && !capabilities.hevc444) ||
+                      (item.value === "hevc_main10" && !capabilities.hevcMain10) ||
                       (item.value === "hevc_422" && !capabilities.hevc422) ||
                       (item.value === "hevc_420" && !capabilities.hevc420);
                     const active = codecPreference === item.value;
@@ -441,6 +444,7 @@ export function SettingsDialog({
                     <dd className="mt-1 flex flex-wrap items-center gap-1.5">
                       <span className="font-mono text-xs font-medium text-[#E3E3E3]">
                         {pipeline.rendererLabel}
+                        {pipeline.isWebGpu && ` · ${stats.skippedPresentations} skipped`}
                       </span>
                       {pipeline.rendererFormat && (
                         <span

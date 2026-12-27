@@ -18,6 +18,7 @@ export interface FrameColorSpaceInfo {
 
 export interface RenderDiagnostics {
   backend: RendererBackend;
+  mode: "webgpu-direct" | "webgpu-cas" | "canvas2d";
   canvasFormat: string;
   sourceSize: { width: number; height: number };
   outputPhysicalSize: { width: number; height: number };
@@ -37,6 +38,7 @@ export const DEFAULT_RENDERER_OPTIONS: RendererOptions = {
 
 export interface VideoRenderer {
   readonly backend: RendererBackend;
+  readonly pendingSubmissions: number;
   init(): Promise<void>;
   render(frame: VideoFrame): void;
   rerenderLastFrame(): boolean;
@@ -66,6 +68,7 @@ export function renderDiagnosticsEqual(
   if (!a) return false;
   if (
     a.backend !== b.backend ||
+    a.mode !== b.mode ||
     a.canvasFormat !== b.canvasFormat ||
     a.activeFilter !== b.activeFilter ||
     a.sourceSize.width !== b.sourceSize.width ||

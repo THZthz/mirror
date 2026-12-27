@@ -10,7 +10,7 @@ export const PROFILE_LABELS: Record<ConnectionProfile, string> = {
 };
 
 export function presetBitrates(profile: ConnectionProfile, codec: VideoCodecWire, preset: QualityPresetWire) {
-  return videoPresets[profile][codec === "hevc_420" ? "hevc_420" : "h264_hevc_422"][preset];
+  return videoPresets[profile][codec === "h264" || codec === "hevc_422" ? "h264_hevc_422" : codec][preset];
 }
 
 export function bitratePair(avg: number, peak: number): string {
@@ -52,6 +52,10 @@ export interface PipelineStatusModel {
 
 export function codecLabel(videoCodec: VideoCodecWire): string {
   switch (videoCodec) {
+    case "hevc_main10":
+      return "HEVC Main 10";
+    case "hevc_444":
+      return "HEVC 4:4:4 (Exp)";
     case "hevc_422":
       return "HEVC 4:2:2";
     case "hevc_420":
@@ -78,7 +82,9 @@ export function buildPipelineStatus(
       .filter(Boolean).join(" · "),
     capturePixelFormat: stats.capturePixelFormat,
     activeBitrate: bitratePair(stats.activeBitrateKbps, stats.activeMaxBitrateKbps),
-    rendererLabel: !diagnostics ? "Initializing…" : isWebGpu ? "WebGPU" : "Canvas2D",
+    rendererLabel: !diagnostics ? "Initializing…" :
+      diagnostics.mode === "webgpu-direct" ? "WebGPU · Direct" :
+      isWebGpu ? "WebGPU · CAS" : "Canvas2D",
     rendererFormat: diagnostics?.canvasFormat || null,
     isWebGpu,
     codecLabel: codecLabel(stats.videoCodec),

@@ -45,6 +45,7 @@ export function selectActiveFilter(
 }
 
 interface GpuPipelines {
+  direct: GPURenderPipeline;
   passthrough: GPURenderPipeline;
   catmullRom: GPURenderPipeline;
   bilinear: GPURenderPipeline;
@@ -99,6 +100,13 @@ export class WebGpuVideoRenderer implements VideoRenderer {
   private targetHeight = 0;
   private frameColorSpace: FrameColorSpaceInfo | null = null;
   private activeFilter: Exclude<ActiveFilterMode, "canvas2d"> = "passthrough";
+
+  private direct = false;
+  private pendingGpuSubmissions = 0;
+
+  get pendingSubmissions(): number {
+    return this.pendingGpuSubmissions;
+  }
 
   private ready = false;
   private disposed = false;
@@ -334,13 +342,13 @@ export class WebGpuVideoRenderer implements VideoRenderer {
       ],
     });
 
-    const passthrough = device.createRenderPipeline({
+    const passthrough = (format: GPUTextureFormat) => device.createRenderPipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [extOnlyLayout] }),
       vertex: { module: resampleModule, entryPoint: "vs_main" },
       fragment: {
         module: resampleModule,
         entryPoint: "fs_passthrough",
-        targets: [{ format: INTERMEDIATE_FORMAT }],
+        targets: [{ format }],
       },
       primitive: { topology: "triangle-list" },
     });
@@ -401,7 +409,8 @@ export class WebGpuVideoRenderer implements VideoRenderer {
     });
 
     return {
-      passthrough,
+      direct: passthrough(swapchainFormat),
+      passthrough: passthrough(INTERMEDIATE_FORMAT),
       catmullRom,
       bilinear,
       lanczosH,
@@ -487,9 +496,15 @@ export class WebGpuVideoRenderer implements VideoRenderer {
       this.canvas.height = dstH;
     }
 
-    this.ensureResampledTexture(dstW, dstH);
     const filter = selectActiveFilter(srcW, srcH, dstW, dstH, this.options.scalingMode);
     this.activeFilter = filter;
+    // Only automatic native-size rendering selects passthrough.
+    const direct = filter === "passthrough" && this.options.casSharpness === 0;
+    if (direct) {
+      this.destroyResampledTexture();
+    } else {
+      this.ensureResampledTexture(dstW, dstH);
+    }
 
     if (filter === "lanczos2") {
       this.ensureIntermediateTexture(dstW, srcH);
@@ -497,7 +512,7 @@ export class WebGpuVideoRenderer implements VideoRenderer {
       this.destroyIntermediateTexture();
     }
 
-    if (!this.resampledTexView || !this.casBindGroup) {
+    if (!direct && (!this.resampledTexView || !this.casBindGroup)) {
       return;
     }
 
@@ -509,7 +524,8 @@ export class WebGpuVideoRenderer implements VideoRenderer {
 
       const encoder = this.device.createCommandEncoder();
 
-      // Pass 1: Resample VideoFrame -> persistent rgba16float resampledTex.
+      const target = direct ? this.context.getCurrentTexture().createView() : this.resampledTexView;
+      if (!target) return;
       if (filter === "lanczos2" && this.intermediateTexView && this.lanczosVBindGroup) {
         this.writeUniform4(this.lanczosHUniformBuf!, dstW, 0, 0, 0);
         this.writeUniform4(this.lanczosVUniformBuf!, dstH, 0, 0, 0);
@@ -539,7 +555,7 @@ export class WebGpuVideoRenderer implements VideoRenderer {
         const vPass = encoder.beginRenderPass({
           colorAttachments: [
             {
-              view: this.resampledTexView,
+              view: target,
               loadOp: "clear",
               storeOp: "store",
               clearValue: { r: 0, g: 0, b: 0, a: 1 },
@@ -553,7 +569,7 @@ export class WebGpuVideoRenderer implements VideoRenderer {
       } else {
         const pass1Pipeline =
           filter === "passthrough"
-            ? this.pipelines.passthrough
+            ? (direct ? this.pipelines.direct : this.pipelines.passthrough)
             : filter === "bilinear"
               ? this.pipelines.bilinear
               : this.pipelines.catmullRom;
@@ -575,7 +591,7 @@ export class WebGpuVideoRenderer implements VideoRenderer {
         const pass1 = encoder.beginRenderPass({
           colorAttachments: [
             {
-              view: this.resampledTexView,
+              view: target,
               loadOp: "clear",
               storeOp: "store",
               clearValue: { r: 0, g: 0, b: 0, a: 1 },
@@ -588,12 +604,23 @@ export class WebGpuVideoRenderer implements VideoRenderer {
         pass1.end();
       }
 
-      // Pass 2: sRGB perceptual CAS -> Swapchain.
-      this.encodeCasPass(encoder, false);
-      this.device.queue.submit([encoder.finish()]);
+      if (!direct) this.encodeCasPass(encoder, false);
+      this.submit(this.device, encoder);
+      this.direct = direct;
     } catch (err) {
       console.warn("[mirror-renderer] WebGPU render failed:", err);
     }
+  }
+
+  private submit(device: GPUDevice, encoder: GPUCommandEncoder): void {
+    device.queue.submit([encoder.finish()]);
+    const submitted = device.queue.onSubmittedWorkDone();
+    this.pendingGpuSubmissions++;
+    const complete = () => {
+      // Completions from a lost device cannot retire work on a replacement queue.
+      if (device === this.device) this.pendingGpuSubmissions--;
+    };
+    void submitted.then(complete, complete);
   }
 
   rerenderLastFrame(): boolean {
@@ -619,7 +646,7 @@ export class WebGpuVideoRenderer implements VideoRenderer {
     try {
       const encoder = this.device.createCommandEncoder();
       this.encodeCasPass(encoder, isResizeStretch);
-      this.device.queue.submit([encoder.finish()]);
+      this.submit(this.device, encoder);
       return true;
     } catch (err) {
       console.warn("[mirror-renderer] WebGPU rerenderLastFrame failed:", err);
@@ -641,6 +668,7 @@ export class WebGpuVideoRenderer implements VideoRenderer {
     const outH = this.targetHeight > 0 ? this.targetHeight : (this.canvas.height || this.sourceHeight);
     return {
       backend: this.backend,
+      mode: this.direct ? "webgpu-direct" : "webgpu-cas",
       canvasFormat: this.canvasFormat,
       sourceSize: { width: this.sourceWidth, height: this.sourceHeight },
       outputPhysicalSize: { width: outW, height: outH },
@@ -746,6 +774,17 @@ export class WebGpuVideoRenderer implements VideoRenderer {
     });
   }
 
+  private destroyResampledTexture(): void {
+    if (this.resampledTex) {
+      this.resampledTex.destroy();
+      this.resampledTex = null;
+      this.resampledTexView = null;
+      this.resampledWidth = 0;
+      this.resampledHeight = 0;
+      this.casBindGroup = null;
+    }
+  }
+
   private destroyIntermediateTexture(): void {
     if (this.intermediateTex) {
       this.intermediateTex.destroy();
@@ -775,14 +814,9 @@ export class WebGpuVideoRenderer implements VideoRenderer {
   private releaseGpuResources(destroyDevice: boolean): void {
     this.ready = false;
     this.destroyIntermediateTexture();
-    if (this.resampledTex) {
-      this.resampledTex.destroy();
-      this.resampledTex = null;
-      this.resampledTexView = null;
-      this.resampledWidth = 0;
-      this.resampledHeight = 0;
-      this.casBindGroup = null;
-    }
+    this.destroyResampledTexture();
+    this.pendingGpuSubmissions = 0;
+    this.direct = false;
     this.lanczosHUniformBuf?.destroy();
     this.lanczosVUniformBuf?.destroy();
     this.casUniformBuf?.destroy();

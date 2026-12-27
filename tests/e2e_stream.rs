@@ -214,11 +214,54 @@ async fn initial_video(control: &mut ClientSocket, video: &mut ClientSocket) {
     send_packet(
         control,
         WireMessage::DecodeAck(DecodeAckPacket {
+            client_pressure: false,
             seq: frame.seq,
             timestamp_us: frame.timestamp_us,
         }),
     )
     .await;
+}
+
+#[tokio::test]
+async fn dual_socket_negotiates_queued_controls_before_the_first_video_frame() {
+    let host = TestHost::start().await;
+    let (mut control, token) = host.control().await;
+    assert!(matches!(
+        next_packet(&mut control).await,
+        WireMessage::DisplayList(_)
+    ));
+    for message in [
+        WireMessage::SetCursorMode {
+            mode: CursorMode::Local,
+        },
+        WireMessage::SetConnectionProfile {
+            profile: ConnectionProfile::WiredLan,
+        },
+        WireMessage::SetTargetFps { fps: 90 },
+        WireMessage::SetResolutionScale(ResolutionScale::Scale50),
+        WireMessage::SelectDisplay { display_id: 2 },
+        WireMessage::ClientCapabilities(ClientCapabilitiesPacket {
+            hevc_420: true,
+            hevc_444: true,
+            ..Default::default()
+        }),
+    ] {
+        send_packet(&mut control, message).await;
+    }
+    heartbeat(&mut control).await;
+    let mut video = host.attach(token).await;
+    let WireMessage::StreamInfo(info) = next_packet(&mut video).await else {
+        panic!("missing negotiated video configuration");
+    };
+    assert_eq!(info.codec, VideoCodec::Hevc420);
+    assert_eq!((info.width, info.height, info.fps), (320, 180, 90));
+    assert_eq!((info.bitrate_kbps, info.max_bitrate_kbps), (35_000, 60_000));
+    let WireMessage::VideoFrame(frame) = next_packet(&mut video).await else {
+        panic!("expected the negotiated keyframe");
+    };
+    assert_eq!(frame.seq, 1);
+    assert!(frame.keyframe);
+    assert!(!host.backend.synthetic_telemetry().unwrap().shows_cursor);
 }
 
 #[tokio::test]
@@ -407,6 +450,7 @@ async fn next_cursor_message(ws: &mut ClientSocket) -> WireMessage {
                 }
                 WireMessage::VideoFrame(pkt) => {
                     let ack = WireMessage::DecodeAck(DecodeAckPacket {
+                        client_pressure: false,
                         seq: pkt.seq,
                         timestamp_us: pkt.timestamp_us,
                     });
@@ -601,6 +645,7 @@ async fn idle_desktop_recovers_deferred_keyframes_and_reports_live_settings() {
                     keyframes.push(pkt.timestamp_us);
                     ws.send(WsMessage::Binary(
                         WireMessage::DecodeAck(DecodeAckPacket {
+                            client_pressure: false,
                             seq: pkt.seq,
                             timestamp_us: pkt.timestamp_us,
                         })
@@ -981,6 +1026,7 @@ async fn end_to_end_synthetic_stream_input_and_session_preemption() {
                     }
                     ws1.send(WsMessage::Binary(
                         WireMessage::DecodeAck(DecodeAckPacket {
+                            client_pressure: false,
                             seq: pkt.seq,
                             timestamp_us: pkt.timestamp_us,
                         })
@@ -1104,6 +1150,7 @@ async fn end_to_end_hevc_scaling_multidisplay_and_clipboard() {
             hevc_420: true,
             hevc_422: false,
             preferred_codec: CodecPreference::Hevc420,
+            ..Default::default()
         })
         .encode(),
     ))
@@ -1154,13 +1201,10 @@ async fn end_to_end_hevc_scaling_multidisplay_and_clipboard() {
         if let WsMessage::Binary(data) = msg {
             match WireMessage::decode(data).expect("valid server wire message") {
                 WireMessage::StreamInfo(info) => {
-                    if info.codec == VideoCodec::Hevc420
-                        && info.width == 320
-                        && info.height == 180
-                        && info.codec_string.starts_with("hvc1.")
-                    {
-                        saw_hevc_scaled_stream = true;
-                    }
+                    assert_eq!(info.codec, VideoCodec::Hevc420);
+                    assert_eq!((info.width, info.height), (320, 180));
+                    assert!(info.codec_string.starts_with("hvc1."));
+                    saw_hevc_scaled_stream = true;
                 }
                 WireMessage::DisplayList(list) => {
                     if list.displays.len() == 2 && list.active_index == 1 {
@@ -1179,6 +1223,7 @@ async fn end_to_end_hevc_scaling_multidisplay_and_clipboard() {
                     }
                     ws.send(WsMessage::Binary(
                         WireMessage::DecodeAck(DecodeAckPacket {
+                            client_pressure: false,
                             seq: pkt.seq,
                             timestamp_us: pkt.timestamp_us,
                         })

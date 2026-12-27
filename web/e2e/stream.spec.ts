@@ -1,5 +1,5 @@
 import { chromium, expect, test, type Page } from "@playwright/test";
-import { encodeClipboardText } from "../src/engine/protocol";
+import { encodeClipboardText, MessageType } from "../src/engine/protocol";
 
 const E2E_PASSWORD = process.env.MIRROR_E2E_PASSWORD ?? "mirror-e2e-secret";
 
@@ -38,6 +38,7 @@ interface CanvasSample {
 
 interface RenderDiagnosticsSnapshot {
   backend: "webgpu" | "canvas2d";
+  mode: "webgpu-direct" | "webgpu-cas" | "canvas2d";
   canvasFormat: string;
   sourceSize: { width: number; height: number };
   outputPhysicalSize: { width: number; height: number };
@@ -915,6 +916,64 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     } finally {
       await browser.close();
     }
+  });
+
+  test("negotiates explicit HEVC profiles and continues decoding across profile changes", async ({ page }) => {
+    const formats: number[] = [];
+    page.on("websocket", (socket) => {
+      socket.on("framereceived", ({ payload }) => {
+        if (typeof payload !== "string" && payload[1] === MessageType.StreamInfo) formats.push(payload[2]);
+      });
+    });
+    await prepareSyntheticViewer(page);
+    await login(page);
+    await expect.poll(() => formats.length).toBeGreaterThan(0);
+    expect(formats).not.toContain(4);
+    await ensureHudExpanded(page);
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    for (const [name, allowed] of [
+      ["HEVC Main 10", [3, 1, 0]],
+      ["HEVC 4:4:4 (Exp)", [4, 2, 1, 0]],
+      ["H.264", [0]],
+    ] as const) {
+      const button = page.getByRole("button", { name, exact: true });
+      await expect(button).toBeVisible();
+      if (await button.isDisabled() || formats.at(-1) === allowed[0]) continue;
+      const count = formats.length;
+      await button.click();
+      await expect.poll(() => formats.length).toBeGreaterThan(count);
+      const start = await readFrameLeakMetrics(page);
+      await expect.poll(async () => (await readFrameLeakMetrics(page)).decodedFrames).toBeGreaterThan(start.decodedFrames + 5);
+      expect(allowed).toContain(formats.at(-1));
+      expect((await readFrameLeakMetrics(page)).openFrames).toBe(0);
+    }
+  });
+
+  test("switches between native WebGPU direct and CAS while closing every decoded frame", async ({ page }) => {
+    await prepareSyntheticViewer(page);
+    const sockets = trackSockets(page);
+    await login(page);
+    await expect.poll(() => readRenderDiagnostics(page)).toMatchObject({
+      mode: "webgpu-cas", sourceSize: { width: 1280, height: 720 },
+      outputPhysicalSize: { width: 1280, height: 720 },
+    });
+    await ensureHudExpanded(page);
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const pipeline = page.getByTestId("pipeline-status");
+    await page.getByRole("button", { name: "Off", exact: true }).click();
+    await expect(pipeline).toContainText("WebGPU · Direct");
+    const start = await readFrameLeakMetrics(page);
+    await expect.poll(async () => (await readFrameLeakMetrics(page)).decodedFrames).toBeGreaterThan(start.decodedFrames + 5);
+    expect((await readFrameLeakMetrics(page)).openFrames).toBe(0);
+    await page.setViewportSize({ width: 1100, height: 800 });
+    await expect(pipeline).toContainText("WebGPU · CAS");
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expect(pipeline).toContainText("WebGPU · Direct");
+    await page.getByRole("button", { name: "25% Subtle" }).click();
+    await expect(pipeline).toContainText("WebGPU · CAS");
+    expect((await readFrameLeakMetrics(page)).openFrames).toBe(0);
+    expect(sockets.opened).toEqual(["/ws/control", "/ws/video"]);
+    expect(sockets.closed).toEqual([]);
   });
 
   test("persists image enhancement preferences, updates CAS without keyframe requests, and survives unrecoverable WebGPU device.lost without dropping WSS", async ({

@@ -161,6 +161,8 @@ export type RemoteClipboardItem =
 export interface ProbedCapabilities {
   hevc420: boolean;
   hevc422: boolean;
+  hevcMain10: boolean;
+  hevc444: boolean;
 }
 
 interface MirrorState {
@@ -234,6 +236,8 @@ const initialSessionState = {
   capabilities: {
     hevc420: false,
     hevc422: false,
+    hevcMain10: false,
+    hevc444: false,
   },
   stats: {
     ...DEFAULT_PIPELINE_STATS,

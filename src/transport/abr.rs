@@ -192,6 +192,7 @@ pub struct RttAckTracker {
     min_valid_seq: u32,
     last_acked_seq: u32,
     has_ack: bool,
+    pressure_reported_at: Option<Instant>,
 }
 
 impl RttAckTracker {
@@ -202,6 +203,7 @@ impl RttAckTracker {
     pub fn set_profile(&mut self, profile: ConnectionProfile) {
         if self.profile != profile {
             self.profile = profile;
+            self.pressure_reported_at = None;
             self.rtt_samples.clear();
             self.clear_queueing_sample();
         }
@@ -215,6 +217,7 @@ impl RttAckTracker {
         self.first_sent_seq = None;
         self.min_valid_seq = min_valid_seq;
         self.has_ack = false;
+        self.pressure_reported_at = None;
     }
 
     pub fn record_sent(&mut self, seq: u32, now: Instant, bytes: usize) {
@@ -228,6 +231,16 @@ impl RttAckTracker {
     }
 
     pub fn record_ack(&mut self, seq: u32, now: Instant) {
+        self.record_feedback(seq, now, false);
+    }
+
+    /// A client stall can explain a recent delay, but cannot mask a sustained loss of ACKs.
+    pub fn client_pressure(&self, now: Instant) -> bool {
+        self.pressure_reported_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(250))
+    }
+
+    pub fn record_feedback(&mut self, seq: u32, now: Instant, client_pressure: bool) {
         if seq < self.min_valid_seq || (self.has_ack && seq < self.last_acked_seq) {
             return;
         }
@@ -247,6 +260,12 @@ impl RttAckTracker {
         }
 
         if let Some(sent_at) = matched_sent_at {
+            // Release acknowledged bytes while excluding local stalls from network delay.
+            self.pressure_reported_at = client_pressure.then_some(now);
+            if client_pressure {
+                self.clear_queueing_sample();
+                return;
+            }
             let rtt = now.saturating_duration_since(sent_at);
             self.latest_rtt = Some(rtt);
             self.rtt_samples.push_back((now, rtt));
@@ -307,6 +326,7 @@ impl RttAckTracker {
         self.first_sent_seq = None;
         self.min_valid_seq = min_valid_seq;
         self.has_ack = false;
+        self.pressure_reported_at = None;
     }
 
     pub fn has_ack(&self) -> bool {
@@ -466,6 +486,31 @@ impl IdrRecoveryLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_pressure_retires_bytes_without_training_network_delay() {
+        let mut tracker = RttAckTracker::new();
+        tracker.set_profile(ConnectionProfile::Direct);
+        let start = Instant::now();
+        tracker.record_sent(1, start, 100);
+        tracker.record_ack(1, start + Duration::from_millis(5));
+        for seq in 2..=4 {
+            tracker.record_sent(seq, start, 500_000);
+        }
+        let late = start + Duration::from_millis(200);
+        tracker.record_feedback(2, late, true);
+        tracker.record_feedback(3, late, true);
+        assert!(tracker.client_pressure(late));
+        assert!(!tracker.client_pressure(late + Duration::from_secs(1)));
+        assert_eq!(tracker.pending_bytes(), 500_000);
+        assert_eq!(tracker.baseline_rtt(), Some(Duration::from_millis(5)));
+        assert_eq!(tracker.latest_rtt(), None);
+        assert!(!tracker.is_congested(5, 60, late, 100_000));
+        assert!(tracker.is_congested(10, 60, late, 100_000));
+        tracker.record_ack(4, late);
+        assert!(!tracker.client_pressure(late));
+        assert_eq!(tracker.pending_bytes(), 0);
+    }
 
     #[test]
     fn backs_off_on_congestion_and_recovers_after_stable_window() {

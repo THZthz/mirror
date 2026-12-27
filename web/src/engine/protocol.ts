@@ -20,6 +20,9 @@ export const FLAG_CODEC_CONFIG = 0x02;
 
 export const CAP_FLAG_HEVC_420 = 0x01;
 export const CAP_FLAG_HEVC_422 = 0x02;
+export const CAP_FLAG_HEVC_MAIN10 = 0x04;
+export const CAP_FLAG_HEVC_444 = 0x08;
+export const ACK_FLAG_CLIENT_PRESSURE = 0x01;
 
 const INPUT_SUBTYPE_MOUSE_MOVE = 0x01;
 const INPUT_SUBTYPE_MOUSE_BUTTON = 0x02;
@@ -86,8 +89,9 @@ export const TARGET_FPS_OPTIONS = [60, 90, 120] as const;
 export type TargetFps = (typeof TARGET_FPS_OPTIONS)[number];
 
 export type QualityPresetWire = "low" | "medium" | "high";
-export type VideoCodecWire = "h264" | "hevc_420" | "hevc_422";
-export type CodecPreferenceWire = "auto" | "h264" | "hevc_420" | "hevc_422";
+const VIDEO_CODECS = ["h264", "hevc_420", "hevc_422", "hevc_main10", "hevc_444"] as const;
+export type VideoCodecWire = typeof VIDEO_CODECS[number];
+export type CodecPreferenceWire = "auto" | VideoCodecWire;
 export type ResolutionScaleWire = 100 | 75 | 50;
 
 export interface VideoFramePacket {
@@ -138,6 +142,8 @@ export interface DisplayListPacket {
 export interface ClientCapabilitiesPacket {
   hevc420: boolean;
   hevc422: boolean;
+  hevcMain10: boolean;
+  hevc444: boolean;
   preferredCodec: CodecPreferenceWire;
 }
 
@@ -212,8 +218,8 @@ export function decodeServerMessage(buffer: ArrayBuffer): ServerMessage {
         throw new Error(`Truncated StreamInfo packet: ${buffer.byteLength} bytes`);
       }
       const codecId = view.getUint8(2);
-      const codec: VideoCodecWire =
-        codecId === 2 ? "hevc_422" : codecId === 1 ? "hevc_420" : "h264";
+      const codec = VIDEO_CODECS[codecId];
+      if (!codec) throw new Error(`Invalid StreamInfo codec ${codecId}`);
       const scaleFactor = view.getUint8(3);
       const width = view.getUint32(4, false);
       const height = view.getUint32(8, false);
@@ -373,12 +379,12 @@ export function decodeAttachVideoChannel(buffer: ArrayBuffer): Uint8Array {
   return decodeVideoToken(buffer, MessageType.AttachVideoChannel);
 }
 
-export function encodeDecodeAck(seq: number, timestampUs: bigint): ArrayBuffer {
+export function encodeDecodeAck(seq: number, timestampUs: bigint, clientPressure = false): ArrayBuffer {
   const buf = new ArrayBuffer(DECODE_ACK_LEN);
   const view = new DataView(buf);
   view.setUint8(0, PROTOCOL_VERSION);
   view.setUint8(1, MessageType.DecodeAck);
-  view.setUint8(2, 0);
+  view.setUint8(2, clientPressure ? ACK_FLAG_CLIENT_PRESSURE : 0);
   view.setUint8(3, 0);
   view.setUint32(4, seq >>> 0, false);
   view.setBigUint64(8, timestampUs, false);
@@ -458,14 +464,9 @@ export function encodeClientCapabilities(caps: ClientCapabilitiesPacket): ArrayB
   let flags = 0;
   if (caps.hevc420) flags |= CAP_FLAG_HEVC_420;
   if (caps.hevc422) flags |= CAP_FLAG_HEVC_422;
-  const prefWire =
-    caps.preferredCodec === "h264"
-      ? 1
-      : caps.preferredCodec === "hevc_420"
-        ? 2
-        : caps.preferredCodec === "hevc_422"
-          ? 3
-          : 0;
+  if (caps.hevcMain10) flags |= CAP_FLAG_HEVC_MAIN10;
+  if (caps.hevc444) flags |= CAP_FLAG_HEVC_444;
+  const prefWire = caps.preferredCodec === "auto" ? 0 : VIDEO_CODECS.indexOf(caps.preferredCodec) + 1;
   view.setUint8(0, PROTOCOL_VERSION);
   view.setUint8(1, MessageType.ClientCapabilities);
   view.setUint8(2, flags);

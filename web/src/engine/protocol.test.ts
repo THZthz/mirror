@@ -187,6 +187,20 @@ describe("mirror engine protocol", () => {
     expect(Array.from(decoded.payload)).toEqual([0x00, 0x00, 0x00, 0x01, 0x65]);
   });
 
+  it.each([
+    ["hevc_main10", 3, 0x04, 4],
+    ["hevc_444", 4, 0x08, 5],
+  ] as const)("maps %s to its stream ID, capability bit and preference", (codec, id, flag, preference) => {
+    const info = new Uint8Array(STREAM_INFO_HEADER_LEN);
+    info.set([PROTOCOL_VERSION, MessageType.StreamInfo, id, 1]);
+    expect(decodeServerMessage(info.buffer)).toMatchObject({ info: { codec } });
+    const caps = encodeClientCapabilities({
+      hevc420: false, hevc422: false,
+      hevcMain10: codec === "hevc_main10", hevc444: codec === "hevc_444", preferredCodec: codec,
+    });
+    expect([...new Uint8Array(caps)]).toEqual([PROTOCOL_VERSION, MessageType.ClientCapabilities, flag, preference]);
+  });
+
   it("decodes stream info, display lists, clipboard updates, and heartbeats", () => {
     const codec = new TextEncoder().encode("hvc1.4.10.L120.90");
     const buf = new ArrayBuffer(STREAM_INFO_HEADER_LEN + codec.byteLength);
@@ -272,6 +286,14 @@ describe("mirror engine protocol", () => {
     expect(ack.getUint32(4, false)).toBe(77);
     expect(ack.getBigUint64(8, false)).toBe(888_888n);
 
+    expect(ack.getUint8(2)).toBe(0);
+    const pressure = new DataView(encodeDecodeAck(77, 888_888n, true));
+    expect(pressure.byteLength).toBe(16);
+    expect(pressure.getUint8(2)).toBe(1);
+    expect(pressure.getUint8(3)).toBe(0);
+    expect(pressure.getUint32(4)).toBe(77);
+    expect(pressure.getBigUint64(8)).toBe(888_888n);
+
     const kf = new Uint8Array(encodeKeyFrameRequest());
     expect(Array.from(kf)).toEqual([PROTOCOL_VERSION, MessageType.KeyFrameRequest, 0, 0]);
 
@@ -282,6 +304,8 @@ describe("mirror engine protocol", () => {
       encodeClientCapabilities({
         hevc420: true,
         hevc422: true,
+        hevcMain10: false,
+        hevc444: false,
         preferredCodec: "hevc_422",
       }),
     );

@@ -16,10 +16,14 @@ use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
     kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey,
-    kCVImageBufferYCbCrMatrixKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    kCVImageBufferYCbCrMatrixKey, kCVPixelFormatType_32BGRA,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
-    kCVPixelFormatType_444YpCbCr10BiPlanarFullRange, kCVPixelFormatType_ARGB2101010LEPacked,
+    kCVPixelFormatType_444YpCbCr8BiPlanarFullRange,
+    kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
+    kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+    kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_ARGB2101010LEPacked,
 };
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
@@ -35,6 +39,7 @@ use super::{
     FrameBuffer,
 };
 use crate::config::{ColorRange, ConnectionProfile, ResolutionScale};
+use crate::encode::VideoCodec;
 
 /// Debounce after the last live screen update before emitting a still-frame quality refresh.
 fn still_refresh_delay(profile: ConnectionProfile) -> Duration {
@@ -333,29 +338,51 @@ impl ActiveStream {
 }
 
 /// Returns the ordered ScreenCaptureKit pixel format candidates for the requested chroma depth and range.
-fn candidate_pixel_formats(high_chroma_10bit: bool, color_range: ColorRange) -> &'static [u32] {
-    match (high_chroma_10bit, color_range) {
-        (true, ColorRange::Full) => &[
+fn candidate_pixel_formats(codec: VideoCodec, color_range: ColorRange) -> &'static [u32] {
+    match (codec, color_range) {
+        (VideoCodec::HevcMain10, ColorRange::Full) => &[
+            kCVPixelFormatType_ARGB2101010LEPacked,
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        ],
+        (VideoCodec::HevcMain10, ColorRange::Video) => &[
+            kCVPixelFormatType_ARGB2101010LEPacked,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        ],
+        (VideoCodec::Hevc444, ColorRange::Full) => &[
+            kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
+            kCVPixelFormatType_ARGB2101010LEPacked,
+            kCVPixelFormatType_444YpCbCr8BiPlanarFullRange,
+            kCVPixelFormatType_32BGRA,
+        ],
+        (VideoCodec::Hevc444, ColorRange::Video) => &[
+            kCVPixelFormatType_ARGB2101010LEPacked,
+            kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
+            kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
+            kCVPixelFormatType_32BGRA,
+        ],
+        (VideoCodec::Hevc422, ColorRange::Full) => &[
             kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
             kCVPixelFormatType_ARGB2101010LEPacked,
             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
         ],
-        (true, ColorRange::Video) => &[
+        (VideoCodec::Hevc422, ColorRange::Video) => &[
             kCVPixelFormatType_ARGB2101010LEPacked,
             kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
         ],
-        (false, ColorRange::Full) => &[
+        (_, ColorRange::Full) => &[
             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
         ],
-        (false, ColorRange::Video) => &[kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange],
+        (_, ColorRange::Video) => &[kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange],
     }
 }
 
 fn is_high_chroma_10bit_format(pixel_format: u32) -> bool {
     pixel_format == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+        || pixel_format == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
         || pixel_format == kCVPixelFormatType_ARGB2101010LEPacked
         || pixel_format == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
 }
@@ -382,7 +409,7 @@ pub struct ScreenCaptureKitSource {
     color_range: ColorRange,
     scale: ResolutionScale,
     // Track the request separately so an accepted fallback format survives live updates.
-    requested_high_chroma_10bit: bool,
+    requested_codec: VideoCodec,
     active_pixel_format: u32,
     geometry: DisplayGeometry,
     active: ActiveStream,
@@ -408,7 +435,7 @@ impl ScreenCaptureKitSource {
             display_id = self.geometry.display_id,
             width = self.geometry.pixel_width,
             height = self.geometry.pixel_height,
-            high_chroma_10bit = self.requested_high_chroma_10bit,
+            codec = ?self.requested_codec,
             color_range = ?self.color_range,
             "capture reconfigure failed; attempting to restore previous ScreenCaptureKit stream"
         );
@@ -417,7 +444,7 @@ impl ScreenCaptureKitSource {
             self.geometry,
             self.fps,
             self.hidpi,
-            self.requested_high_chroma_10bit,
+            self.requested_codec,
             self.color_range,
             self.shows_cursor,
         ) {
@@ -440,19 +467,42 @@ impl ScreenCaptureKitSource {
     }
 
     pub fn start(fps: u32, hidpi: bool, color_range: ColorRange) -> Result<Self, CaptureError> {
+        Self::start_configured(
+            hidpi,
+            color_range,
+            CaptureReconfigure {
+                fps,
+                shows_cursor: true,
+                display_id: None,
+                scale: ResolutionScale::Native100,
+                codec: VideoCodec::H264,
+            },
+        )
+    }
+
+    pub fn start_configured(
+        hidpi: bool,
+        color_range: ColorRange,
+        req: CaptureReconfigure,
+    ) -> Result<Self, CaptureError> {
+        let CaptureReconfigure {
+            fps,
+            shows_cursor,
+            display_id,
+            scale,
+            codec,
+        } = req;
         let wake_guard = DisplayWakeGuard::acquire("Mirror remote desktop streaming session");
         let started_at = Instant::now();
-        let display_id = CGMainDisplayID();
-        let scale = ResolutionScale::Native100;
+        let display_id = display_id.unwrap_or_else(|| CGMainDisplayID());
         let geometry = query_display_geometry(display_id, hidpi, scale);
 
-        let shows_cursor = true;
         let (active, active_pixel_format) = start_sc_stream(
             display_id,
             geometry,
             fps,
             hidpi,
-            false,
+            codec,
             color_range,
             shows_cursor,
         )?;
@@ -463,7 +513,7 @@ impl ScreenCaptureKitSource {
             hidpi,
             color_range,
             scale,
-            requested_high_chroma_10bit: false,
+            requested_codec: codec,
             active_pixel_format,
             geometry,
             active,
@@ -521,7 +571,7 @@ fn start_sc_stream(
     geometry: DisplayGeometry,
     fps: u32,
     hidpi: bool,
-    high_chroma_10bit: bool,
+    codec: VideoCodec,
     color_range: ColorRange,
     shows_cursor: bool,
 ) -> Result<(ActiveStream, u32), CaptureError> {
@@ -574,7 +624,7 @@ fn start_sc_stream(
         )
     };
 
-    let candidates = candidate_pixel_formats(high_chroma_10bit, color_range);
+    let candidates = candidate_pixel_formats(codec, color_range);
     let mut last_error: Option<CaptureError> = None;
 
     for (idx, &pixel_format) in candidates.iter().enumerate() {
@@ -725,7 +775,8 @@ impl CaptureSource for ScreenCaptureKitSource {
         let next_geometry = query_display_geometry(next_display, self.hidpi, req.scale);
         if next_geometry == self.geometry
             && req.scale == self.scale
-            && req.high_chroma_10bit == self.requested_high_chroma_10bit
+            && candidate_pixel_formats(req.codec, self.color_range)
+                == candidate_pixel_formats(self.requested_codec, self.color_range)
         {
             if req.fps != self.fps || req.shows_cursor != self.shows_cursor {
                 let config = stream_configuration(
@@ -775,7 +826,7 @@ impl CaptureSource for ScreenCaptureKitSource {
             width = next_geometry.pixel_width,
             height = next_geometry.pixel_height,
             scale = ?req.scale,
-            high_chroma_10bit = req.high_chroma_10bit,
+            codec = ?req.codec,
             color_range = ?self.color_range,
             "reconfiguring ScreenCaptureKit stream"
         );
@@ -786,7 +837,7 @@ impl CaptureSource for ScreenCaptureKitSource {
             next_geometry,
             req.fps,
             self.hidpi,
-            req.high_chroma_10bit,
+            req.codec,
             self.color_range,
             req.shows_cursor,
         ) {
@@ -803,7 +854,7 @@ impl CaptureSource for ScreenCaptureKitSource {
         self.active_pixel_format = active_pixel_format;
         self.geometry = next_geometry;
         self.scale = req.scale;
-        self.requested_high_chroma_10bit = req.high_chroma_10bit;
+        self.requested_codec = req.codec;
         self.last_sent_buffer = None;
         self.refresh_requested = false;
         self.still_refresh_pending = false;
@@ -1010,8 +1061,30 @@ mod tests {
 
     #[test]
     fn candidate_pixel_formats_match_chroma_depth_and_color_range() {
+        let formats = |codec, range| {
+            candidate_pixel_formats(codec, range)
+                .iter()
+                .map(|&f| fourcc_to_string(f))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            candidate_pixel_formats(true, ColorRange::Full),
+            formats(VideoCodec::HevcMain10, ColorRange::Full),
+            ["l10r", "420f", "420v"]
+        );
+        assert_eq!(
+            formats(VideoCodec::HevcMain10, ColorRange::Video),
+            ["l10r", "420v"]
+        );
+        assert_eq!(
+            formats(VideoCodec::Hevc444, ColorRange::Full),
+            ["xf44", "l10r", "444f", "BGRA"]
+        );
+        assert_eq!(
+            formats(VideoCodec::Hevc444, ColorRange::Video),
+            ["l10r", "x444", "444v", "BGRA"]
+        );
+        assert_eq!(
+            candidate_pixel_formats(VideoCodec::Hevc422, ColorRange::Full),
             &[
                 kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
                 kCVPixelFormatType_ARGB2101010LEPacked,
@@ -1020,7 +1093,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            candidate_pixel_formats(true, ColorRange::Video),
+            candidate_pixel_formats(VideoCodec::Hevc422, ColorRange::Video),
             &[
                 kCVPixelFormatType_ARGB2101010LEPacked,
                 kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
@@ -1028,14 +1101,14 @@ mod tests {
             ]
         );
         assert_eq!(
-            candidate_pixel_formats(false, ColorRange::Full),
+            candidate_pixel_formats(VideoCodec::Hevc420, ColorRange::Full),
             &[
                 kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
                 kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             ]
         );
         assert_eq!(
-            candidate_pixel_formats(false, ColorRange::Video),
+            candidate_pixel_formats(VideoCodec::Hevc420, ColorRange::Video),
             &[kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
         );
     }
