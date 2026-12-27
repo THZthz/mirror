@@ -7,6 +7,8 @@ import {
   CAP_FLAG_HEVC_420,
   CAP_FLAG_HEVC_422,
   encodeClipboardImageReady,
+  encodeClipboardText,
+  encodeInputEvent,
   MessageType,
   STREAM_INFO_HEADER_LEN,
   VIDEO_FRAME_HEADER_LEN,
@@ -28,6 +30,526 @@ function createTestClient(options: Partial<MirrorClientOptions> = {}) {
     ...options,
   });
 }
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+function clipboardSession(clipboard: Partial<Clipboard>, focused = true) {
+  const win = Object.assign(new EventTarget(), {
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+  });
+  vi.stubGlobal("window", win);
+  vi.stubGlobal("document", Object.assign(new EventTarget(), { hasFocus: () => focused }));
+  vi.stubGlobal("navigator", { clipboard });
+  const packets: ArrayBuffer[] = [];
+  const send = vi.fn((packet: ArrayBuffer) => { packets.push(packet); });
+  const socket = { readyState: 1 };
+  vi.stubGlobal("WebSocket", class {
+    static OPEN = 1;
+    get readyState() { return socket.readyState; }
+    send = send;
+    close() {}
+  });
+  const client = createTestClient({
+    wsUrl: "wss://localhost/ws",
+    getModifierMode: () => "win_ctrl_to_cmd",
+  });
+  client.connect();
+  const announce = (text: string) => client["handleBinaryMessage"](encodeClipboardText(text));
+  const announceImage = () => client["handleBinaryMessage"](encodeClipboardImageReady(5n, 123));
+  const paste = () => client["prepareForPaste"]();
+  return { client, win, send, socket, packets, announce, announceImage, paste };
+}
+
+function clipboardItem(type: string, contents: string): ClipboardItem {
+  return {
+    types: [type],
+    presentationStyle: "unspecified",
+    getType: async () => new Blob([contents], { type }),
+  };
+}
+
+describe("MirrorClient clipboard ownership", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it.each(["denied", "unfocused", "unsupported"])("protects the Mac copy after a %s browser write", async (reason) => {
+    let local = "old browser";
+    const writeText = vi.fn().mockRejectedValue(new Error("permission denied"));
+    const { client, packets, announce, paste } = clipboardSession({
+      readText: async () => local,
+      writeText: reason === "unsupported" ? undefined : writeText,
+    }, reason !== "unfocused");
+    expect(await client.syncClipboardFromBrowser()).toBe(true);
+    announce("fresh Mac copy");
+    await Promise.resolve();
+    expect(writeText.mock.calls).toEqual(reason === "denied" ? [["fresh Mac copy"]] : []);
+    expect(client["remoteAuthoritative"]).toBe(true);
+    expect(client["lastConfirmedBrowserText"]).toBe("old browser");
+    expect(await paste()).toBe(true);
+    expect(await client.syncClipboardFromBrowser()).toBe(false);
+    expect(packets).toEqual([encodeClipboardText("old browser")]);
+    local = "new browser";
+    expect(await paste()).toBe(true);
+    expect(client["remoteAuthoritative"]).toBe(false);
+    expect(await client.syncClipboardFromBrowser()).toBe(false);
+    expect(packets).toEqual([encodeClipboardText("old browser"), encodeClipboardText("new browser")]);
+  });
+
+  it("confirms a browser write only on resolution and never echoes the successful write", async () => {
+    const write = deferred<void>();
+    let local = "old";
+    const { client, packets, announce, paste } = clipboardSession({
+      read: async () => [clipboardItem("text/plain", local)],
+      writeText: () => write.promise,
+    });
+    await client.syncClipboardFromBrowser();
+    announce("Mac");
+    expect(client["lastConfirmedBrowserText"]).toBe("old");
+    expect(client["remoteAuthoritative"]).toBe(true);
+    expect(await paste()).toBe(true);
+    local = "Mac";
+    write.resolve();
+    await write.promise;
+    expect(client["lastConfirmedBrowserText"]).toBe("Mac");
+    expect(client["lastSyncedToHostText"]).toBeNull();
+    expect(client["remoteAuthoritative"]).toBe(false);
+    expect(await client.syncClipboardFromBrowser()).toBe(false);
+    local = "old";
+    expect(await client.syncClipboardFromBrowser()).toBe(true);
+    expect(packets).toEqual([encodeClipboardText("old"), encodeClipboardText("old")]);
+  });
+
+  it("treats an unknown browser value as a baseline until a local change is observed", async () => {
+    let local = "pre-existing";
+    const { client, announce, paste, packets } = clipboardSession({ readText: async () => local });
+    announce("Mac");
+    expect(await paste()).toBe(true);
+    expect(client["lastConfirmedBrowserText"]).toBe(local);
+    expect(await paste()).toBe(true);
+    expect(packets).toEqual([]);
+    local = "copied here";
+    expect(await paste()).toBe(true);
+    expect(packets).toEqual([encodeClipboardText("copied here")]);
+  });
+
+  it.each(["denied text", "successful text", "image"])("protects newer Mac %s from a late write", async (newer) => {
+    let local = "A";
+    const finishB = deferred<void>();
+    const writeText = vi.fn(async (text: string) => {
+      if (text === "B") await finishB.promise;
+      if (text === "C" && newer === "denied text") throw new Error("denied");
+      local = text;
+    });
+    const { client, announce, announceImage, paste, packets } = clipboardSession({
+      readText: async () => local, writeText,
+    });
+    expect(await client.syncClipboardFromBrowser()).toBe(true);
+    announce("B");
+    if (newer === "image") announceImage();
+    else announce("C");
+    await Promise.resolve();
+    expect(local).toBe(newer === "successful text" ? "C" : "A");
+
+    finishB.resolve();
+    await writeText.mock.results[0].value;
+    expect(local).toBe("B");
+    expect(client["remoteAuthoritative"]).toBe(true);
+    expect(await paste()).toBe(true);
+    expect(await client.syncClipboardFromBrowser()).toBe(false);
+    expect(packets).toEqual([encodeClipboardText("A")]);
+
+    local = "D";
+    expect(await paste()).toBe(true);
+    expect(packets).toEqual([encodeClipboardText("A"), encodeClipboardText("D")]);
+  });
+
+  it("accepts a successful HUD retry after a permission failure and a late write", async () => {
+    const older = deferred<void>();
+    const writeText = vi.fn()
+      .mockReturnValueOnce(older.promise)
+      .mockRejectedValueOnce(new Error("denied"))
+      .mockResolvedValueOnce(undefined);
+    const { client, announce, paste, packets } = clipboardSession({
+      readText: async () => "second", writeText,
+    });
+    announce("first");
+    announce("second");
+    await Promise.resolve();
+    older.resolve();
+    await older.promise;
+    expect(client["lastConfirmedBrowserText"]).toBe("first");
+    expect(client["remoteAuthoritative"]).toBe(true);
+    expect(await client.copyRemoteClipboardText("second")).toBe(true);
+    expect(client["lastConfirmedBrowserText"]).toBe("second");
+    expect(client["remoteAuthoritative"]).toBe(false);
+    expect(await paste()).toBe(true);
+    expect(writeText.mock.calls).toEqual([["first"], ["second"], ["second"]]);
+    expect(packets).toEqual([]);
+  });
+
+  it("sends unchanged browser text on explicit request after a denied Mac write", async () => {
+    const { client, announce, paste, packets, socket } = clipboardSession({
+      readText: async () => "A",
+      writeText: vi.fn().mockRejectedValue(new Error("denied")),
+    });
+    expect(await client.syncClipboardFromBrowser()).toBe(true);
+    announce("B");
+    await Promise.resolve();
+    expect(await paste()).toBe(true);
+    expect(packets).toEqual([encodeClipboardText("A")]);
+    expect(client["remoteAuthoritative"]).toBe(true);
+
+    socket.readyState = 3;
+    expect(await client.syncClipboardFromBrowser({ force: true })).toBe(false);
+    expect(client["remoteAuthoritative"]).toBe(true);
+    socket.readyState = 1;
+    expect(await client.syncClipboardFromBrowser({ force: true })).toBe(true);
+    expect(client["remoteAuthoritative"]).toBe(false);
+    expect(await client.syncClipboardFromBrowser()).toBe(false);
+    expect(packets).toEqual([encodeClipboardText("A"), encodeClipboardText("A")]);
+  });
+
+  it.each(["text/plain", "image/png"])("honors explicit sends of %s even for a known clipboard value", async (type) => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("fetch", fetchMock);
+    const { client, packets, announceImage } = clipboardSession({
+      read: async () => [clipboardItem(type, "A")],
+    });
+    expect(await client.syncClipboardFromBrowser()).toBe(true);
+    announceImage();
+    expect(await client.syncClipboardFromBrowser()).toBe(false);
+    expect(await client.syncClipboardFromBrowser({ force: true })).toBe(true);
+    expect(await client.syncClipboardFromBrowser({ force: true })).toBe(true);
+    expect(await client.syncClipboardFromBrowser()).toBe(false);
+    if (type === "image/png") expect(fetchMock).toHaveBeenCalledTimes(3);
+    else expect(packets).toEqual(Array(3).fill(encodeClipboardText("A")));
+  });
+
+  it("preserves fresh host images across unchanged browser text and image reads", async () => {
+    let item = clipboardItem("text/plain", "old");
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("fetch", fetchMock);
+    const { client, announceImage, packets, paste } = clipboardSession({ read: async () => [item] });
+    await client.syncClipboardFromBrowser();
+    announceImage();
+    expect(await paste()).toBe(true);
+    expect(client["remoteAuthoritative"]).toBe(true);
+    item = clipboardItem("image/png", "png1");
+    expect(await client.syncClipboardFromBrowser()).toBe(true);
+    expect(client["remoteAuthoritative"]).toBe(false);
+    announceImage();
+    expect(await paste()).toBe(true);
+    expect(client["remoteAuthoritative"]).toBe(true);
+    item = clipboardItem("image/png", "png2");
+    expect(await paste()).toBe(true);
+    expect(await client.syncClipboardFromBrowser()).toBe(false);
+    expect(fetchMock.mock.calls.map(([, init]) => new TextDecoder().decode(init.body))).toEqual(["png1", "png2"]);
+    expect(packets).toEqual([encodeClipboardText("old")]);
+  });
+
+  it("only confirms a remote image after the browser finishes writing it", async () => {
+    const bytes = new TextEncoder().encode("png");
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, arrayBuffer: async () => bytes.buffer })));
+    vi.stubGlobal("ClipboardItem", class {
+      constructor(readonly data: Record<string, Promise<Blob>>) {}
+    });
+    const write = vi.fn()
+      .mockRejectedValueOnce(new Error("denied"))
+      .mockResolvedValueOnce(undefined);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { client, announceImage } = clipboardSession({ write, readText: async () => "old" });
+    await client.syncClipboardFromBrowser();
+    announceImage();
+    expect(await client.copyRemoteClipboardImage("5")).toBe(false);
+    expect(client["lastConfirmedBrowserText"]).toBe("old");
+    expect(client["remoteAuthoritative"]).toBe(true);
+    expect(await client.copyRemoteClipboardImage("5")).toBe(true);
+    expect(client["lastConfirmedBrowserText"]).toBeNull();
+    expect(client["remoteAuthoritative"]).toBe(false);
+    expect(await client.uploadClipboardImage(bytes)).toBe(false);
+  });
+
+  it("enforces a 1 MiB UTF-8 payload including the exact multibyte boundary", async () => {
+    const exact = "🪞".repeat(1024 * 1024 / 4);
+    const { client, packets, paste } = clipboardSession({ readText: async () => exact + "!" });
+    expect(client.sendClipboardText("")).toBe(false);
+    expect(client.sendClipboardText("X".repeat(1024 * 1024 + 1))).toBe(false);
+    expect(await paste()).toBe(false);
+    expect(await client.syncClipboardFromBrowser({ force: true })).toBe(false);
+    expect(client["lastSyncedToHostText"]).toBeNull();
+    expect(packets).toEqual([]);
+    expect(client.sendClipboardText(exact)).toBe(true);
+    expect(client["lastSyncedToHostText"]).toBe(exact);
+    expect(packets.map((packet) => packet.byteLength)).toEqual([1024 * 1024 + 4]);
+  });
+
+  it("retries the same browser value after a closed socket or a throwing send", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { client, packets, socket, send } = clipboardSession({ readText: async () => "retry" });
+    socket.readyState = 3;
+    expect(await client.syncClipboardFromBrowser()).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+    socket.readyState = 1;
+    send.mockImplementationOnce(() => { throw new Error("send failed"); });
+    expect(await client.syncClipboardFromBrowser()).toBe(false);
+    expect(client["lastSyncedToHostText"]).toBeNull();
+    expect(client["lastConfirmedBrowserText"]).toBe("retry");
+    expect(await client.syncClipboardFromBrowser()).toBe(true);
+    expect(await client.syncClipboardFromBrowser()).toBe(false);
+    expect(packets).toEqual([encodeClipboardText("retry")]);
+    expect(client["lastSyncedToHostText"]).toBe("retry");
+  });
+
+  it.each(["connect", "disconnect"])("resets ownership, deduplication and unfinished writes on %s", async (action) => {
+    const write = deferred<void>();
+    const { client, announce, packets } = clipboardSession({
+      readText: async () => "same local", writeText: () => write.promise,
+    });
+    expect(await client.syncClipboardFromBrowser()).toBe(true);
+    announce("previous session");
+    if (action === "connect") client.connect();
+    else client.disconnect();
+    write.resolve();
+    await write.promise;
+    expect(client["remoteAuthoritative"]).toBe(false);
+    expect(client["lastConfirmedBrowserText"]).toBeNull();
+    expect(client["lastSyncedToHostText"]).toBeNull();
+    if (action === "disconnect") client.connect();
+    expect(await client.syncClipboardFromBrowser()).toBe(true);
+    expect(packets).toEqual([encodeClipboardText("same local"), encodeClipboardText("same local")]);
+    client.disconnect();
+  });
+});
+
+describe("MirrorClient clipboard operations", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it.each(["ready", "timeout"])("delivers Ctrl+V then plain W with clipboard status %s", async (status) => {
+    vi.useFakeTimers();
+    const read = deferred<string>();
+    const { client, win, packets } = clipboardSession({ readText: () => read.promise });
+    client["inputCapture"].attach();
+    const key = (type: string, code: string, ctrlKey: boolean) => {
+      const event = Object.assign(new Event(type, { cancelable: true }), { code, key: code, ctrlKey });
+      expect(win.dispatchEvent(event)).toBe(false);
+    };
+    key("keydown", "ControlLeft", true);
+    key("keydown", "KeyV", true);
+    key("keyup", "KeyV", true);
+    key("keyup", "ControlLeft", false);
+    key("keydown", "KeyW", false);
+    key("keyup", "KeyW", false);
+    const packet = (code: string, pressed: boolean) => encodeInputEvent({ type: "key", code, pressed });
+    expect(packets).toEqual([packet("MetaLeft", true)]);
+    const expected = [packet("MetaLeft", true)];
+    if (status === "ready") {
+      read.resolve("new browser copy");
+      await vi.advanceTimersByTimeAsync(0);
+      expected.push(encodeClipboardText("new browser copy"));
+    } else {
+      await vi.advanceTimersByTimeAsync(1499);
+      expect(packets).toEqual(expected);
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expected.push(
+      packet("KeyV", true), packet("KeyV", false), packet("MetaLeft", false),
+      packet("KeyW", true), packet("KeyW", false),
+    );
+    expect(packets).toEqual(expected);
+    if (status === "timeout") {
+      read.resolve("late browser copy");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(packets).toEqual(expected);
+    }
+    client.disconnect();
+  });
+
+  it("aborts and invalidates a delayed readText at 1500 ms and allows the next sync immediately", async () => {
+    vi.useFakeTimers();
+    const read = deferred<string>();
+    const readText = vi.fn().mockReturnValueOnce(read.promise).mockResolvedValue("current");
+    const { client, packets, paste } = clipboardSession({ readText });
+    const pending = paste();
+    const op = client["clipboardSyncOpId"];
+    const signal = client["clipboardSync"]!.signal;
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signal.aborted).toBe(true);
+    expect(client["clipboardSyncOpId"]).toBeGreaterThan(op);
+    expect(await pending).toBe(true);
+    expect(await paste()).toBe(true);
+    read.resolve("stale after timeout");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client["lastConfirmedBrowserText"]).toBe("current");
+    expect(client["lastSyncedToHostText"]).toBe("current");
+    expect(packets).toEqual([encodeClipboardText("current")]);
+  });
+
+  it("invalidates text extracted from a rich clipboard item after the deadline", async () => {
+    vi.useFakeTimers();
+    const contents = deferred<string>();
+    const blob = new Blob(["stale"]);
+    const text = vi.spyOn(blob, "text").mockReturnValue(contents.promise);
+    const item = clipboardItem("text/plain", "stale");
+    item.getType = async () => blob;
+    const { client, paste, packets } = clipboardSession({ read: async () => [item] });
+    const pending = paste();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(text).toHaveBeenCalledTimes(1);
+    expect(await pending).toBe(true);
+    contents.resolve("stale");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client["lastConfirmedBrowserText"]).toBeNull();
+    expect(packets).toEqual([]);
+  });
+
+  it.each(["paste", "sync"])("supersedes an unfinished read with a new %s and disarms the older deadline", async (action) => {
+    vi.useFakeTimers();
+    const first = deferred<string>();
+    const next = deferred<string>();
+    const readText = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(next.promise);
+    const { client, packets, paste } = clipboardSession({ readText });
+    const oldSync = action === "sync" ? paste() : client.syncClipboardFromBrowser();
+    const signal = client["clipboardSync"]!.signal;
+    const op = client["clipboardSyncOpId"];
+    const current = action === "sync" ? client.syncClipboardFromBrowser() : paste();
+    expect(client["clipboardSyncOpId"]).toBeGreaterThan(op);
+    expect(signal.aborted).toBe(true);
+    expect(await oldSync).toBe(false);
+    if (action === "sync") await vi.advanceTimersByTimeAsync(1600);
+    expect(client["clipboardSync"]!.signal.aborted).toBe(false);
+    next.resolve("fresh");
+    expect(await current).toBe(true);
+    first.resolve("stale");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(packets).toEqual([encodeClipboardText("fresh")]);
+    expect(client["lastConfirmedBrowserText"]).toBe("fresh");
+  });
+
+  it("does not start a readText fallback after a superseded rich read rejects", async () => {
+    let reject!: (error: Error) => void;
+    const read = vi.fn()
+      .mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }))
+      .mockResolvedValueOnce([clipboardItem("text/plain", "fresh")]);
+    const readText = vi.fn().mockResolvedValue("stale");
+    const { client, packets } = clipboardSession({ read, readText });
+    const pending = client.syncClipboardFromBrowser();
+    expect(await client.syncClipboardFromBrowser()).toBe(true);
+    reject(new Error("denied"));
+    expect(await pending).toBe(false);
+    expect(readText).not.toHaveBeenCalled();
+    expect(packets).toEqual([encodeClipboardText("fresh")]);
+  });
+
+  it.each(["timeout", "superseded", "disconnect", "release"])("aborts an image POST on %s and ignores late success", async (reason) => {
+    vi.useFakeTimers();
+    const uploaded = deferred<{ ok: boolean }>();
+    const started = deferred<AbortSignal>();
+    const fetchMock = vi.fn((_url: string, init: { signal: AbortSignal }) => {
+      started.resolve(init.signal);
+      return uploaded.promise;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const read = vi.fn()
+      .mockResolvedValueOnce([clipboardItem("image/png", "image")])
+      .mockResolvedValueOnce([clipboardItem("text/plain", "fresh")]);
+    const { client, paste, packets } = clipboardSession({ read });
+    const pending = paste();
+    const signal = await started.promise;
+    expect(signal.aborted).toBe(false);
+    if (reason === "timeout") await vi.advanceTimersByTimeAsync(1500);
+    if (reason === "superseded") expect(await client.syncClipboardFromBrowser()).toBe(true);
+    if (reason === "disconnect") client.disconnect();
+    if (reason === "release") client.releaseAllModifiers();
+    expect(signal.aborted).toBe(true);
+    expect(await pending).toBe(reason === "timeout");
+    uploaded.resolve({ ok: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(client["lastSyncedImageFingerprint"]).toBeNull();
+    expect(client["lastSyncedToHostText"]).toBe(reason === "superseded" ? "fresh" : null);
+    const expected = reason === "superseded" ? [encodeClipboardText("fresh")] : [];
+    if (reason === "release") expected.push(encodeInputEvent({ type: "release_all_modifiers" }));
+    expect(packets).toEqual(expected);
+  });
+
+  it.each(["text/plain", "image/png", "announced text"])("resends %s after an image POST times out", async (type) => {
+    vi.useFakeTimers();
+    const started = deferred<AbortSignal>();
+    const response = deferred<{ ok: boolean }>();
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("fetch", fetchMock);
+    const original = clipboardItem(type === "image/png" ? type : "text/plain", "A");
+    let local = original;
+    const { client, paste, packets, announce } = clipboardSession({
+      read: async () => [local], writeText: async () => {},
+    });
+    if (type === "announced text") {
+      announce("A");
+      await Promise.resolve();
+    } else {
+      expect(await client.syncClipboardFromBrowser()).toBe(true);
+    }
+
+    fetchMock.mockImplementationOnce((_url, init) => {
+      started.resolve(init.signal);
+      return response.promise;
+    });
+    local = clipboardItem("image/png", "B");
+    const pending = paste();
+    const signal = await started.promise;
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(signal.aborted).toBe(true);
+    expect(await pending).toBe(true);
+    response.resolve({ ok: true });
+    await vi.advanceTimersByTimeAsync(0);
+
+    local = original;
+    expect(await client.syncClipboardFromBrowser()).toBe(true);
+    expect(await client.syncClipboardFromBrowser()).toBe(false);
+    const uploads = fetchMock.mock.calls.map(([, init]) => new TextDecoder().decode(init.body));
+    expect(uploads).toEqual(type === "image/png" ? ["A", "B", "A"] : ["B"]);
+    const expectedTexts = type === "text/plain" ? ["A", "A"] : type === "announced text" ? ["A"] : [];
+    expect(packets).toEqual(expectedTexts.map(encodeClipboardText));
+  });
+
+  it("cancels a forced sync if a newer Mac announcement supersedes the read", async () => {
+    const read = deferred<string>();
+    const { client, packets, announce } = clipboardSession({ readText: () => read.promise });
+    const pending = client.syncClipboardFromBrowser({ force: true });
+    announce("newer");
+    expect(await pending).toBe(false);
+    read.resolve("stale");
+    await read.promise;
+    expect(packets).toEqual([]);
+  });
+
+  it("uses a new Mac copy that arrives during a paste instead of an older unfinished browser read", async () => {
+    const read = deferred<string>();
+    const { client, paste, packets, announce } = clipboardSession({ readText: () => read.promise });
+    const pending = paste();
+    announce("fresh remote");
+    expect(await pending).toBe(true);
+    read.resolve("stale");
+    await read.promise;
+    expect(client["lastConfirmedBrowserText"]).toBeNull();
+    expect(client["remoteAuthoritative"]).toBe(true);
+    expect(packets).toEqual([]);
+  });
+});
 
 describe("MirrorClient clipboard image sync", () => {
   afterEach(() => {
@@ -100,7 +622,7 @@ describe("MirrorClient clipboard image sync", () => {
       { types: ["image/png"], getType: async () => new Blob(["png"]) },
     ] } });
     const client = createTestClient();
-    const paste = () => client["syncClipboardFromBrowserWithTimeout"](1500);
+    const paste = () => client["prepareForPaste"]();
     expect(await paste()).toBe(false);
     expect(await paste()).toBe(true);
     expect(await paste()).toBe(true);
@@ -116,9 +638,9 @@ describe("MirrorClient clipboard image sync", () => {
     const read = () => new Promise((resolve) => { finishRead = resolve; });
     vi.stubGlobal("navigator", { clipboard: { read } });
     const client = createTestClient();
-    const paste = client["syncClipboardFromBrowserWithTimeout"](100);
-    await vi.advanceTimersByTimeAsync(100);
-    expect(await paste).toBe(false);
+    const paste = client["prepareForPaste"]();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(await paste).toBe(true);
     const getType = vi.fn(async () => new Blob(["image"]));
     finishRead([{ types: ["image/png"], getType }]);
     await vi.advanceTimersByTimeAsync(0);

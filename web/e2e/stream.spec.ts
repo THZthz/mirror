@@ -290,6 +290,47 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     expect(finalMetrics.openFrames).toBe(0);
   });
 
+  test("keeps Settings keys local and restores remote input after dismissal", async ({ page }) => {
+    await prepareSyntheticViewer(page);
+    await login(page);
+    const ime = page.getByLabel("Remote IME input");
+    const settings = page.getByRole("button", { name: "Settings", exact: true });
+    const dialog = page.getByRole("dialog");
+    await expect(ime).toBeFocused();
+    await ensureHudExpanded(page);
+    const start = (await fetchSyntheticTelemetry(page)).input_events.length;
+
+    // Omit Space up under Meta, then activate the HUD with a native Space keystroke.
+    await ime.dispatchEvent("keydown", { code: "MetaLeft", key: "Meta", metaKey: true });
+    await ime.dispatchEvent("keydown", { code: "Space", key: " ", metaKey: true });
+    await ime.dispatchEvent("keyup", { code: "MetaLeft", key: "Meta" });
+    for (const key of ["Escape", "Enter"]) {
+      await settings.press("Space");
+      await expect(dialog.getByRole("button", { name: "Close settings" })).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(dialog.getByRole("button", { name: /^Low/ })).toBeFocused();
+      if (key === "Enter") await dialog.getByRole("button", { name: "Done" }).focus();
+      await page.keyboard.down(key);
+      await expect(dialog).toBeHidden();
+      await expect(ime).toBeFocused();
+      await page.keyboard.down(key); // Auto-repeat after focus has returned to the stream.
+      await page.keyboard.up(key);
+    }
+    await page.keyboard.press("KeyJ");
+    const mappedMeta = expect.stringMatching(/^(Meta|Control)Left$/);
+    await expect.poll(async () => {
+      const { input_events } = await fetchSyntheticTelemetry(page);
+      return input_events.slice(start).filter((event) => event.type === "key" || event.type === "unicode_text");
+    }).toEqual([
+      { type: "key", code: mappedMeta, pressed: true },
+      { type: "key", code: "Space", pressed: true },
+      { type: "key", code: "Space", pressed: false },
+      { type: "key", code: mappedMeta, pressed: false },
+      { type: "key", code: "KeyJ", pressed: true },
+      { type: "key", code: "KeyJ", pressed: false },
+    ]);
+  });
+
   test("keeps the stream in the newest tab until the user reconnects", async ({
     page,
     context,

@@ -75,6 +75,7 @@ function colorRangeBadgeClass(tone: ColorRangeTone): string {
 }
 
 interface SettingsDialogProps {
+  onCloseAutoFocus: () => void;
   onPresetSelect: (preset: QualityPreset) => void;
   onResolutionScaleSelect: (scale: ResolutionScaleWire) => void;
   onCodecPreferenceSelect: (pref: CodecPreferenceWire) => void;
@@ -88,6 +89,7 @@ interface SettingsDialogProps {
 }
 
 export function SettingsDialog({
+  onCloseAutoFocus,
   onPresetSelect,
   onResolutionScaleSelect,
   onCodecPreferenceSelect,
@@ -160,7 +162,14 @@ export function SettingsDialog({
     <Dialog.Root open={open} onOpenChange={setOpen}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-30 bg-black/55" />
-        <Dialog.Content className="fixed top-1/2 left-1/2 z-40 flex max-h-[86vh] w-[calc(100vw-2rem)] max-w-[540px] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-[28px] border border-[#444746] bg-[#1E1F20] text-[#E3E3E3] shadow-[0_8px_24px_rgba(0,0,0,0.5)] focus:outline-none">
+        <Dialog.Content
+          onEscapeKeyDown={(event) => event.stopPropagation()}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            onCloseAutoFocus();
+          }}
+          className="fixed top-1/2 left-1/2 z-40 flex max-h-[86vh] w-[calc(100vw-2rem)] max-w-[540px] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-[28px] border border-[#444746] bg-[#1E1F20] text-[#E3E3E3] shadow-[0_8px_24px_rgba(0,0,0,0.5)] focus:outline-none"
+        >
           {/* Header */}
           <div className="flex items-start justify-between gap-4 border-b border-[#333537] px-6 pt-5 pb-4">
             <div className="flex items-start gap-3">

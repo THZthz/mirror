@@ -3,6 +3,7 @@ import { MirrorVideoDecoder, type ProbedVideoCapabilities } from "./decoder";
 import { InputCaptureController } from "./input";
 import type { EffectiveModifierMode } from "./keymap";
 import {
+  COMMON_HEADER_LEN,
   decodeServerMessage,
   encodeClientCapabilities,
   encodeClipboardText,
@@ -79,6 +80,7 @@ type ClipboardSyncResult = "sent" | "skipped" | "failed";
 const STATS_INTERVAL_MS = 500;
 const HEARTBEAT_PING_INTERVAL_MS = 5_000;
 const PASTE_SYNC_TIMEOUT_MS = 1500;
+const MAX_CLIPBOARD_TEXT_BYTES = 1024 * 1024;
 const MAX_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
 const CAPABILITY_PROBE_FALLBACK_MS = 500;
 const HEVC422_BACKPRESSURE_WINDOW_MS = 15_000;
@@ -177,8 +179,15 @@ export class MirrorClient {
   private preferredCodec: CodecPreferenceWire;
   private consecutiveDecodeErrors = 0;
   private h264HardwareAcceleration: HardwareAcceleration = "prefer-hardware";
-  private lastSyncedClipboard = "";
-  private lastSyncedImageFingerprint = "";
+  private lastConfirmedBrowserText: string | null = null;
+  private lastConfirmedBrowserImage: string | null = null;
+  private lastSyncedToHostText: string | null = null;
+  private lastSyncedImageFingerprint: string | null = null;
+  private remoteAuthoritative = false;
+  private announcedClipboardText: string | null = null;
+  private clipboardRevision = 0;
+  private clipboardSyncOpId = 0;
+  private clipboardSync: AbortController | null = null;
   private readonly pendingAckSeqs = new Map<number, { seq: number; timestampUs: bigint }>();
 
   constructor(options: MirrorClientOptions) {
@@ -277,9 +286,10 @@ export class MirrorClient {
       isPaused: options.isInputPaused,
       getModifierMode: options.getModifierMode,
       onEvent: (event) => {
+        if (event.type === "release_all_modifiers") this.cancelClipboardSync();
         this.sendBinary(encodeInputEvent(event));
       },
-      onBeforePaste: () => this.syncClipboardFromBrowserWithTimeout(PASTE_SYNC_TIMEOUT_MS),
+      onBeforePaste: () => this.prepareForPaste(),
       onFocusSyncClipboard: () => {
         void this.syncClipboardFromBrowser();
       },
@@ -291,7 +301,7 @@ export class MirrorClient {
   }
 
   connect(): void {
-    this.connection.abort();
+    this.abortConnection();
     this.clearReconnectTimer();
     if (this.ws) {
       this.stopTimers();
@@ -302,8 +312,6 @@ export class MirrorClient {
     }
     this.connection = new AbortController();
     this.viewerId = crypto.randomUUID();
-    this.lastSyncedClipboard = "";
-    this.lastSyncedImageFingerprint = "";
     this.closed = false;
     if (!this.rendererReady) {
       void this.ensureRendererInitialized();
@@ -352,7 +360,7 @@ export class MirrorClient {
     ws.onclose = (event) => {
       if (this.ws !== ws) return;
       this.ws = null;
-      this.connection.abort();
+      this.abortConnection();
       const logFn = this.closed || event.code === 1000 ? console.info : console.warn;
       logFn("[mirror-engine] WebSocket closed", {
         code: event.code,
@@ -495,21 +503,85 @@ export class MirrorClient {
     return false;
   }
 
-  sendClipboardText(text: string): void {
-    if (!text) return;
-    this.lastSyncedClipboard = text;
-    this.lastSyncedImageFingerprint = "";
-    this.sendBinary(encodeClipboardText(text));
+  private abortConnection(): void {
+    this.connection.abort();
+    this.cancelClipboardSync();
+    this.clipboardRevision++;
+    this.lastConfirmedBrowserText = null;
+    this.lastConfirmedBrowserImage = null;
+    this.invalidateHostClipboardCache();
+    this.remoteAuthoritative = false;
+  }
+
+  private invalidateHostClipboardCache(): void {
+    this.lastSyncedToHostText = null;
+    this.lastSyncedImageFingerprint = null;
+    this.announcedClipboardText = null;
+  }
+
+  private announceRemoteClipboard(text: string | null): void {
+    this.cancelClipboardSync("use-host");
+    this.clipboardRevision++;
+    this.invalidateHostClipboardCache();
+    this.announcedClipboardText = text;
+    this.remoteAuthoritative = true;
+  }
+
+  private observeBrowserClipboard(text: string | null, image: string | null): void {
+    // With no browser baseline, the first read cannot prove the user copied locally
+    // after the remote announcement. Remember it for comparison with the next read.
+    const known = this.lastConfirmedBrowserText !== null || this.lastConfirmedBrowserImage !== null;
+    const changed = text !== this.lastConfirmedBrowserText || image !== this.lastConfirmedBrowserImage;
+    this.lastConfirmedBrowserText = text;
+    this.lastConfirmedBrowserImage = image;
+    if (known && changed) {
+      this.clipboardRevision++;
+      this.remoteAuthoritative = false;
+    }
+  }
+
+  private recordHostSend(text: string | null, imageFingerprint: string | null = null): void {
+    this.clipboardRevision++;
+    this.announcedClipboardText = null;
+    this.remoteAuthoritative = false;
+    this.lastSyncedToHostText = text;
+    this.lastSyncedImageFingerprint = imageFingerprint;
+  }
+
+  sendClipboardText(text: string): boolean {
+    if (!text || text.length > MAX_CLIPBOARD_TEXT_BYTES) return false;
+    const packet = encodeClipboardText(text);
+    if (packet.byteLength - COMMON_HEADER_LEN > MAX_CLIPBOARD_TEXT_BYTES) return false;
+    if (!this.sendBinary(packet)) return false;
+    this.recordHostSend(text);
+    return true;
+  }
+
+  private syncBrowserText(text: string, signal: AbortSignal, force: boolean): ClipboardSyncResult {
+    if (signal.aborted) return "failed";
+    this.observeBrowserClipboard(text, null);
+    if (!text) return "skipped";
+    if (
+      !force &&
+      (this.remoteAuthoritative || text === this.lastSyncedToHostText || text === this.announcedClipboardText)
+    ) {
+      return "skipped";
+    }
+    return this.sendClipboardText(text) ? "sent" : "failed";
   }
 
   async uploadClipboardImage(pngBytes: Uint8Array, fingerprint?: string): Promise<boolean> {
-    return (await this.syncImage(pngBytes, fingerprint)) === "sent";
+    const result = await this.runClipboardSync((signal) =>
+      this.syncImage(pngBytes, signal, fingerprint),
+    );
+    return result === "sent";
   }
 
   private async syncImage(
     pngBytes: Uint8Array,
+    signal: AbortSignal,
     fingerprint?: string,
-    signal = this.connection.signal,
+    force = false,
   ): Promise<ClipboardSyncResult> {
     const endpoint = this.viewerId
       ? `/api/clipboard/image?viewer=${this.viewerId}`
@@ -525,7 +597,9 @@ export class MirrorClient {
     }
     const fp = fingerprint ?? (await fingerprintBytes(pngBytes));
     if (signal.aborted) return "failed";
-    if (fp === this.lastSyncedImageFingerprint) return "skipped";
+    if (!force && fp === this.lastSyncedImageFingerprint) return "skipped";
+    // Once dispatched, the host may commit the image even if we abort before the response.
+    this.invalidateHostClipboardCache();
     try {
       const resp = await fetch(endpoint, {
         signal,
@@ -539,8 +613,7 @@ export class MirrorClient {
         console.warn(`[mirror-engine] clipboard image upload failed with HTTP ${resp.status}`);
         return "failed";
       }
-      this.lastSyncedImageFingerprint = fp;
-      this.lastSyncedClipboard = "";
+      this.recordHostSend(null, fp);
       return "sent";
     } catch (err) {
       if (!signal.aborted) console.warn("[mirror-engine] clipboard image upload failed", err);
@@ -548,8 +621,49 @@ export class MirrorClient {
     }
   }
 
+  private confirmBrowserWrite(
+    signal: AbortSignal,
+    revision: number,
+    text: string | null,
+    image: string | null,
+  ): boolean {
+    if (signal.aborted) return false;
+    // A late write still changed the browser. Remember that value so it cannot
+    // look like a local copy, even if the newer write also succeeded.
+    this.lastConfirmedBrowserText = text;
+    this.lastConfirmedBrowserImage = image;
+    if (revision !== this.clipboardRevision) {
+      this.remoteAuthoritative = true;
+      return false;
+    }
+    this.cancelClipboardSync("use-host");
+    if (image) this.lastSyncedImageFingerprint = image;
+    this.remoteAuthoritative = false;
+    return true;
+  }
+
+  async copyRemoteClipboardText(text: string): Promise<boolean> {
+    const { signal } = this.connection;
+    const revision = this.clipboardRevision;
+    if (
+      signal.aborted ||
+      typeof navigator === "undefined" ||
+      !navigator.clipboard?.writeText
+    ) {
+      return false;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      return this.confirmBrowserWrite(signal, revision, text, null);
+    } catch {
+      // An explicit copy from the HUD can retry with a user gesture.
+      return false;
+    }
+  }
+
   async copyRemoteClipboardImage(imageId: string): Promise<boolean> {
     const { signal } = this.connection;
+    const revision = this.clipboardRevision;
     if (signal.aborted) return false;
     if (
       typeof navigator === "undefined" ||
@@ -560,6 +674,7 @@ export class MirrorClient {
       return false;
     }
     try {
+      let fingerprint = "";
       const imagePromise = fetch(
         `/api/clipboard/image?id=${encodeURIComponent(imageId)}`,
         { signal, credentials: "same-origin", cache: "no-store" },
@@ -568,25 +683,73 @@ export class MirrorClient {
           throw new Error(`HTTP ${resp.status}`);
         }
         const buf = await resp.arrayBuffer();
-        const fp = await fingerprintBytes(new Uint8Array(buf));
+        fingerprint = await fingerprintBytes(new Uint8Array(buf));
         signal.throwIfAborted();
-        this.lastSyncedImageFingerprint = fp;
-        this.lastSyncedClipboard = "";
         return new Blob([buf], { type: "image/png" });
       });
-      await navigator.clipboard.write([new ClipboardItem({ "image/png": imagePromise })]);
-      return true;
+      const item = new ClipboardItem({ "image/png": imagePromise });
+      await Promise.all([navigator.clipboard.write([item]), imagePromise]);
+      return this.confirmBrowserWrite(signal, revision, null, fingerprint);
     } catch (err) {
       if (!signal.aborted) console.warn("[mirror-engine] failed to copy remote clipboard image", err);
       return false;
     }
   }
 
-  async syncClipboardFromBrowser(): Promise<boolean> {
-    return (await this.syncBrowserClipboard()) === "sent";
+  private cancelClipboardSync(reason?: "use-host"): void {
+    this.clipboardSyncOpId++;
+    this.clipboardSync?.abort(reason);
+    this.clipboardSync = null;
   }
 
-  private async syncBrowserClipboard(signal = this.connection.signal): Promise<ClipboardSyncResult> {
+  private async runClipboardSync(
+    sync: (signal: AbortSignal) => Promise<ClipboardSyncResult>,
+    timeoutMs?: number,
+  ): Promise<ClipboardSyncResult> {
+    if (this.connection.signal.aborted) return "failed";
+    this.cancelClipboardSync();
+    const opId = this.clipboardSyncOpId;
+    const controller = new AbortController();
+    this.clipboardSync = controller;
+    const { signal } = controller;
+    // Clipboard reads cannot be aborted by the browser. Settle the caller immediately
+    // and check the same signal before every send or update after an await.
+    const cancelled = new Promise<ClipboardSyncResult>((resolve) => {
+      signal.addEventListener("abort", () => resolve("failed"), { once: true });
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        // At the deadline, use the current Mac clipboard and unblock the input queue.
+        if (opId === this.clipboardSyncOpId) this.cancelClipboardSync("use-host");
+      }, timeoutMs);
+    }
+    try {
+      const result = await Promise.race([sync(signal), cancelled]);
+      if (opId !== this.clipboardSyncOpId) {
+        return signal.reason === "use-host" ? "skipped" : "failed";
+      }
+      return result;
+    } finally {
+      clearTimeout(timer);
+      if (opId === this.clipboardSyncOpId) this.clipboardSync = null;
+    }
+  }
+
+  async syncClipboardFromBrowser({ force = false }: { force?: boolean } = {}): Promise<boolean> {
+    const result = await this.runClipboardSync((signal) => this.syncBrowserClipboard(signal, force));
+    return result === "sent";
+  }
+
+  private async prepareForPaste(): Promise<boolean> {
+    const result = await this.runClipboardSync(
+      (signal) => this.syncBrowserClipboard(signal),
+      PASTE_SYNC_TIMEOUT_MS,
+    );
+    return result !== "failed";
+  }
+
+  private async syncBrowserClipboard(signal: AbortSignal, force = false): Promise<ClipboardSyncResult> {
     if (signal.aborted) return "failed";
     if (typeof navigator === "undefined" || !navigator.clipboard) {
       return "skipped";
@@ -608,17 +771,18 @@ export class MirrorClient {
             }
             const bytes = new Uint8Array(await pngBlob.arrayBuffer());
             if (signal.aborted) return "failed";
-            return this.syncImage(bytes, undefined, signal);
+            const fingerprint = await fingerprintBytes(bytes);
+            if (signal.aborted) return "failed";
+            this.observeBrowserClipboard(null, fingerprint);
+            if (!force && this.remoteAuthoritative) return "skipped";
+            return this.syncImage(bytes, signal, fingerprint, force);
           }
         }
         for (const item of items) {
           if (item.types.includes("text/plain")) {
-            const text = await (await item.getType("text/plain")).text();
-            if (!signal.aborted && text && text !== this.lastSyncedClipboard) {
-              this.sendClipboardText(text);
-              return "sent";
-            }
-            return "skipped";
+            const blob = await item.getType("text/plain");
+            if (signal.aborted) return "failed";
+            return this.syncBrowserText(await blob.text(), signal, force);
           }
         }
         return "skipped";
@@ -630,11 +794,7 @@ export class MirrorClient {
     if (signal.aborted) return "failed";
     if (!navigator.clipboard.readText) return "skipped";
     try {
-      const text = await navigator.clipboard.readText();
-      if (!signal.aborted && text && text !== this.lastSyncedClipboard) {
-        this.sendClipboardText(text);
-        return "sent";
-      }
+      return this.syncBrowserText(await navigator.clipboard.readText(), signal, force);
     } catch {
       // Clipboard read permission may not be granted yet.
     }
@@ -670,7 +830,7 @@ export class MirrorClient {
   disconnect(): void {
     if (this.closed) return;
     this.closed = true;
-    this.connection.abort();
+    this.abortConnection();
     this.clearReconnectTimer();
     this.clearResizeKeyframeTimer();
     this.reconnectAttempt = 0;
@@ -981,26 +1141,6 @@ export class MirrorClient {
     );
   }
 
-  private async syncClipboardFromBrowserWithTimeout(timeoutMs: number): Promise<boolean> {
-    const timeout = new AbortController();
-    const signal = AbortSignal.any([this.connection.signal, timeout.signal]);
-    let timer: number | undefined;
-    try {
-      const result = await Promise.race([
-        this.syncBrowserClipboard(signal),
-        new Promise<ClipboardSyncResult>((resolve) => {
-          timer = window.setTimeout(() => {
-            timeout.abort();
-            resolve("failed");
-          }, timeoutMs);
-        }),
-      ]);
-      return !signal.aborted && result !== "failed";
-    } finally {
-      window.clearTimeout(timer);
-    }
-  }
-
   private handleBinaryMessage(buffer: ArrayBuffer): void {
     this.rxBytesInWindow += buffer.byteLength;
     this.totalRxBytes += buffer.byteLength;
@@ -1057,20 +1197,16 @@ export class MirrorClient {
       }
 
       case "clipboard_text": {
-        this.lastSyncedClipboard = msg.text;
-        this.lastSyncedImageFingerprint = "";
+        this.announceRemoteClipboard(msg.text);
         this.options.onRemoteClipboard?.(msg.text);
-        if (document.hasFocus() && navigator.clipboard?.writeText) {
-          void navigator.clipboard.writeText(msg.text).catch(() => {
-            // Browser may require a user gesture; HUD provides 1-click copy fallback.
-          });
+        if (typeof document !== "undefined" && document.hasFocus?.()) {
+          void this.copyRemoteClipboardText(msg.text);
         }
         break;
       }
 
       case "clipboard_image_ready": {
-        this.lastSyncedClipboard = "";
-        this.lastSyncedImageFingerprint = "";
+        this.announceRemoteClipboard(null);
         this.options.onRemoteClipboardImage?.({
           imageId: msg.imageId.toString(),
           byteLen: msg.byteLen,
@@ -1193,12 +1329,17 @@ export class MirrorClient {
     this.sendCapabilities();
   }
 
-  private sendBinary(buf: ArrayBuffer): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+  private sendBinary(buf: ArrayBuffer): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    try {
       this.ws.send(buf);
-      this.txBytesInWindow += buf.byteLength;
-      this.totalTxBytes += buf.byteLength;
+    } catch (err) {
+      console.warn("[mirror-engine] WebSocket send failed", err);
+      return false;
     }
+    this.txBytesInWindow += buf.byteLength;
+    this.totalTxBytes += buf.byteLength;
+    return true;
   }
 
   private startTimers(): void {

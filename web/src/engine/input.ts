@@ -27,6 +27,36 @@ function isDirectUnicodeKey(key: string): boolean {
   return chars.length > 0 && chars.every((c) => (c.codePointAt(0) ?? 0) > 0x7f);
 }
 
+// Indexed by PointerEvent.button. The buttons mask puts right before middle.
+const BUTTON_MASKS = [1, 4, 2, 8, 16, 32];
+
+const META_CODES = ["MetaLeft", "MetaRight", "OSLeft", "OSRight"];
+const MODIFIERS = [
+  { flag: "ctrlKey", codes: ["ControlLeft", "ControlRight"] },
+  { flag: "altKey", codes: ["AltLeft", "AltRight"] },
+  { flag: "metaKey", codes: META_CODES },
+  { flag: "shiftKey", codes: ["ShiftLeft", "ShiftRight"] },
+] as const;
+
+function modifierGroup(code: string) {
+  return MODIFIERS.find(({ codes }) => codes.some((candidate) => code === candidate));
+}
+
+function consume(e: KeyboardEvent): void {
+  e.preventDefault();
+  e.stopImmediatePropagation();
+}
+
+interface HeldKey {
+  physical: string;
+  mapped: string;
+  inferred: boolean;
+}
+
+type InputOperation =
+  | Exclude<ClientInputEvent, { type: "key" | "release_all_modifiers" }>
+  | { type: "key"; key: HeldKey; action: "press" | "repeat" | "release" | "paste" | "recover" };
+
 export interface NormalizedPoint {
   x: number;
   y: number;
@@ -69,19 +99,16 @@ export class InputCaptureController {
   private readonly getModifierMode: () => EffectiveModifierMode;
   private readonly onBeforePaste?: () => Promise<boolean | void>;
   private readonly onFocusSyncClipboard?: () => void;
-  private readonly activeRemappedKeys = new Map<string, string>();
-  private readonly pendingPasteKeys = new Map<
-    string,
-    {
-      mapped: string;
-      token: number;
-      releaseQueued: boolean;
-      queuedModifierKeyUps: Array<{ rawCode: string; mapped: string }>;
-    }
-  >();
-  private nextPasteToken = 1;
+  // Physical state advances at capture time, even while delivery is waiting for a paste.
+  private readonly activeKeys = new Map<string, HeldKey>();
+  private readonly transmittedKeys = new Set<string>();
+  private readonly commandChordKeys = new Set<HeldKey>();
   private readonly suppressedKeyUps = new Set<string>();
+  private readonly activePointers = new Map<number, { buttons: number; point: NormalizedPoint }>();
+  private readonly queue: InputOperation[] = [];
+  private queueGeneration = 0;
   private composing = false;
+  private trailingCommit: { text: string } | null = null;
   private attached = false;
 
   constructor(options: InputCaptureOptions) {
@@ -98,14 +125,10 @@ export class InputCaptureController {
     if (this.attached) return;
     this.attached = true;
 
-    this.canvas.addEventListener("pointermove", this.handlePointerMove);
-    this.canvas.addEventListener("pointerdown", this.handlePointerDown);
-    this.canvas.addEventListener("pointerup", this.handlePointerUp);
-    this.canvas.addEventListener("wheel", this.handleWheel, { passive: false });
-    this.canvas.addEventListener("contextmenu", this.handleContextMenu);
+    this.attachCanvas();
     this.imeInput?.addEventListener("input", this.handleImeInput);
-    window.addEventListener("keydown", this.handleKeyDown);
-    window.addEventListener("keyup", this.handleKeyUp);
+    window.addEventListener("keydown", this.handleKeyDown, true);
+    window.addEventListener("keyup", this.handleKeyUp, true);
     window.addEventListener("compositionstart", this.handleCompositionStart);
     window.addEventListener("compositionend", this.handleCompositionEnd);
     window.addEventListener("blur", this.handleBlur);
@@ -119,14 +142,10 @@ export class InputCaptureController {
     this.attached = false;
 
     this.releaseAll();
-    this.canvas.removeEventListener("pointermove", this.handlePointerMove);
-    this.canvas.removeEventListener("pointerdown", this.handlePointerDown);
-    this.canvas.removeEventListener("pointerup", this.handlePointerUp);
-    this.canvas.removeEventListener("wheel", this.handleWheel);
-    this.canvas.removeEventListener("contextmenu", this.handleContextMenu);
+    this.detachCanvas();
     this.imeInput?.removeEventListener("input", this.handleImeInput);
-    window.removeEventListener("keydown", this.handleKeyDown);
-    window.removeEventListener("keyup", this.handleKeyUp);
+    window.removeEventListener("keydown", this.handleKeyDown, true);
+    window.removeEventListener("keyup", this.handleKeyUp, true);
     window.removeEventListener("compositionstart", this.handleCompositionStart);
     window.removeEventListener("compositionend", this.handleCompositionEnd);
     window.removeEventListener("blur", this.handleBlur);
@@ -134,43 +153,65 @@ export class InputCaptureController {
     document.removeEventListener("visibilitychange", this.handleVisibilityChange);
   }
 
+  private attachCanvas(): void {
+    this.canvas.addEventListener("pointermove", this.handlePointerMove);
+    this.canvas.addEventListener("pointerdown", this.handlePointerDown);
+    this.canvas.addEventListener("pointerup", this.handlePointerUp);
+    this.canvas.addEventListener("pointercancel", this.handlePointerCancel);
+    this.canvas.addEventListener("lostpointercapture", this.handlePointerCancel);
+    this.canvas.addEventListener("wheel", this.handleWheel, { passive: false });
+    this.canvas.addEventListener("contextmenu", this.handleContextMenu);
+  }
+
+  private detachCanvas(): void {
+    this.canvas.removeEventListener("pointermove", this.handlePointerMove);
+    this.canvas.removeEventListener("pointerdown", this.handlePointerDown);
+    this.canvas.removeEventListener("pointerup", this.handlePointerUp);
+    this.canvas.removeEventListener("pointercancel", this.handlePointerCancel);
+    this.canvas.removeEventListener("lostpointercapture", this.handlePointerCancel);
+    this.canvas.removeEventListener("wheel", this.handleWheel);
+    this.canvas.removeEventListener("contextmenu", this.handleContextMenu);
+  }
+
   rebindCanvas(nextCanvas: HTMLCanvasElement): void {
-    if (nextCanvas === this.canvas) {
-      return;
-    }
+    if (nextCanvas === this.canvas) return;
     if (this.attached) {
-      this.canvas.removeEventListener("pointermove", this.handlePointerMove);
-      this.canvas.removeEventListener("pointerdown", this.handlePointerDown);
-      this.canvas.removeEventListener("pointerup", this.handlePointerUp);
-      this.canvas.removeEventListener("wheel", this.handleWheel);
-      this.canvas.removeEventListener("contextmenu", this.handleContextMenu);
+      for (const id of this.activePointers.keys()) this.releasePointer(id);
+      this.detachCanvas();
     }
     this.canvas = nextCanvas;
     if (this.attached) {
-      this.canvas.addEventListener("pointermove", this.handlePointerMove);
-      this.canvas.addEventListener("pointerdown", this.handlePointerDown);
-      this.canvas.addEventListener("pointerup", this.handlePointerUp);
-      this.canvas.addEventListener("wheel", this.handleWheel, { passive: false });
-      this.canvas.addEventListener("contextmenu", this.handleContextMenu);
+      this.attachCanvas();
       this.focusInputTarget();
     }
   }
 
   releaseAll(): void {
-    this.activeRemappedKeys.clear();
+    this.queueGeneration++;
+    this.queue.length = 0;
+    this.activeKeys.clear();
+    this.transmittedKeys.clear();
+    this.commandChordKeys.clear();
     this.suppressedKeyUps.clear();
-    if (this.pendingPasteKeys.size > 0) {
-      console.debug("[mirror-input] clearing pending paste keys on modifier release");
-      this.pendingPasteKeys.clear();
-    }
+    this.activePointers.clear();
     this.composing = false;
+    this.trailingCommit = null;
     if (this.imeInput) {
       this.imeInput.value = "";
     }
     this.onEvent({ type: "release_all_modifiers" });
   }
 
+  private paused(): boolean {
+    if (!this.isPaused()) return false;
+    if (this.queue.length || this.activeKeys.size || this.activePointers.size || this.composing) {
+      this.releaseAll();
+    }
+    return true;
+  }
+
   focusInputTarget(): void {
+    if (!this.attached || this.paused()) return;
     if (this.imeInput) {
       this.imeInput.focus({ preventScroll: true });
     } else {
@@ -198,23 +239,135 @@ export class InputCaptureController {
     return normalizeClientPoint(e.clientX, e.clientY, this.canvas.getBoundingClientRect());
   }
 
-  private isRemoteCommandHeld(): boolean {
-    for (const mapped of this.activeRemappedKeys.values()) {
-      if (isRemoteCommandCode(mapped)) {
-        return true;
+  private enqueue(op: InputOperation): void {
+    if (this.queue.length) {
+      this.queue.push(op);
+    } else if (op.type === "key" && op.action === "paste") {
+      this.queue.push(op);
+      void this.drainQueue(this.queueGeneration);
+    } else {
+      this.transmit(op);
+    }
+  }
+
+  private async drainQueue(generation: number): Promise<void> {
+    // Keep the barrier in the queue while awaiting it. New events append to this same FIFO.
+    for (const op of this.queue) {
+      if (op.type === "key" && op.action === "paste") {
+        let ready: boolean | void;
+        try {
+          ready = await this.onBeforePaste!();
+        } catch {
+          ready = false;
+        }
+        if (generation !== this.queueGeneration || !this.attached || this.paused()) return;
+        if (ready === false) continue;
       }
+      this.transmit(op);
+    }
+    this.queue.length = 0;
+  }
+
+  private transmit(op: InputOperation): void {
+    if (op.type !== "key") {
+      this.onEvent(op);
+      return;
+    }
+    const { physical, mapped } = op.key;
+    if (op.action === "recover") {
+      // A real release may already be queued behind Command. Only recover a press
+      // that is still physically outstanding when we reach the end of the chord.
+      if (this.activeKeys.get(physical) !== op.key) return;
+      this.activeKeys.delete(physical);
+      this.suppressedKeyUps.add(physical);
+    }
+    const pressed = op.action !== "release" && op.action !== "recover";
+    // A rejected paste owns its physical press but has no remote repeats or release.
+    if (!pressed) {
+      if (!this.transmittedKeys.delete(physical)) return;
+    } else {
+      if (op.action === "repeat" && !this.transmittedKeys.has(physical)) return;
+      this.transmittedKeys.add(physical);
+    }
+    this.onEvent({ type: "key", code: mapped, pressed });
+  }
+
+  private isRemoteCommandHeld(): boolean {
+    for (const key of this.activeKeys.values()) {
+      if (isRemoteCommandCode(key.mapped)) return true;
     }
     return false;
   }
 
+  private isCommandChordHeld(): boolean {
+    // Browsers can omit keyups under physical Meta even when it maps to another key.
+    return this.isRemoteCommandHeld() || META_CODES.some((code) => this.activeKeys.has(code));
+  }
+
+  private pressKey(physical: string, inferred = false): void {
+    const mapped = remapKeyboardCode(physical, this.getModifierMode());
+    const key = { physical, mapped, inferred };
+    this.suppressedKeyUps.delete(physical);
+    this.activeKeys.set(physical, key);
+    if (!modifierGroup(physical) && this.isCommandChordHeld()) {
+      this.commandChordKeys.add(key);
+    }
+    const paste = mapped === "KeyV" && this.isRemoteCommandHeld() && this.onBeforePaste;
+    this.enqueue({ type: "key", key, action: paste ? "paste" : "press" });
+  }
+
+  private releaseKey(physical: string, synthetic = false): void {
+    const key = this.activeKeys.get(physical);
+    if (!key) return;
+    this.activeKeys.delete(physical);
+    this.commandChordKeys.delete(key);
+    if (synthetic) this.suppressedKeyUps.add(physical);
+    if (this.commandChordKeys.size && !this.isCommandChordHeld()) {
+      for (const ordinary of this.commandChordKeys) {
+        this.enqueue({ type: "key", key: ordinary, action: "recover" });
+      }
+      this.commandChordKeys.clear();
+    }
+    this.enqueue({ type: "key", key, action: "release" });
+  }
+
+  private reconcileModifiers(
+    e: KeyboardEvent | MouseEvent,
+    options: { altGraph?: boolean; inferCtrl?: boolean } = {},
+  ): void {
+    const { altGraph = e.getModifierState?.("AltGraph"), inferCtrl = true } = options;
+    // AltGr can start with a separate synthetic Ctrl down on Windows. Undo it as soon
+    // as the browser identifies AltGraph, and never infer Cmd or Option from its flags.
+    for (const { flag, codes } of MODIFIERS) {
+      if (e[flag] === false || (altGraph && (flag === "ctrlKey" || flag === "altKey"))) {
+        for (const code of codes) this.releaseKey(code, true);
+      }
+    }
+    for (const { flag, codes } of MODIFIERS) {
+      if (!inferCtrl && flag === "ctrlKey") continue;
+      if (altGraph && (flag === "ctrlKey" || flag === "altKey")) continue;
+      if (e[flag] && !codes.some((code) => this.activeKeys.has(code))) {
+        this.pressKey(codes[0], true);
+      }
+    }
+  }
+
   private handlePointerMove = (e: PointerEvent): void => {
-    if (this.isPaused()) return;
-    const pt = this.getPoint(e);
-    this.onEvent({ type: "mouse_move", x: pt.x, y: pt.y });
+    if (this.paused()) return;
+    const point = this.getPoint(e);
+    const pointer = this.activePointers.get(e.pointerId);
+    if (pointer) {
+      pointer.point = point;
+      if (e.buttons !== undefined && e.buttons !== pointer.buttons) {
+        this.reconcileModifiers(e);
+        this.setPointerButtons(e.pointerId, e.buttons, point);
+      }
+    }
+    this.enqueue({ type: "mouse_move", ...point });
   };
 
   private handlePointerDown = (e: PointerEvent): void => {
-    if (this.isPaused()) return;
+    if (this.paused()) return;
     e.preventDefault();
     this.positionImeInput(e.clientX, e.clientY);
     this.focusInputTarget();
@@ -223,47 +376,74 @@ export class InputCaptureController {
     } catch {
       // Ignore synthetic events without active pointer IDs.
     }
-    const pt = this.getPoint(e);
-    this.onEvent({
-      type: "mouse_button",
-      button: e.button,
-      pressed: true,
-      x: pt.x,
-      y: pt.y,
-    });
+    this.reconcileModifiers(e);
+    this.setPointerButtons(e.pointerId, e.buttons || BUTTON_MASKS[e.button], this.getPoint(e));
   };
 
+  private setPointerButtons(pointerId: number, buttons: number, point: NormalizedPoint): void {
+    const previous = this.activePointers.get(pointerId)?.buttons ?? 0;
+    const changed = previous ^ buttons;
+    if (buttons) this.activePointers.set(pointerId, { buttons, point });
+    else this.activePointers.delete(pointerId);
+    for (const [button, mask] of BUTTON_MASKS.entries()) {
+      if (changed & mask) {
+        this.enqueue({ type: "mouse_button", button, pressed: !!(buttons & mask), ...point });
+      }
+    }
+  }
+
+  private releasePointer(pointerId: number, point?: NormalizedPoint): void {
+    const held = this.activePointers.get(pointerId);
+    if (held) this.setPointerButtons(pointerId, 0, point ?? held.point);
+  }
+
   private handlePointerUp = (e: PointerEvent): void => {
-    if (this.isPaused()) return;
+    if (this.paused() || !this.activePointers.has(e.pointerId)) return;
     e.preventDefault();
-    const pt = this.getPoint(e);
-    this.onEvent({
-      type: "mouse_button",
-      button: e.button,
-      pressed: false,
-      x: pt.x,
-      y: pt.y,
-    });
+    this.reconcileModifiers(e);
+    this.releasePointer(e.pointerId, this.getPoint(e));
+  };
+
+  private handlePointerCancel = (e: PointerEvent): void => {
+    if (!this.paused()) this.releasePointer(e.pointerId);
   };
 
   private handleWheel = (e: WheelEvent): void => {
-    if (this.isPaused()) return;
+    if (this.paused()) return;
     e.preventDefault();
+    // A trackpad pinch reports ctrlKey without a physical Ctrl press or release.
+    this.reconcileModifiers(e, { inferCtrl: false });
     const factor = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 120 : 1;
-    this.onEvent({
-      type: "mouse_wheel",
-      dx: e.deltaX * factor,
-      dy: e.deltaY * factor,
-    });
+    this.enqueue({ type: "mouse_wheel", dx: e.deltaX * factor, dy: e.deltaY * factor });
   };
 
   private handleContextMenu = (e: MouseEvent): void => {
     e.preventDefault();
   };
 
+  private isLocalTarget(target: EventTarget | null): boolean {
+    if (
+      !target ||
+      target === this.canvas ||
+      target === this.imeInput ||
+      target === document.body ||
+      target === document.documentElement
+    ) return false;
+    const element = target as HTMLElement;
+    return (
+      element.isContentEditable ||
+      element.tabIndex >= 0 ||
+      /^(BUTTON|INPUT|TEXTAREA|SELECT|OPTION|A|SUMMARY)$/i.test(element.tagName) ||
+      !!element.closest?.("button, input, textarea, select, a[href], [contenteditable], [tabindex], [role]")
+    );
+  }
+
   private handleKeyDown = (e: KeyboardEvent): void => {
-    if (this.isPaused()) return;
-    // Keep local IME toggle keys and active OS IME composition on the client.
+    if (this.paused()) return;
+    if (e.defaultPrevented || this.isLocalTarget(e.target)) {
+      if (!e.repeat) this.suppressedKeyUps.delete(e.code);
+      return;
+    }
     if (
       LOCAL_IME_SWITCH_CODES.has(e.code) ||
       this.composing ||
@@ -271,162 +451,108 @@ export class InputCaptureController {
       e.key === "Process" ||
       e.key === "Dead" ||
       e.keyCode === 229
-    ) {
-      return;
-    }
+    ) return;
 
-    // Forward direct non-ASCII characters (such as CJK punctuation emitted without composition)
-    // as Unicode text so the host ASCII layout does not convert them into Latin keys.
-    if (
-      !e.ctrlKey &&
-      !e.altKey &&
-      !e.metaKey &&
-      !this.isRemoteCommandHeld() &&
-      isDirectUnicodeKey(e.key)
-    ) {
-      e.preventDefault();
+    consume(e);
+    const held = this.activeKeys.get(e.code);
+    // Once focus returns to the hidden textarea, a repeat from a local control
+    // would otherwise insert text (for example Enter after closing Settings).
+    if (e.repeat && !held && !this.suppressedKeyUps.has(e.code)) return;
+    this.trailingCommit = null;
+    this.suppressedKeyUps.delete(e.code);
+
+    const modifier = modifierGroup(e.code);
+    const altGraph = e.key === "AltGraph" || !!e.getModifierState?.("AltGraph");
+    const altGraphModifier = altGraph && (modifier?.flag === "ctrlKey" || modifier?.flag === "altKey");
+    if (!modifier || altGraphModifier) this.reconcileModifiers(e, { altGraph });
+    if (altGraphModifier) {
       this.suppressedKeyUps.add(e.code);
-      if (this.imeInput) {
-        this.imeInput.value = "";
+      return;
+    }
+
+    const printableAltGr = altGraph && e.key && Array.from(e.key).length === 1;
+    const plainText = !e.ctrlKey && !e.altKey && !e.metaKey && !this.isRemoteCommandHeld();
+    if (printableAltGr || ((altGraph || plainText) && isDirectUnicodeKey(e.key))) {
+      if (held) this.releaseKey(e.code);
+      this.suppressedKeyUps.add(e.code);
+      if (this.imeInput) this.imeInput.value = "";
+      this.enqueue({ type: "unicode_text", text: e.key });
+      return;
+    }
+
+    if (e.repeat) {
+      if (held && this.activeKeys.has(e.code)) {
+        this.enqueue({ type: "key", key: held, action: "repeat" });
       }
-      this.onEvent({ type: "unicode_text", text: e.key });
       return;
     }
-
-    const mode = this.getModifierMode();
-    const mapped = remapKeyboardCode(e.code, mode);
-    e.preventDefault();
-
-    if (e.repeat && (this.pendingPasteKeys.has(e.code) || this.suppressedKeyUps.has(e.code))) {
-      return;
+    if (held) {
+      if (modifier) {
+        held.inferred = false;
+        return;
+      }
+      this.releaseKey(e.code);
     }
-
-    // Sync browser clipboard to macOS immediately before forwarding Cmd+V, while keeping
-    // KeyV keydown/keyup strictly ordered even if the user releases V during the async sync.
-    if (!e.repeat && mapped === "KeyV" && this.isRemoteCommandHeld() && this.onBeforePaste) {
-      this.activeRemappedKeys.set(e.code, mapped);
-      const token = this.nextPasteToken++;
-      this.pendingPasteKeys.set(e.code, {
-        mapped,
-        token,
-        releaseQueued: false,
-        queuedModifierKeyUps: [],
-      });
-      console.debug("[mirror-input] deferring Cmd+V keydown until clipboard sync completes");
-      void this.onBeforePaste().catch(() => false).then((ready) => {
-        const pending = this.pendingPasteKeys.get(e.code);
-        if (!pending || pending.token !== token) {
-          console.debug("[mirror-input] skipping stale or cleared deferred Cmd+V keydown");
-          return;
-        }
-        this.pendingPasteKeys.delete(e.code);
-        if (ready === false) {
-          this.activeRemappedKeys.delete(e.code);
-          if (!pending.releaseQueued) this.suppressedKeyUps.add(e.code);
-        } else {
-          this.onEvent({ type: "key", code: pending.mapped, pressed: true });
-          if (pending.releaseQueued) {
-            this.onEvent({ type: "key", code: pending.mapped, pressed: false });
-          }
-        }
-        for (const mod of pending.queuedModifierKeyUps) {
-          console.debug("[mirror-input] flushing queued modifier keyup after delayed Cmd+V");
-          this.activeRemappedKeys.delete(mod.rawCode);
-          this.onEvent({ type: "key", code: mod.mapped, pressed: false });
-        }
-      });
-      return;
-    }
-
-    this.activeRemappedKeys.set(e.code, mapped);
-    this.onEvent({ type: "key", code: mapped, pressed: true });
+    this.pressKey(e.code);
   };
 
   private handleKeyUp = (e: KeyboardEvent): void => {
-    if (this.isPaused()) return;
-    if (
-      LOCAL_IME_SWITCH_CODES.has(e.code) ||
-      this.composing ||
-      e.isComposing ||
-      e.key === "Process" ||
-      e.key === "Dead" ||
-      e.keyCode === 229
-    ) {
+    if (this.paused()) return;
+    const modifier = modifierGroup(e.code);
+    // Only the inferred side is ambiguous. Observed sides own their individual keyups.
+    const inferred = modifier && e[modifier.flag] === false
+      ? modifier.codes.find((code) => this.activeKeys.get(code)?.inferred)
+      : undefined;
+    if (!this.activeKeys.has(e.code) && !inferred) {
+      if (this.suppressedKeyUps.delete(e.code)) consume(e);
       return;
     }
 
-    if (this.suppressedKeyUps.delete(e.code)) {
-      e.preventDefault();
-      return;
+    // The matching press owns this release even if focus moved or composition started.
+    consume(e);
+    if (!modifier && !this.composing && !e.isComposing && !this.isLocalTarget(e.target)) {
+      this.reconcileModifiers(e);
     }
-
-    const pendingPaste = this.pendingPasteKeys.get(e.code);
-    if (pendingPaste) {
-      pendingPaste.releaseQueued = true;
-      this.activeRemappedKeys.delete(e.code);
-      e.preventDefault();
-      console.debug("[mirror-input] queueing Cmd+V keyup behind deferred keydown");
-      return;
-    }
-
-    const mapped =
-      this.activeRemappedKeys.get(e.code) ?? remapKeyboardCode(e.code, this.getModifierMode());
-
-    const isQueuedPasteModifier =
-      isRemoteCommandCode(mapped) || mapped === "ShiftLeft" || mapped === "ShiftRight";
-    if (this.pendingPasteKeys.size > 0 && isQueuedPasteModifier) {
-      let latestPending:
-        | {
-            mapped: string;
-            token: number;
-            releaseQueued: boolean;
-            queuedModifierKeyUps: Array<{ rawCode: string; mapped: string }>;
-          }
-        | undefined;
-      for (const entry of this.pendingPasteKeys.values()) {
-        if (!latestPending || entry.token > latestPending.token) {
-          latestPending = entry;
-        }
-      }
-      if (
-        latestPending &&
-        !latestPending.queuedModifierKeyUps.some((entry) => entry.mapped === mapped)
-      ) {
-        latestPending.queuedModifierKeyUps.push({ rawCode: e.code, mapped });
-      }
-      e.preventDefault();
-      console.debug("[mirror-input] queueing modifier keyup behind deferred Cmd+V");
-      return;
-    }
-    this.activeRemappedKeys.delete(e.code);
-    e.preventDefault();
-    this.onEvent({ type: "key", code: mapped, pressed: false });
+    this.releaseKey(e.code);
+    if (inferred && inferred !== e.code) this.releaseKey(inferred);
+    this.suppressedKeyUps.delete(e.code);
   };
 
-  private handleCompositionStart = (): void => {
+  private acceptsImeInput(): boolean {
+    return !this.paused() && !document.hidden && document.hasFocus?.() !== false;
+  }
+
+  private handleCompositionStart = (e: CompositionEvent): void => {
+    if (!this.acceptsImeInput() || this.isLocalTarget(e.target)) return;
+    this.trailingCommit = null;
     this.composing = true;
   };
 
   private handleCompositionEnd = (e: CompositionEvent): void => {
+    const started = this.composing;
     this.composing = false;
+    if (this.isLocalTarget(e.target)) return;
     const text = typeof e.data === "string" ? e.data : (this.imeInput?.value ?? "");
-    if (this.imeInput) {
-      this.imeInput.value = "";
-    }
-    if (this.isPaused() || !text) return;
-    this.onEvent({ type: "unicode_text", text });
+    if (this.imeInput) this.imeInput.value = "";
+    if (!text) return;
+    // Some IMEs refill the textarea and dispatch input in the same commit task.
+    const commit = { text };
+    this.trailingCommit = commit;
+    setTimeout(() => {
+      if (this.trailingCommit === commit) this.trailingCommit = null;
+    }, 0);
+    if (started && this.acceptsImeInput()) this.enqueue({ type: "unicode_text", text });
   };
 
-  private handleImeInput = (): void => {
-    if (this.composing || !this.imeInput) {
-      return;
-    }
+  private handleImeInput = (e: Event): void => {
+    if (this.composing || !this.imeInput) return;
     const text = this.imeInput.value;
     this.imeInput.value = "";
-    if (this.isPaused() || !text) {
-      return;
-    }
-    this.onEvent({ type: "unicode_text", text });
+    if ("isComposing" in e && e.isComposing) return;
+    const duplicate = text === this.trailingCommit?.text;
+    this.trailingCommit = null;
+    if (!this.acceptsImeInput() || !text || duplicate) return;
+    this.enqueue({ type: "unicode_text", text });
   };
 
   private handleBlur = (): void => {
@@ -434,7 +560,7 @@ export class InputCaptureController {
   };
 
   private handleFocus = (): void => {
-    if (!this.isPaused()) {
+    if (!this.paused()) {
       this.focusInputTarget();
       this.onFocusSyncClipboard?.();
     }

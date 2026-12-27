@@ -162,6 +162,12 @@ export function App() {
       },
     });
     clientRef.current = client;
+    // Release synchronously on the store transition, before the dialog takes focus.
+    const unsubscribe = useMirrorStore.subscribe((state, previous) => {
+      if (state.settingsOpen && !previous.settingsOpen) {
+        clientRef.current?.releaseAllModifiers();
+      }
+    });
     window.__mirrorDebug = {
       rerenderLastFrame: () => client.rerenderLastFrame(),
       getRenderDiagnostics: () => client.getRenderDiagnostics(),
@@ -169,6 +175,7 @@ export function App() {
     client.connect();
 
     return () => {
+      unsubscribe();
       if (window.__mirrorDebug) {
         delete window.__mirrorDebug;
       }
@@ -237,6 +244,12 @@ export function App() {
     clientRef.current?.setRendererOptions({ casSharpness });
   }, []);
 
+  const focusInput = useCallback((client = clientRef.current) => {
+    if (client && clientRef.current === client && !useMirrorStore.getState().settingsOpen) {
+      client.focusInput();
+    }
+  }, []);
+
   const handleToggleAudio = useCallback(async () => {
     const client = clientRef.current;
     if (!client) return;
@@ -244,31 +257,27 @@ export function App() {
     const active = await client.setAudioEnabled(next);
     if (clientRef.current !== client) return;
     setAudioEnabled(active);
-    client.focusInput();
-  }, [setAudioEnabled]);
+    focusInput(client);
+  }, [focusInput, setAudioEnabled]);
 
   const handleSyncClipboardToHost = useCallback(async () => {
     const client = clientRef.current;
     if (!client) return;
-    await client.syncClipboardFromBrowser();
-    if (clientRef.current === client) client.focusInput();
-  }, []);
+    await client.syncClipboardFromBrowser({ force: true });
+    focusInput(client);
+  }, [focusInput]);
 
   const handleCopyRemoteClipboard = useCallback(async () => {
     const client = clientRef.current;
     if (!client) return;
     const remote = useMirrorStore.getState().remoteClipboard;
-    if (remote?.kind === "text" && navigator.clipboard?.writeText) {
-      try {
-        await navigator.clipboard.writeText(remote.text);
-      } catch (err) {
-        console.warn("[mirror-ui] failed to copy remote clipboard text", err);
-      }
+    if (remote?.kind === "text") {
+      await client.copyRemoteClipboardText(remote.text);
     } else if (remote?.kind === "image") {
       await client.copyRemoteClipboardImage(remote.imageId);
     }
-    if (clientRef.current === client) client.focusInput();
-  }, []);
+    focusInput(client);
+  }, [focusInput]);
 
   if (status === "disconnected" || status === "authenticating") {
     return <LoginView totpRequired={totpRequired} />;
@@ -293,6 +302,7 @@ export function App() {
         onCopyRemoteClipboard={() => void handleCopyRemoteClipboard()}
       />
       <SettingsDialog
+        onCloseAutoFocus={focusInput}
         onPresetSelect={handlePresetSelect}
         onResolutionScaleSelect={handleResolutionScaleSelect}
         onCodecPreferenceSelect={handleCodecPreferenceSelect}
