@@ -13,7 +13,7 @@ const DECREASE_COOLDOWN: Duration = Duration::from_millis(2_000);
 const BASELINE_RTT_WINDOW: Duration = Duration::from_secs(30);
 const MAX_TRACKED_INFLIGHT: usize = 64;
 const BLOAT_CONFIRM_SAMPLES: u8 = 2;
-const PRE_ACK_MAX_INFLIGHT: u32 = 18;
+const STARTUP_WINDOW_MS: u32 = 350;
 const DRAINED_INFLIGHT_THRESHOLD: u32 = 2;
 
 struct DeliveryPolicy {
@@ -179,8 +179,8 @@ impl AdaptiveBitrateController {
     }
 }
 
-/// Enqueue-to-render ACK delay includes writing, network, browser decode and paint.
-/// Excess delay alone does not establish that queued video is accumulating.
+/// Ordinary ACK delay includes writing, network delivery, decoding and draw submission.
+/// Pressure ACKs retire outstanding work without contributing a delay sample.
 #[derive(Debug, Default)]
 pub struct RttAckTracker {
     profile: ConnectionProfile,
@@ -363,18 +363,21 @@ impl RttAckTracker {
             && !self.exceeds_baseline_bytes(peak_kbps)
     }
 
-    fn pre_ack_limit(&self) -> u32 {
-        PRE_ACK_MAX_INFLIGHT.min(self.profile.delivery_policy().max_inflight)
+    fn delivery_window(&self, fps: u32) -> u32 {
+        // Draining resets sequence accounting independently of the learned path delay.
+        if !self.rtt_samples.is_empty() {
+            return self.max_inflight_frames(fps);
+        }
+        let policy = self.profile.delivery_policy();
+        fps.saturating_mul(STARTUP_WINDOW_MS)
+            .div_ceil(1_000)
+            .clamp(policy.min_inflight, policy.max_inflight)
     }
 
     /// Returns `(inflight, max_inflight, baseline_rtt_ms, queueing_delay_ms)` for diagnostics.
     pub fn diagnostic(&self, next_seq: u32, fps: u32) -> (u32, u32, u64, u64) {
         let inflight = self.inflight_frames(next_seq);
-        let max_inflight = if self.has_ack {
-            self.max_inflight_frames(fps)
-        } else {
-            self.pre_ack_limit()
-        };
+        let max_inflight = self.delivery_window(fps);
         let baseline_ms = self
             .baseline_rtt()
             .map(|d| d.as_millis() as u64)
@@ -407,8 +410,8 @@ impl RttAckTracker {
     /// repeated recent late ACKs AND live work that is itself overdue. A late paint can
     /// arrive after a burst has already drained; cutting rate then cannot empty the pipe.
     pub fn is_congested(&self, next_seq: u32, fps: u32, now: Instant, peak_kbps: u32) -> bool {
-        if !self.has_ack {
-            return self.inflight_frames(next_seq) >= self.pre_ack_limit();
+        if !self.has_ack || self.rtt_samples.is_empty() {
+            return self.inflight_frames(next_seq) >= self.delivery_window(fps);
         }
         let inflight = self.inflight_frames(next_seq);
         let exceeds_window = inflight > self.max_inflight_frames(fps);
@@ -486,6 +489,39 @@ impl IdrRecoveryLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tunnel_startup_and_drain_exit_cover_the_delivery_time_at_each_frame_rate() {
+        let now = Instant::now();
+        let delay = Duration::from_millis(188);
+        for (fps, startup, learned) in [(60, 21, 20), (90, 28, 25), (120, 28, 28)] {
+            let mut tracker = RttAckTracker::new();
+            tracker.set_profile(ConnectionProfile::Tunnel);
+            assert_eq!(tracker.diagnostic(1, fps).1, startup);
+            tracker.record_sent(1, now, 1200);
+            tracker.record_feedback(1, now + delay, true);
+            assert_eq!(tracker.diagnostic(2, fps).1, startup);
+            tracker.reset(1);
+            let count = (188 * fps).div_ceil(1_000);
+            for seq in 1..=count {
+                tracker.record_sent(seq, now, 1200);
+                assert!(!tracker.is_congested(seq + 1, fps, now + delay, 24_000));
+            }
+            tracker.record_ack(count, now + delay);
+            tracker.reset_inflight_keep_baseline(count + 1);
+            assert!(!tracker.has_ack());
+            assert_eq!(tracker.diagnostic(count + 1, fps), (0, learned, 188, 0));
+            for seq in count + 1..=count + learned {
+                tracker.record_sent(seq, now + delay, 1200);
+                assert_eq!(
+                    tracker.is_congested(seq + 1, fps, now + delay, 24_000),
+                    seq == count + learned
+                );
+            }
+            tracker.reset(count + learned + 1);
+            assert_eq!(tracker.diagnostic(count + learned + 1, fps).1, startup);
+        }
+    }
 
     #[test]
     fn client_pressure_retires_bytes_without_training_network_delay() {
@@ -594,13 +630,12 @@ mod tests {
         tracker.record_ack(15, t0 + Duration::from_millis(600));
         assert!(!tracker.is_congested(25, 60, t0 + Duration::from_millis(540), 20_000));
 
-        // Sending 18 frames before the first ACK arrives trips the pre-ACK cap so slow links
-        // cannot be flooded on connect while still allowing normal WAN RTT startup.
-        for seq in 20..38 {
+        // Bound the startup burst even when no ACK arrives.
+        for seq in 20..41 {
             tracker.record_sent(seq, t0 + Duration::from_millis(700), 1200);
         }
-        assert!(tracker.is_congested(38, 60, t0 + Duration::from_millis(540), 20_000));
-        assert!(!tracker.is_drained(38, 20_000));
+        assert!(tracker.is_congested(41, 60, t0 + Duration::from_millis(540), 20_000));
+        assert!(!tracker.is_drained(41, 20_000));
 
         // Drain-exit reset preserves baseline RTT but clears stale pre-drain inflight gaps.
         tracker.record_ack(20, t0 + Duration::from_millis(820));

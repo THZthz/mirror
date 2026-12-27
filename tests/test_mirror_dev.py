@@ -43,6 +43,16 @@ en8: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500
     status: inactive
 en9: flags=8822<BROADCAST,MULTICAST> mtu 1500
     inet 10.0.0.3 netmask 0xffffff00
+utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
+    inet 10.8.0.17 --> 10.8.0.17 netmask 0xffffffff
+utun6: flags=8041<UP,RUNNING,MULTICAST> mtu 1380
+    inet 10.8.0.18 netmask 0xffffff00
+ppp0: flags=8041<UP,RUNNING,MULTICAST> mtu 1500
+    inet 10.8.0.19 netmask 0xffffff00
+ipsec1: flags=8041<UP,RUNNING,MULTICAST> mtu 1500
+    inet 10.8.0.20 netmask 0xffffff00
+vpn0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
+    inet 10.8.0.21 netmask 0xffffff00
 """
 
 
@@ -70,6 +80,19 @@ class LocalDiscovery(unittest.TestCase):
         ])
         self.assertEqual(dev.local_urls({"MIRROR_BIND": "127.0.0.1:8443"}, "http", 8443), [])
         self.assertEqual(dev.local_urls({"MIRROR_BIND": "10.0.0.1:8443"}, "https", 8443), urls[2:3])
+
+    def test_tunnel_addresses_require_explicit_sans(self):
+        addresses = dev.discover_local_addresses()
+        self.assertEqual({entry.interface for entry in addresses}, {"en3", "bridge0", "en7"})
+        env = {"MIRROR_TLS_SANS": "10.8.0.18,custom.example.com"}
+        self.enterContext(patch.object(dev, "parse_env_file", return_value=env))
+        self.enterContext(patch.object(dev, "get_sakura_mirror_tunnel", return_value=None))
+        self.enterContext(patch.object(dev.console, "print"))
+        write = self.enterContext(patch.object(dev, "write_env_key"))
+        dev.sync_sans(restart=False, include_link_local=True)
+        names = set(write.call_args.args[1].split(","))
+        self.assertTrue({"10.8.0.18", "custom.example.com", "169.254.23.9"} <= names)
+        self.assertFalse({"10.8.0.17", "10.8.0.19", "10.8.0.20", "10.8.0.21"} & names)
 
     def test_sync_merges_stable_names_and_only_restarts_on_change(self):
         env = {"MIRROR_TLS_SANS": "custom.example.com,localhost,127.0.0.1"}

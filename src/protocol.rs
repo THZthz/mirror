@@ -56,8 +56,10 @@ pub const FLAG_CODEC_CONFIG: u8 = 0x02;
 
 pub const CAP_FLAG_HEVC_420: u8 = 0x01;
 pub const CAP_FLAG_HEVC_422: u8 = 0x02;
-pub const CAP_FLAG_HEVC_MAIN10: u8 = 0x04;
-pub const CAP_FLAG_HEVC_444: u8 = 0x08;
+// Protocol v1 permanently reserves 0x04. It conveys no video capability.
+pub const CAP_FLAG_HEVC_444_10: u8 = 0x08;
+pub const CAP_FLAG_HEVC_MAIN10: u8 = 0x10;
+pub const CAP_FLAG_HEVC_444_8: u8 = 0x20;
 pub const ACK_FLAG_CLIENT_PRESSURE: u8 = 0x01;
 
 const INPUT_SUBTYPE_MOUSE_MOVE: u8 = 0x01;
@@ -92,6 +94,7 @@ pub enum MessageType {
     CursorState = 0x16,
     VideoChannelOffer = 0x17,
     AttachVideoChannel = 0x18,
+    VideoChannelAttached = 0x19,
     HeartbeatPing = 0x20,
     HeartbeatPong = 0x21,
 }
@@ -121,6 +124,7 @@ impl TryFrom<u8> for MessageType {
             0x16 => Ok(Self::CursorState),
             0x17 => Ok(Self::VideoChannelOffer),
             0x18 => Ok(Self::AttachVideoChannel),
+            0x19 => Ok(Self::VideoChannelAttached),
             0x20 => Ok(Self::HeartbeatPing),
             0x21 => Ok(Self::HeartbeatPong),
             other => Err(ProtocolError::UnknownMessageType(other)),
@@ -280,7 +284,8 @@ pub struct ClientCapabilitiesPacket {
     pub hevc_420: bool,
     pub hevc_422: bool,
     pub hevc_main10: bool,
-    pub hevc_444: bool,
+    pub hevc_444_10: bool,
+    pub hevc_444_8: bool,
     pub preferred_codec: CodecPreference,
 }
 
@@ -294,14 +299,15 @@ impl ClientCapabilitiesPacket {
             CodecPreference::Hevc420 => &[Hevc420, H264],
             CodecPreference::Hevc422 => &[Hevc422, Hevc420, H264],
             CodecPreference::HevcMain10 => &[HevcMain10, Hevc420, H264],
-            CodecPreference::Hevc444 => &[Hevc444, Hevc422, Hevc420, H264],
+            CodecPreference::Hevc444 => &[Hevc444, Hevc444EightBit, Hevc422, Hevc420, H264],
         };
         candidates.iter().copied().filter(move |codec| match codec {
             H264 => true,
             Hevc420 => self.hevc_420,
             Hevc422 => self.hevc_422,
             HevcMain10 => self.hevc_main10,
-            Hevc444 => self.hevc_444,
+            Hevc444 => self.hevc_444_10,
+            Hevc444EightBit => self.hevc_444_8,
         })
     }
 
@@ -325,6 +331,7 @@ pub enum WireMessage {
     VideoChannelOffer {
         token: [u8; VIDEO_TOKEN_LEN],
     },
+    VideoChannelAttached,
     AttachVideoChannel {
         token: [u8; VIDEO_TOKEN_LEN],
     },
@@ -385,6 +392,12 @@ impl WireMessage {
     pub fn encode(&self) -> Bytes {
         match self {
             Self::VideoFrame(pkt) => pkt.encode(),
+            Self::VideoChannelAttached => Bytes::from_static(&[
+                PROTOCOL_VERSION,
+                MessageType::VideoChannelAttached as u8,
+                0,
+                0,
+            ]),
             Self::VideoChannelOffer { token } | Self::AttachVideoChannel { token } => {
                 let kind = if matches!(self, Self::VideoChannelOffer { .. }) {
                     MessageType::VideoChannelOffer
@@ -517,8 +530,11 @@ impl WireMessage {
                 if caps.hevc_main10 {
                     flags |= CAP_FLAG_HEVC_MAIN10;
                 }
-                if caps.hevc_444 {
-                    flags |= CAP_FLAG_HEVC_444;
+                if caps.hevc_444_10 {
+                    flags |= CAP_FLAG_HEVC_444_10;
+                }
+                if caps.hevc_444_8 {
+                    flags |= CAP_FLAG_HEVC_444_8;
                 }
                 let mut buf = BytesMut::with_capacity(COMMON_HEADER_LEN);
                 buf.put_u8(PROTOCOL_VERSION);
@@ -608,6 +624,12 @@ impl WireMessage {
 
         match msg_type {
             MessageType::VideoFrame => Ok(Self::VideoFrame(VideoFramePacket::decode(data)?)),
+            MessageType::VideoChannelAttached => {
+                if data[2..] != [0, 0] {
+                    return Err(ProtocolError::InvalidVideoChannel);
+                }
+                Ok(Self::VideoChannelAttached)
+            }
             MessageType::VideoChannelOffer | MessageType::AttachVideoChannel => {
                 if data[2..COMMON_HEADER_LEN] != [0, 0] {
                     return Err(ProtocolError::InvalidVideoChannel);
@@ -658,6 +680,14 @@ impl WireMessage {
                 let max_bitrate_kbps = data.get_u32();
                 let codec_string =
                     std::str::from_utf8(&data).map_err(|_| ProtocolError::InvalidUtf8)?;
+                let codec = if codec == VideoCodec::Hevc444
+                    && VideoCodec::hevc_rext_profile(codec_string)
+                        == Some(VideoCodec::Hevc444EightBit)
+                {
+                    VideoCodec::Hevc444EightBit
+                } else {
+                    codec
+                };
                 Ok(Self::StreamInfo(StreamInfoPacket {
                     codec,
                     scale_factor,
@@ -780,7 +810,8 @@ impl WireMessage {
                     hevc_420: (flags & CAP_FLAG_HEVC_420) != 0,
                     hevc_422: (flags & CAP_FLAG_HEVC_422) != 0,
                     hevc_main10: (flags & CAP_FLAG_HEVC_MAIN10) != 0,
-                    hevc_444: (flags & CAP_FLAG_HEVC_444) != 0,
+                    hevc_444_10: (flags & CAP_FLAG_HEVC_444_10) != 0,
+                    hevc_444_8: (flags & CAP_FLAG_HEVC_444_8) != 0,
                     preferred_codec,
                 }))
             }
@@ -1060,6 +1091,11 @@ mod tests {
 
     #[test]
     fn video_channel_packets_require_exact_length_and_zero_reserved_bytes() {
+        let attached = WireMessage::VideoChannelAttached;
+        assert_eq!(attached.encode()[..], [1, 0x19, 0, 0]);
+        assert_eq!(WireMessage::decode(attached.encode()).unwrap(), attached);
+        assert!(WireMessage::decode(Bytes::from_static(&[1, 0x19, 0, 1])).is_err());
+        assert!(WireMessage::decode(Bytes::from_static(&[1, 0x19, 0, 0, 0])).is_err());
         let token = std::array::from_fn(|i| i as u8);
         for (kind, message) in [
             (0x17, WireMessage::VideoChannelOffer { token }),
@@ -1363,7 +1399,7 @@ mod tests {
             (VideoCodec::H264, CodecPreference::H264, 0, 0),
             (VideoCodec::Hevc420, CodecPreference::Hevc420, 1, 1),
             (VideoCodec::Hevc422, CodecPreference::Hevc422, 2, 2),
-            (VideoCodec::HevcMain10, CodecPreference::HevcMain10, 3, 4),
+            (VideoCodec::HevcMain10, CodecPreference::HevcMain10, 3, 0x10),
             (VideoCodec::Hevc444, CodecPreference::Hevc444, 4, 8),
         ] {
             assert_eq!(codec.to_wire(), id);
@@ -1382,13 +1418,68 @@ mod tests {
     }
 
     #[test]
+    fn reserved_capability_does_not_select_a_video_profile() {
+        for preference in [0, 4, 5] {
+            let bytes = Bytes::from(vec![1, 6, 0x04, preference]);
+            let WireMessage::ClientCapabilities(caps) = WireMessage::decode(bytes).unwrap() else {
+                panic!("expected capabilities")
+            };
+            assert_eq!(caps.video_codecs().collect::<Vec<_>>(), [VideoCodec::H264]);
+            assert_eq!(WireMessage::ClientCapabilities(caps).encode()[2], 0);
+        }
+    }
+
+    #[test]
+    fn stream_info_distinguishes_depths_with_the_same_codec_id() {
+        for (codec, codec_string) in [
+            (VideoCodec::Hevc444, "hvc1.4.10.L120.BC.8"),
+            (VideoCodec::Hevc444EightBit, "hvc1.4.10.L120.BE.8"),
+        ] {
+            let message = WireMessage::StreamInfo(StreamInfoPacket {
+                codec,
+                codec_string: codec_string.into(),
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                scale_factor: 1,
+                bitrate_kbps: 9000,
+                max_bitrate_kbps: 17000,
+            });
+            assert_eq!(message.encode()[2], 4);
+            assert_eq!(WireMessage::decode(message.encode()).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn advertised_chroma_depths_bound_encoder_selection_and_fallback() {
+        use VideoCodec::*;
+        for (flags, expected) in [
+            (0x08, vec![Hevc444, H264]),
+            (0x20, vec![Hevc444EightBit, H264]),
+            (0x28, vec![Hevc444, Hevc444EightBit, H264]),
+            (0x25, vec![Hevc444EightBit, Hevc420, H264]),
+        ] {
+            let bytes = Bytes::from(vec![1, 6, flags, 5]);
+            let WireMessage::ClientCapabilities(caps) = WireMessage::decode(bytes).unwrap() else {
+                panic!("expected capabilities")
+            };
+            assert_eq!(caps.video_codecs().collect::<Vec<_>>(), expected);
+            assert_eq!(
+                WireMessage::ClientCapabilities(caps).encode()[..],
+                [1, 6, flags & !4, 5]
+            );
+        }
+    }
+
+    #[test]
     fn auto_skips_experimental_chroma_and_filters_unsupported_host_fallbacks() {
         use VideoCodec::*;
         let mut caps = ClientCapabilitiesPacket {
             hevc_420: true,
             hevc_422: true,
             hevc_main10: true,
-            hevc_444: true,
+            hevc_444_10: true,
+            hevc_444_8: false,
             preferred_codec: CodecPreference::Auto,
         };
         assert_eq!(
@@ -1409,7 +1500,7 @@ mod tests {
             caps.video_codecs().collect::<Vec<_>>(),
             [Hevc444, Hevc422, Hevc420, H264]
         );
-        caps.hevc_444 = false;
+        caps.hevc_444_10 = false;
         assert_eq!(caps.negotiate_video_codec(), Hevc422);
         caps.hevc_422 = false;
         assert_eq!(caps.negotiate_video_codec(), Hevc420);

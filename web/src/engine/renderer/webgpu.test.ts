@@ -66,6 +66,20 @@ async function setup() {
 describe("WebGPU presentation", () => {
   afterEach(() => vi.unstubAllGlobals());
 
+  it("reports failed texture import, successful submission and disposal explicitly", async () => {
+    const { renderer, frame, device, queue } = await setup();
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    device.importExternalTexture.mockImplementationOnce(() => { throw new Error("device busy"); });
+    expect(renderer.render(frame)).toBe(false);
+    warning.mockRestore();
+    expect(queue.submit).not.toHaveBeenCalled();
+    expect(renderer.pendingSubmissions).toBe(0);
+    expect(renderer.render(frame)).toBe(true);
+    expect(queue.submit).toHaveBeenCalledOnce();
+    renderer.dispose();
+    expect(renderer.render(frame)).toBe(false);
+  });
+
   it("uses the canvas format and one pass without allocating a native-size intermediate", async () => {
     const { renderer, frame, device, views, swapchain, pipelines, queue, completions } = await setup();
     renderer.render(frame);

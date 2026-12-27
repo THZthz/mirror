@@ -62,14 +62,20 @@ pub enum FrameBuffer {
     PixelBuffer(macos::SendPixelBuffer),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameOrigin {
+    Live,
+    Retained,
+}
+
 #[derive(Debug, Clone)]
 pub struct CapturedFrame {
     pub seq: u64,
     pub timestamp_us: u64,
     pub width: u32,
     pub height: u32,
-    /// Set when re-submitting a stationary desktop frame after motion stops so text converges sharply.
-    pub still_refresh: bool,
+    pub origin: FrameOrigin,
+    pub force_idr: bool,
     pub buffer: FrameBuffer,
 }
 
@@ -144,7 +150,10 @@ impl CaptureSource for ObservedCapture {
     }
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, CaptureError> {
         let frame = self.inner.next_frame(timeout)?;
-        if frame.as_ref().is_some_and(|frame| !frame.still_refresh) {
+        if frame
+            .as_ref()
+            .is_some_and(|frame| frame.origin == FrameOrigin::Live)
+        {
             let mut state = self
                 .observation
                 .0
@@ -314,8 +323,51 @@ impl CaptureSource for SyntheticFrameSource {
             timestamp_us,
             width: w,
             height: h,
-            still_refresh: false,
+            origin: FrameOrigin::Live,
+            force_idr: false,
             buffer: FrameBuffer::BgraBytes { stride, data },
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_live_frames_update_capture_freshness() {
+        struct Source(SyntheticFrameSource);
+        impl CaptureSource for Source {
+            fn geometry(&self) -> DisplayGeometry {
+                self.0.geometry()
+            }
+            fn list_displays(&self) -> Vec<DisplayInfo> {
+                self.0.list_displays()
+            }
+            fn next_frame(
+                &mut self,
+                timeout: Duration,
+            ) -> Result<Option<CapturedFrame>, CaptureError> {
+                let mut frame = self.0.next_frame(timeout)?.unwrap();
+                frame.force_idr = frame.seq != 1;
+                if frame.seq != 0 {
+                    frame.origin = FrameOrigin::Retained;
+                }
+                Ok(Some(frame))
+            }
+        }
+        let observation = Arc::new(CaptureObservation::default());
+        let mut capture = ObservedCapture::new(
+            Box::new(Source(SyntheticFrameSource::new(8, 8, 60))),
+            observation.clone(),
+        );
+        capture.next_frame(Duration::ZERO).unwrap();
+        let fresh = observation.0.lock().unwrap().last_fresh.unwrap();
+        for force_idr in [false, true] {
+            let frame = capture.next_frame(Duration::ZERO).unwrap().unwrap();
+            assert_eq!(frame.force_idr, force_idr);
+            assert_eq!(observation.status().fresh_frames, 1);
+            assert_eq!(observation.0.lock().unwrap().last_fresh, Some(fresh));
+        }
     }
 }

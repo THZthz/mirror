@@ -40,7 +40,8 @@ export interface VideoRenderer {
   readonly backend: RendererBackend;
   readonly pendingSubmissions: number;
   init(): Promise<void>;
-  render(frame: VideoFrame): void;
+  /** True only when the current frame has been submitted for presentation. */
+  render(frame: VideoFrame): boolean;
   rerenderLastFrame(): boolean;
   setOptions(opts: Partial<RendererOptions>): void;
   resize(physicalW: number, physicalH: number): void;

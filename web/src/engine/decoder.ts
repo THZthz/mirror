@@ -5,6 +5,7 @@ export interface DecoderCallbacks {
   onFrameRendered?: (
     width: number, height: number, timestampUs: number, decodedAt: number, renderMs: number, pressure: boolean,
   ) => void;
+  onQueueReset?: (keyframeTimestamp: number) => void;
   onFrameSkipped?: (timestampUs: number, decodedAt: number) => void;
   onError?: (err: Error) => void;
 }
@@ -16,7 +17,8 @@ export interface ProbedVideoCapabilities {
   hevc420: boolean;
   hevc422: boolean;
   hevcMain10: boolean;
-  hevc444: boolean;
+  hevc444TenBit: boolean;
+  hevc444EightBit: boolean;
 }
 
 const HD_PIXEL_THRESHOLD = 1920 * 1080;
@@ -35,7 +37,7 @@ export function selectHevcProbeCodecs(width: number, height: number) {
     hevcMain10: `hvc1.2.4.${level}.B0`,
     // RExt profile 4. The low bit of BD constrains chroma to 4:2:2.
     hevc422: `hvc1.4.10.${level}.BD.8`,
-    hevc444: `hvc1.4.10.${level}.BC.8`,
+    hevc444TenBit: `hvc1.4.10.${level}.BC.8`,
     hevc444EightBit: `hvc1.4.10.${level}.BE.8`,
   };
 }
@@ -99,10 +101,10 @@ export class MirrorVideoDecoder {
       MirrorVideoDecoder.isCodecSupported(hevc.hevc420, width, height),
       MirrorVideoDecoder.isCodecSupported(hevc.hevc422, width, height),
       MirrorVideoDecoder.isCodecSupported(hevc.hevcMain10, width, height),
-      MirrorVideoDecoder.isCodecSupported(hevc.hevc444, width, height),
+      MirrorVideoDecoder.isCodecSupported(hevc.hevc444TenBit, width, height),
       MirrorVideoDecoder.isCodecSupported(hevc.hevc444EightBit, width, height),
     ]);
-    return { h264, hevc420, hevc422, hevcMain10, hevc444: tenBit444 || eightBit444 };
+    return { h264, hevc420, hevc422, hevcMain10, hevc444TenBit: tenBit444, hevc444EightBit: eightBit444 };
   }
 
   isConfigured(): boolean {
@@ -137,17 +139,21 @@ export class MirrorVideoDecoder {
     if (!this.decoder || this.decoder.state !== "configured") {
       return "waiting_for_keyframe";
     }
-    if (this.waitingForKeyframe) {
-      if (chunk.type !== "key") {
-        return "waiting_for_keyframe";
+    const saturated = this.decoder.decodeQueueSize >= this.decodeLimit;
+    if (chunk.type !== "key") {
+      if (this.waitingForKeyframe) return "waiting_for_keyframe";
+      if (saturated) {
+        this.waitingForKeyframe = true;
+        return "dropped_backpressure";
       }
-      this.waitingForKeyframe = false;
-    }
-    if (this.decoder.decodeQueueSize >= this.decodeLimit && chunk.type !== "key") {
-      this.waitingForKeyframe = true;
-      return "dropped_backpressure";
     }
     try {
+      if (saturated && this.activeConfig) {
+        this.decoder.reset();
+        this.callbacks.onQueueReset?.(chunk.timestamp);
+        this.decoder.configure(this.activeConfig);
+      }
+      this.waitingForKeyframe = false;
       this.decoder.decode(chunk);
       return "decoded";
     } catch (err) {
@@ -155,6 +161,10 @@ export class MirrorVideoDecoder {
       this.callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
       return "waiting_for_keyframe";
     }
+  }
+
+  refineCodecString(codec: string): void {
+    if (this.activeConfig) this.activeConfig = { ...this.activeConfig, codec };
   }
 
   reconfigure(): void {
@@ -187,7 +197,16 @@ export class MirrorVideoDecoder {
         }
       }
       const renderStarted = performance.now();
-      this.renderer.render(frame);
+      let presented = false;
+      try {
+        presented = this.renderer.render(frame);
+      } catch {
+        // The frame is still decoded and can serve as a reference.
+      }
+      if (!presented) {
+        this.callbacks.onFrameSkipped?.(frame.timestamp, decodedAt);
+        return;
+      }
       const renderMs = performance.now() - renderStarted;
       this.callbacks.onFrameRendered?.(
         frame.displayWidth, frame.displayHeight, frame.timestamp, decodedAt, renderMs,

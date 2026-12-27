@@ -32,7 +32,9 @@ pub enum VideoCodec {
     Hevc420,
     Hevc422,
     HevcMain10,
+    /// HEVC Main 4:4:4 10. Both depths share wire ID 4 and carry the depth in the SPS.
     Hevc444,
+    Hevc444EightBit,
 }
 
 impl VideoCodec {
@@ -42,7 +44,7 @@ impl VideoCodec {
             Self::Hevc420 => 1,
             Self::Hevc422 => 2,
             Self::HevcMain10 => 3,
-            Self::Hevc444 => 4,
+            Self::Hevc444 | Self::Hevc444EightBit => 4,
         }
     }
 
@@ -57,6 +59,19 @@ impl VideoCodec {
         }
     }
 
+    pub fn hevc_rext_profile(codec_string: &str) -> Option<Self> {
+        if !codec_string.starts_with("hvc1.4.") {
+            return None;
+        }
+        let constraints = u8::from_str_radix(codec_string.split('.').nth(4)?, 16).ok()?;
+        match constraints & 0x0f {
+            0x0c => Some(Self::Hevc444),
+            0x0d => Some(Self::Hevc422),
+            0x0e => Some(Self::Hevc444EightBit),
+            _ => None,
+        }
+    }
+
     pub fn is_hevc(self) -> bool {
         self != Self::H264
     }
@@ -64,7 +79,19 @@ impl VideoCodec {
     /// Returns an ordered fallback chain ending in `H264`.
     pub fn fallback_chain(self) -> Vec<Self> {
         match self {
-            Self::Hevc444 => vec![Self::Hevc444, Self::Hevc422, Self::Hevc420, Self::H264],
+            Self::Hevc444 => vec![
+                Self::Hevc444,
+                Self::Hevc444EightBit,
+                Self::Hevc422,
+                Self::Hevc420,
+                Self::H264,
+            ],
+            Self::Hevc444EightBit => vec![
+                Self::Hevc444EightBit,
+                Self::Hevc422,
+                Self::Hevc420,
+                Self::H264,
+            ],
             Self::HevcMain10 => vec![Self::HevcMain10, Self::Hevc420, Self::H264],
             Self::Hevc422 => vec![Self::Hevc422, Self::Hevc420, Self::H264],
             Self::Hevc420 => vec![Self::Hevc420, Self::H264],

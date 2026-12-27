@@ -118,7 +118,13 @@ type ClipboardSyncResult = "sent" | "skipped" | "failed";
 
 const STATS_INTERVAL_MS = 500;
 const HEARTBEAT_PING_INTERVAL_MS = 2_000;
-const VIDEO_ATTACH_TIMEOUT_MS = 3_000;
+const VIDEO_DEADLINES_MS = {
+  offer: 6_000,
+  attach: 5_000,
+  // Content discovery plus startup attempts for the available capture pixel formats.
+  firstFrame: 60_000,
+} as const;
+const CONTROL_CLOSE_GRACE_MS = 500;
 const MOVE_BACKPRESSURE_BYTES = 64 * 1024;
 
 const PASTE_SYNC_TIMEOUT_MS = 1500;
@@ -146,6 +152,14 @@ function heartbeatTimestampUs(): bigint {
 // Individual render submissions can be shorter than a browser timer tick.
 function smoothDuration(previous: number, sample: number): number {
   return previous > 0 ? previous + (sample - previous) / 8 : sample;
+}
+
+// Level-only refinements can be applied at the next decoder reset. Keep all profile
+// and constraint bytes, including the HEVC chroma and bit-depth constraints.
+function codecFormat(codec: string): string {
+  return codec.toLowerCase()
+    .replace(/^(hvc1\.[^.]+\.[^.]+\.[lh])\d+/, "$1")
+    .replace(/^(avc1\.[\da-f]{4})[\da-f]{2}$/, "$1");
 }
 
 export function shouldAutoReconnect(code: number, reason: string, userClosed: boolean): boolean {
@@ -188,6 +202,9 @@ export class MirrorClient {
   private ws: WebSocket | null = null;
   private videoWs: WebSocket | null = null;
   private videoTimer: number | null = null;
+  private videoDeadline: keyof typeof VIDEO_DEADLINES_MS | null = null;
+  private offerRevoked = false;
+  private previousViewer: string | null = null;
   private cursorMode: CursorMode;
   private activeCursor = "default";
   private readonly cursorShapes = new Map<bigint, string>();
@@ -229,13 +246,14 @@ export class MirrorClient {
     hevc420: false,
     hevc422: false,
     hevcMain10: false,
-    hevc444: false,
+    hevc444TenBit: false,
+    hevc444EightBit: false,
   };
   private hasAnnouncedCapabilities = false;
   private readonly videoProbeCache = new Map<string, Promise<ProbedVideoCapabilities>>();
   private lastProbedResolutionKey: string | null = null;
   private probeGeneration = 0;
-  private readonly permanentlyDisabledCodecs = new Set<VideoCodecWire>();
+  private readonly permanentlyDisabledCodecs = new Set<keyof ProbedVideoCapabilities>();
   private hevc422BackpressureTimestamps: number[] = [];
   private preferredCodec: CodecPreferenceWire;
   private consecutiveDecodeErrors = 0;
@@ -261,27 +279,9 @@ export class MirrorClient {
       ...options.initialRendererOptions,
     };
 
-    if (WebGpuVideoRenderer.isSupported()) {
-      this.renderer = new WebGpuVideoRenderer(this.canvas, {
-        initialOptions: this.rendererOptions,
-        onDeviceRecovered: () => {
-          if (this.closed) return;
-          this.syncCanvasLayout();
-          this.emitDiagnosticsIfChanged();
-          this.requestKeyframe();
-        },
-        onFatalLoss: (reason) => {
-          this.handleWebGpuFatalLoss(reason);
-        },
-      });
-      this.rendererReady = false;
-    } else {
-      this.renderer = new Canvas2DVideoRenderer(this.canvas, this.rendererOptions);
-      this.rendererReady = true;
-      this.rendererInitPromise = Promise.resolve();
-    }
-
+    this.renderer = this.createRenderer(WebGpuVideoRenderer.isSupported());
     this.decoder = new MirrorVideoDecoder(this.renderer, {
+      onQueueReset: (keyframeTimestamp) => this.retirePendingFrames(keyframeTimestamp),
       onFrameSkipped: (timestampUs, decodedAt) => {
         this.consecutiveDecodeErrors = 0;
         this.pipeline.skippedPresentations++;
@@ -302,6 +302,7 @@ export class MirrorClient {
         this.acknowledgeFrame(timestampUs, decodedAt, pressure, renderMs);
       },
       onError: () => {
+        this.retirePendingFrames();
         this.droppedFrames += 1;
         this.consecutiveDecodeErrors += 1;
         if (this.videoCodec === "hevc_444" ||
@@ -360,7 +361,33 @@ export class MirrorClient {
     }
   }
 
+  private createRenderer(useGpu: boolean): VideoRenderer {
+    this.rendererReady = !useGpu;
+    this.rendererInitPromise = useGpu ? null : Promise.resolve();
+    if (!useGpu) return new Canvas2DVideoRenderer(this.canvas, this.rendererOptions);
+
+    const renderer = new WebGpuVideoRenderer(this.canvas, {
+      initialOptions: this.rendererOptions,
+      onDeviceRecovered: () => {
+        if (this.closed || this.renderer !== renderer) return;
+        this.syncCanvasLayout();
+        this.emitDiagnosticsIfChanged();
+        this.clearIdleRefreshTimer();
+        this.requestKeyframe();
+      },
+      onFatalLoss: (reason) => {
+        if (this.renderer === renderer) this.handleWebGpuFatalLoss(reason);
+      },
+    });
+    return renderer;
+  }
+
   connect(): void {
+    if (this.closed) {
+      this.renderer = this.createRenderer(this.renderer.backend === "webgpu");
+      this.decoder.setRenderer(this.renderer);
+    }
+    this.previousViewer = null;
     this.openSession("dual-ws");
   }
 
@@ -369,7 +396,10 @@ export class MirrorClient {
     const base = url.pathname.replace(/\/control\/?$/, "").replace(/\/$/, "");
     url.pathname = channel === "single" ? base : `${base}/${channel}`;
     if (channel === "video") url.search = "";
-    else url.searchParams.set("viewer", this.viewerId);
+    else {
+      url.searchParams.set("viewer", this.viewerId);
+      if (this.previousViewer) url.searchParams.set("previous", this.previousViewer);
+    }
     return url.href;
   }
 
@@ -385,6 +415,7 @@ export class MirrorClient {
     }
     this.connection = new AbortController();
     this.viewerId = crypto.randomUUID();
+    this.offerRevoked = false;
     this.closed = false;
     if (!this.rendererReady) {
       void this.ensureRendererInitialized();
@@ -408,6 +439,7 @@ export class MirrorClient {
     ws.onopen = () => {
       if (this.ws !== ws) return;
       opened = true;
+      this.previousViewer = this.viewerId;
       console.info("[mirror-engine] WebSocket connected", { mode });
       this.clearReconnectTimer();
       this.hasAnnouncedCapabilities = false;
@@ -428,7 +460,7 @@ export class MirrorClient {
       this.startTimers();
       void this.ensureCapabilitiesProbedForResolution(this.width, this.height);
       this.emitDiagnosticsIfChanged();
-      if (dual) this.waitForVideo(ws);
+      if (dual) this.waitForVideo("offer");
       this.options.onPipelineMetrics?.({ ...this.pipeline });
       this.options.onConnected?.();
     };
@@ -442,9 +474,12 @@ export class MirrorClient {
     ws.onclose = (event) => {
       if (this.ws !== ws) return;
       // Browsers hide HTTP upgrade status and report a failed handshake as an abnormal close.
-      const attaching = this.videoWs !== null && this.videoTimer !== null;
-      if (dual && event.code !== 1000 &&
-          (!opened || (attaching && shouldAutoReconnect(event.code, event.reason, this.closed)))) {
+      if (this.offerRevoked && event.code !== 1000) {
+        this.sessionClosed(1008, "Video offer revoked");
+        return;
+      }
+      if (dual && (!opened || this.videoDeadline === "attach") &&
+          shouldAutoReconnect(event.code, event.reason, this.closed)) {
         this.openSession("single-ws");
         return;
       }
@@ -452,15 +487,42 @@ export class MirrorClient {
     };
   }
 
-  private waitForVideo(control: WebSocket): void {
+  private waitForVideo(deadline: keyof typeof VIDEO_DEADLINES_MS): void {
     this.clearVideoTimer();
+    this.videoDeadline = deadline;
+    const control = this.ws;
     const timer = window.setTimeout(() => {
-      if (this.ws === control && this.videoTimer === timer) this.openSession("single-ws");
-    }, VIDEO_ATTACH_TIMEOUT_MS);
+      if (this.ws !== control || this.videoTimer !== timer) return;
+      if (deadline === "firstFrame") {
+        this.sessionClosed(1011, "Timed out waiting for the first frame");
+      } else {
+        this.openSession("single-ws");
+      }
+    }, VIDEO_DEADLINES_MS[deadline]);
+    this.videoTimer = timer;
+  }
+
+  private videoFailed(code: number, reason: string): void {
+    const control = this.ws;
+    if (!control) return;
+    const attaching = this.videoDeadline === "attach";
+    this.offerRevoked = code === 1008 && /revoked|superseded|video attachment rejected/i.test(reason);
+    // Keep the control handler installed while the supervisor reports ownership or failure.
+    this.clearVideoTimer();
+    if (attaching) this.videoDeadline = "attach";
+    const timer = window.setTimeout(() => {
+      if (this.ws !== control || this.videoTimer !== timer) return;
+      if (attaching && !this.offerRevoked && (code === 1008 || shouldAutoReconnect(code, reason, this.closed))) {
+        this.openSession("single-ws");
+      } else {
+        this.sessionClosed(code, reason);
+      }
+    }, CONTROL_CLOSE_GRACE_MS);
     this.videoTimer = timer;
   }
 
   private clearVideoTimer(): void {
+    this.videoDeadline = null;
     if (this.videoTimer !== null) {
       window.clearTimeout(this.videoTimer);
       this.videoTimer = null;
@@ -468,13 +530,13 @@ export class MirrorClient {
   }
 
   private attachVideo(token: Uint8Array): void {
-    if (!this.ws || this.videoWs || this.videoTimer === null) return;
-    this.waitForVideo(this.ws);
+    if (!this.ws || this.videoWs || this.videoDeadline !== "offer") return;
+    this.waitForVideo("attach");
     let video: WebSocket;
     try {
       video = new WebSocket(this.endpoint("video"));
     } catch {
-      this.openSession("single-ws");
+      this.videoFailed(1006, "Video socket unavailable");
       return;
     }
     video.binaryType = "arraybuffer";
@@ -488,7 +550,7 @@ export class MirrorClient {
         this.txBytesInWindow += packet.byteLength;
         this.totalTxBytes += packet.byteLength;
       } catch {
-        this.openSession("single-ws");
+        this.videoFailed(1006, "Video attachment failed");
       }
     };
     video.onmessage = (event) => {
@@ -498,13 +560,12 @@ export class MirrorClient {
     };
     video.onclose = (event) => {
       if (this.videoWs !== video) return;
-      // Normal closes displace both sockets, including during attachment.
-      if (this.videoTimer !== null && event.code !== 1000 &&
-          (event.code === 1008 || shouldAutoReconnect(event.code, event.reason, this.closed))) {
-        this.openSession("single-ws");
-        return;
+      this.videoWs = null;
+      if (event.code === 1000) {
+        this.sessionClosed(event.code, event.reason);
+      } else {
+        this.videoFailed(event.code, event.reason);
       }
-      this.sessionClosed(event.code, event.reason);
     };
   }
 
@@ -535,7 +596,7 @@ export class MirrorClient {
       this.clearReconnectTimer();
       this.reconnectTimer = window.setTimeout(() => {
         this.reconnectTimer = null;
-        if (!this.closed) this.connect();
+        if (!this.closed) this.openSession("dual-ws");
       }, delayMs);
       this.options.onReconnecting?.(this.reconnectAttempt, delayMs, displayReason);
       return;
@@ -642,9 +703,7 @@ export class MirrorClient {
     this.lastPhysicalWidth = 0;
     this.lastPhysicalHeight = 0;
 
-    this.renderer = new Canvas2DVideoRenderer(nextCanvas, this.rendererOptions);
-    this.rendererReady = true;
-    this.rendererInitPromise = Promise.resolve();
+    this.renderer = this.createRenderer(false);
     this.decoder.setRenderer(this.renderer);
     this.inputCapture.rebindCanvas(nextCanvas);
 
@@ -1020,24 +1079,34 @@ export class MirrorClient {
     this.totalRxBytes = 0;
     this.totalTxBytes = 0;
     this.decoder.close();
+    this.pendingAckSeqs.clear();
     this.renderer.dispose();
+    this.rendererReady = false;
+    this.rendererInitPromise = null;
+    this.lastEmittedDiagnostics = null;
+    this.hasObservedDevicePixels = false;
+    this.lastPhysicalWidth = 0;
+    this.lastPhysicalHeight = 0;
+    this.width = 0;
+    this.height = 0;
   }
 
   private ensureRendererInitialized(): Promise<void> {
     if (this.rendererInitPromise) {
       return this.rendererInitPromise;
     }
-    this.rendererInitPromise = this.renderer
+    const renderer = this.renderer;
+    this.rendererInitPromise = renderer
       .init()
       .then(() => {
-        if (this.closed) return;
+        if (this.closed || this.renderer !== renderer) return;
         this.rendererReady = true;
         this.syncCanvasLayout();
         this.emitDiagnosticsIfChanged();
         this.flushPendingStreamInfo();
       })
       .catch((err) => {
-        if (this.closed) return;
+        if (this.closed || this.renderer !== renderer) return;
         console.warn("[mirror-engine] WebGPU initialization failed; falling back to Canvas2D:", err);
         const claimedCanvas =
           this.renderer instanceof WebGpuVideoRenderer && this.renderer.hasClaimedCanvasContext();
@@ -1259,10 +1328,11 @@ export class MirrorClient {
 
     const nextCaps: ClientCapabilitiesSnapshot = {
       h264: video.h264,
-      hevc420: video.hevc420 && !this.permanentlyDisabledCodecs.has("hevc_420"),
-      hevc422: video.hevc422 && !this.permanentlyDisabledCodecs.has("hevc_422"),
-      hevcMain10: video.hevcMain10 && !this.permanentlyDisabledCodecs.has("hevc_main10"),
-      hevc444: video.hevc444 && !this.permanentlyDisabledCodecs.has("hevc_444"),
+      hevc420: video.hevc420 && !this.permanentlyDisabledCodecs.has("hevc420"),
+      hevc422: video.hevc422 && !this.permanentlyDisabledCodecs.has("hevc422"),
+      hevcMain10: video.hevcMain10 && !this.permanentlyDisabledCodecs.has("hevcMain10"),
+      hevc444TenBit: video.hevc444TenBit && !this.permanentlyDisabledCodecs.has("hevc444TenBit"),
+      hevc444EightBit: video.hevc444EightBit && !this.permanentlyDisabledCodecs.has("hevc444EightBit"),
     };
     const changed =
       !this.hasAnnouncedCapabilities ||
@@ -1270,7 +1340,8 @@ export class MirrorClient {
       nextCaps.hevc420 !== this.probedCaps.hevc420 ||
       nextCaps.hevc422 !== this.probedCaps.hevc422 ||
       nextCaps.hevcMain10 !== this.probedCaps.hevcMain10 ||
-      nextCaps.hevc444 !== this.probedCaps.hevc444;
+      nextCaps.hevc444TenBit !== this.probedCaps.hevc444TenBit ||
+      nextCaps.hevc444EightBit !== this.probedCaps.hevc444EightBit;
 
     this.lastProbedResolutionKey = key;
     if (changed) {
@@ -1304,9 +1375,18 @@ export class MirrorClient {
       return;
     }
 
-    const video = msg.type === "stream_info" || msg.type === "video_frame";
+    const video = msg.type === "stream_info" || msg.type === "video_frame" ||
+      msg.type === "video_channel_attached";
     if (source !== "single" && video !== (source === "video")) return;
+    if (source === "video" && this.videoDeadline === "attach") {
+      this.waitForVideo("firstFrame");
+      this.pipeline.transportMode = "dual-ws";
+      this.options.onPipelineMetrics?.({ ...this.pipeline });
+    }
     switch (msg.type) {
+      case "video_channel_attached":
+        break;
+
       case "video_channel_offer":
         if (source === "control") this.attachVideo(msg.token);
         break;
@@ -1335,6 +1415,8 @@ export class MirrorClient {
           this.height === info.height &&
           this.videoCodec === info.codec;
         const codecStringChanged = this.codecString !== nextCodecString;
+        const materialChange = codecStringChanged &&
+          (this.consecutiveDecodeErrors > 0 || codecFormat(this.codecString) !== codecFormat(nextCodecString));
 
         this.width = info.width;
         this.height = info.height;
@@ -1354,13 +1436,12 @@ export class MirrorClient {
           break;
         }
 
-        if (!sameFormat || !this.decoder.isConfigured()) {
+        if (!sameFormat || materialChange || !this.decoder.isConfigured()) {
           this.consecutiveDecodeErrors = 0;
           this.hevc422BackpressureTimestamps = [];
           this.configureDecoderWithFallback(info);
-        } else if (codecStringChanged && this.consecutiveDecodeErrors > 0) {
-          this.consecutiveDecodeErrors = 0;
-          this.configureDecoderWithFallback(info);
+        } else if (codecStringChanged) {
+          this.decoder.refineCodecString(nextCodecString);
         }
         break;
       }
@@ -1406,14 +1487,12 @@ export class MirrorClient {
       }
 
       case "video_frame": {
-        if (source === "video" && this.videoTimer !== null) {
-          this.clearVideoTimer();
-          this.pipeline.transportMode = "dual-ws";
-          this.options.onPipelineMetrics?.({ ...this.pipeline });
-        }
+        if (source === "video") this.clearVideoTimer();
         const pkt = msg.packet;
         this.bytesInWindow += pkt.payload.byteLength;
         if (!this.rendererReady || !this.decoder.isConfigured()) {
+          this.sendBinary(encodeDecodeAck(pkt.seq, pkt.timestampUs, true));
+          this.droppedFrames++;
           break;
         }
         const tsNum = Number(pkt.timestampUs);
@@ -1424,14 +1503,14 @@ export class MirrorClient {
         });
         if (this.pendingAckSeqs.size >= 64) {
           const oldestKey = this.pendingAckSeqs.keys().next().value;
-          if (oldestKey !== undefined) this.pendingAckSeqs.delete(oldestKey);
+          if (oldestKey !== undefined) this.retireFrame(oldestKey);
         }
         this.pendingAckSeqs.set(tsNum, {
           seq: pkt.seq, timestampUs: pkt.timestampUs, submittedAt: performance.now(),
         });
         const result = this.decoder.decode(chunk);
         if (result !== "decoded") {
-          this.pendingAckSeqs.delete(tsNum);
+          this.retireFrame(tsNum);
           this.droppedFrames += 1;
           if (result === "dropped_backpressure") {
             this.requestKeyframe();
@@ -1453,6 +1532,19 @@ export class MirrorClient {
         }
         break;
       }
+    }
+  }
+
+  private retireFrame(timestamp: number): void {
+    const ack = this.pendingAckSeqs.get(timestamp);
+    if (!ack) return;
+    this.pendingAckSeqs.delete(timestamp);
+    this.sendBinary(encodeDecodeAck(ack.seq, ack.timestampUs, true));
+  }
+
+  private retirePendingFrames(except?: number): void {
+    for (const timestamp of this.pendingAckSeqs.keys()) {
+      if (timestamp !== except) this.retireFrame(timestamp);
     }
   }
 
@@ -1479,7 +1571,7 @@ export class MirrorClient {
     };
 
     try {
-      this.pendingAckSeqs.clear();
+      this.retirePendingFrames();
       this.pipeline.decodeMs = 0;
       this.pipeline.renderMs = 0;
       this.decoder.configure(config);
@@ -1521,12 +1613,17 @@ export class MirrorClient {
   }
 
   private downgradeCodec(failed: VideoCodecWire): void {
-    if (failed === "h264" || this.permanentlyDisabledCodecs.has(failed)) return;
-    this.permanentlyDisabledCodecs.add(failed);
-    const key = {
-      hevc_420: "hevc420", hevc_422: "hevc422", hevc_main10: "hevcMain10", hevc_444: "hevc444",
-    } as const;
-    this.probedCaps = { ...this.probedCaps, [key[failed]]: false };
+    if (failed === "h264") return;
+    const key = ({
+      hevc_420: "hevc420",
+      hevc_422: "hevc422",
+      hevc_main10: "hevcMain10",
+      hevc_444: (parseInt(this.codecString.split(".")[4], 16) & 0x02) !== 0
+        ? "hevc444EightBit" : "hevc444TenBit",
+    } as const)[failed];
+    if (this.permanentlyDisabledCodecs.has(key)) return;
+    this.permanentlyDisabledCodecs.add(key);
+    this.probedCaps = { ...this.probedCaps, [key]: false };
     this.hevc422BackpressureTimestamps = [];
     this.options.onCapabilitiesProbed?.(this.probedCaps);
     this.sendCapabilities();

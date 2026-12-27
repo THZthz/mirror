@@ -48,8 +48,8 @@ export class Canvas2DVideoRenderer implements VideoRenderer {
     }
   }
 
-  render(frame: VideoFrame): void {
-    if (this.disposed) return;
+  render(frame: VideoFrame): boolean {
+    if (this.disposed) return false;
     const srcW = frame.displayWidth;
     const srcH = frame.displayHeight;
     this.sourceWidth = srcW;
@@ -58,18 +58,22 @@ export class Canvas2DVideoRenderer implements VideoRenderer {
 
     const drawW = this.targetWidth > 0 ? this.targetWidth : srcW;
     const drawH = this.targetHeight > 0 ? this.targetHeight : srcH;
-    if (drawW <= 0 || drawH <= 0) {
-      return;
+    if (srcW <= 0 || srcH <= 0 || drawW <= 0 || drawH <= 0) {
+      return false;
     }
 
     if (this.canvas.width !== drawW || this.canvas.height !== drawH) {
       this.canvas.width = drawW;
       this.canvas.height = drawH;
     }
-    if (!this.ctx) {
-      this.ctx = this.canvas.getContext("2d", { alpha: false });
+    try {
+      this.ctx ??= this.canvas.getContext("2d", { alpha: false });
+      if (!this.ctx || this.ctx.isContextLost?.()) return false;
+      this.ctx.drawImage(frame, 0, 0, drawW, drawH);
+      return true;
+    } catch {
+      return false;
     }
-    this.ctx?.drawImage(frame, 0, 0, drawW, drawH);
   }
 
   rerenderLastFrame(): boolean {

@@ -292,7 +292,12 @@ def parse_local_addresses(ifconfig: str, hardware_ports: str) -> list[LocalAddre
             continue
         device, flags_text = header.groups()
         flags = flags_text.split(",")
-        if "UP" not in flags or "LOOPBACK" in flags:
+        if (
+            "UP" not in flags
+            or "LOOPBACK" in flags
+            or "POINTOPOINT" in flags
+            or device.startswith(("utun", "ppp", "ipsec"))
+        ):
             continue
         status = re.search(r"(?m)^\s*status:\s*(\S+)", block)
         if status and status.group(1) != "active":

@@ -59,6 +59,7 @@ objc2-video-toolbox = "0.3.2"
 objc2-io-kit = "0.3.2"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 proptest = "1"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

@@ -36,7 +36,7 @@ use tracing::{debug, info, warn};
 use super::power::DisplayWakeGuard;
 use super::{
     CaptureError, CaptureReconfigure, CaptureSource, CapturedFrame, DisplayGeometry, DisplayInfo,
-    FrameBuffer,
+    FrameBuffer, FrameOrigin,
 };
 use crate::config::{ColorRange, ConnectionProfile, ResolutionScale};
 use crate::encode::VideoCodec;
@@ -75,8 +75,42 @@ impl std::fmt::Debug for SendPixelBuffer {
     }
 }
 
+struct CaptureFrames<T> {
+    generation: u64,
+    updating: bool,
+    latest: Option<T>,
+}
+
+impl<T> CaptureFrames<T> {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            updating: false,
+            latest: None,
+        }
+    }
+
+    fn begin_update(&mut self) {
+        self.updating = true;
+        self.latest = None;
+    }
+
+    fn accept_configuration(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.updating = false;
+    }
+
+    fn publish(&mut self, generation: u64, frame: T) -> bool {
+        if self.updating || self.generation != generation {
+            return false;
+        }
+        self.latest = Some(frame);
+        true
+    }
+}
+
 struct SharedCaptureState {
-    latest: Option<PendingFrame>,
+    frames: CaptureFrames<PendingFrame>,
     stopped_error: Option<String>,
     closed: bool,
     last_screen_status: Option<SCFrameStatus>,
@@ -112,8 +146,11 @@ define_class!(
             if output_type == SCStreamOutputType::Screen {
                 let status = screen_frame_status(sample_buffer);
                 let (lock, _) = &*self.ivars().state;
-                {
+                let generation = {
                     let mut guard = lock.lock().expect("capture state lock poisoned");
+                    if guard.closed || guard.frames.updating {
+                        return;
+                    }
                     if status != guard.last_screen_status {
                         // Idle/complete can alternate frequently on a normal desktop; only log unusual states.
                         if status.is_some_and(|s| {
@@ -123,7 +160,8 @@ define_class!(
                         }
                         guard.last_screen_status = status;
                     }
-                }
+                    guard.frames.generation
+                };
                 if status.is_some_and(|s| s != SCFrameStatus::Complete) {
                     return;
                 }
@@ -163,13 +201,17 @@ define_class!(
                 let ivars = self.ivars();
                 let (lock, cv) = &*ivars.state;
                 let mut guard = lock.lock().expect("capture state lock poisoned");
-                guard.latest = Some(PendingFrame {
-                    pixel_buffer: SendPixelBuffer(image_buf),
-                    width,
-                    height,
-                    captured_at: Instant::now(),
-                });
-                cv.notify_one();
+                if guard.frames.publish(
+                    generation,
+                    PendingFrame {
+                        pixel_buffer: SendPixelBuffer(image_buf),
+                        width,
+                        height,
+                        captured_at: Instant::now(),
+                    },
+                ) {
+                    cv.notify_one();
+                }
             }
         }
     }
@@ -313,7 +355,7 @@ fn display_info_for_id(display_id: u32, index: usize, hidpi: bool) -> DisplayInf
 struct ActiveStream {
     stream: Retained<SCStream>,
     _delegate: Retained<CaptureDelegate>,
-    _video_queue: DispatchRetained<DispatchQueue>,
+    video_queue: DispatchRetained<DispatchQueue>,
     state: Arc<(Mutex<SharedCaptureState>, Condvar)>,
 }
 
@@ -323,6 +365,7 @@ impl ActiveStream {
         {
             let mut guard = lock.lock().expect("capture state lock poisoned");
             guard.closed = true;
+            guard.frames.begin_update();
             cv.notify_all();
         }
         let (tx, rx) = mpsc::sync_channel::<()>(1);
@@ -348,6 +391,14 @@ fn candidate_pixel_formats(codec: VideoCodec, color_range: ColorRange) -> &'stat
         (VideoCodec::HevcMain10, ColorRange::Video) => &[
             kCVPixelFormatType_ARGB2101010LEPacked,
             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        ],
+        (VideoCodec::Hevc444EightBit, ColorRange::Full) => &[
+            kCVPixelFormatType_444YpCbCr8BiPlanarFullRange,
+            kCVPixelFormatType_32BGRA,
+        ],
+        (VideoCodec::Hevc444EightBit, ColorRange::Video) => &[
+            kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange,
+            kCVPixelFormatType_32BGRA,
         ],
         (VideoCodec::Hevc444, ColorRange::Full) => &[
             kCVPixelFormatType_444YpCbCr10BiPlanarFullRange,
@@ -631,7 +682,7 @@ fn start_sc_stream(
         let config = stream_configuration(geometry, fps, hidpi, pixel_format, shows_cursor);
         let state = Arc::new((
             Mutex::new(SharedCaptureState {
-                latest: None,
+                frames: CaptureFrames::new(),
                 stopped_error: None,
                 closed: false,
                 last_screen_status: None,
@@ -714,7 +765,7 @@ fn start_sc_stream(
                     ActiveStream {
                         stream,
                         _delegate: delegate,
-                        _video_queue: video_queue,
+                        video_queue,
                         state,
                     },
                     pixel_format,
@@ -796,21 +847,46 @@ impl CaptureSource for ScreenCaptureKitSource {
                     };
                     let _ = tx.send(result);
                 });
-                if self.shows_cursor != req.shows_cursor
-                    && let Ok(mut state) = self.active.state.0.lock()
-                {
-                    state.latest = None;
+                let composition_changed = self.shows_cursor != req.shows_cursor;
+                if composition_changed {
+                    self.active
+                        .state
+                        .0
+                        .lock()
+                        .expect("capture state lock poisoned")
+                        .frames
+                        .begin_update();
                 }
                 unsafe {
                     self.active
                         .stream
                         .updateConfiguration_completionHandler(&config, Some(&completion));
                 }
-                rx.recv_timeout(Duration::from_secs(2)).map_err(|_| {
-                    CaptureError::StreamFailed("timed out updating SCStream configuration".into())
-                })??;
+                let Ok(result) = rx.recv_timeout(Duration::from_secs(2)) else {
+                    let err = CaptureError::StreamFailed(
+                        "timed out updating SCStream configuration".into(),
+                    );
+                    // A late completion could change this stream's composition at any time.
+                    self.active.stop();
+                    self.try_restore_previous_stream(&err);
+                    return Err(err);
+                };
+                if composition_changed {
+                    // The serial output queue drains callbacks already enqueued by ScreenCaptureKit
+                    // before admitting samples for the accepted configuration.
+                    let state = &self.active.state;
+                    self.active.video_queue.exec_sync(|| {
+                        state
+                            .0
+                            .lock()
+                            .expect("capture state lock poisoned")
+                            .frames
+                            .accept_configuration();
+                    });
+                }
+                result?;
                 self.fps = req.fps;
-                if self.shows_cursor != req.shows_cursor {
+                if composition_changed {
                     self.shows_cursor = req.shows_cursor;
                     // A still refresh must use a frame with the active cursor composition.
                     self.last_sent_buffer = None;
@@ -877,7 +953,11 @@ impl CaptureSource for ScreenCaptureKitSource {
             timeout
         };
 
-        if !immediate && guard.latest.is_none() && guard.stopped_error.is_none() && !guard.closed {
+        if !immediate
+            && guard.frames.latest.is_none()
+            && guard.stopped_error.is_none()
+            && !guard.closed
+        {
             let (next_guard, _) = cv
                 .wait_timeout(guard, wait_duration)
                 .expect("capture condvar poisoned");
@@ -888,13 +968,13 @@ impl CaptureSource for ScreenCaptureKitSource {
             return Err(CaptureError::StreamFailed(err));
         }
 
-        if guard.closed && guard.latest.is_none() {
+        if guard.closed && guard.frames.latest.is_none() {
             return Err(CaptureError::StreamFailed(
                 "capture stream is closed".into(),
             ));
         }
 
-        if let Some(pending) = guard.latest.take() {
+        if let Some(pending) = guard.frames.latest.take() {
             drop(guard);
             let seq = self.seq;
             self.seq += 1;
@@ -911,7 +991,8 @@ impl CaptureSource for ScreenCaptureKitSource {
                     .as_micros() as u64,
                 width: pending.width,
                 height: pending.height,
-                still_refresh: false,
+                origin: FrameOrigin::Live,
+                force_idr: false,
                 buffer: FrameBuffer::PixelBuffer(pending.pixel_buffer),
             }));
         }
@@ -944,7 +1025,8 @@ impl CaptureSource for ScreenCaptureKitSource {
                 timestamp_us: self.started_at.elapsed().as_micros() as u64,
                 width: self.geometry.pixel_width,
                 height: self.geometry.pixel_height,
-                still_refresh: force_idr,
+                origin: FrameOrigin::Retained,
+                force_idr,
                 buffer: FrameBuffer::PixelBuffer(buf),
             }));
         }
@@ -1039,6 +1121,32 @@ mod tests {
     }
 
     #[test]
+    fn serial_configuration_boundary_excludes_queued_and_in_progress_frames() {
+        let queue = DispatchQueue::new("dev.mirror.test.capture", DispatchQueueAttr::SERIAL);
+        let frames = Arc::new(Mutex::new(CaptureFrames::new()));
+        let generation = frames.lock().unwrap().generation;
+        assert!(frames.lock().unwrap().publish(generation, 1));
+        frames.lock().unwrap().begin_update();
+        let queued = frames.clone();
+        queue.exec_async(move || {
+            queued.lock().unwrap().publish(generation, 2);
+        });
+        let mut at_boundary = None;
+        queue.exec_sync(|| {
+            let mut state = frames.lock().unwrap();
+            at_boundary = state.latest.take();
+            state.accept_configuration();
+        });
+        assert!(at_boundary.is_none());
+        let mut state = frames.lock().unwrap();
+        assert!(!state.publish(generation, 3));
+        assert!(state.latest.is_none());
+        let accepted = state.generation;
+        assert!(state.publish(accepted, 4));
+        assert_eq!(state.latest.take(), Some(4));
+    }
+
+    #[test]
     fn still_refresh_idr_cooldown_throttles_bursts() {
         let t0 = Instant::now();
         assert!(allow_still_refresh_idr(None, t0, STILL_REFRESH_COOLDOWN));
@@ -1074,6 +1182,14 @@ mod tests {
         assert_eq!(
             formats(VideoCodec::HevcMain10, ColorRange::Video),
             ["l10r", "420v"]
+        );
+        assert_eq!(
+            formats(VideoCodec::Hevc444EightBit, ColorRange::Full),
+            ["444f", "BGRA"]
+        );
+        assert_eq!(
+            formats(VideoCodec::Hevc444EightBit, ColorRange::Video),
+            ["444v", "BGRA"]
         );
         assert_eq!(
             formats(VideoCodec::Hevc444, ColorRange::Full),

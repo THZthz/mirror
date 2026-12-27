@@ -474,8 +474,8 @@ export class WebGpuVideoRenderer implements VideoRenderer {
     }
   }
 
-  render(frame: VideoFrame): void {
-    if (this.disposed) return;
+  render(frame: VideoFrame): boolean {
+    if (this.disposed) return false;
     const srcW = frame.displayWidth;
     const srcH = frame.displayHeight;
     this.sourceWidth = srcW;
@@ -483,40 +483,40 @@ export class WebGpuVideoRenderer implements VideoRenderer {
     this.frameColorSpace = extractFrameColorSpace(frame);
 
     if (!this.ready || !this.device || !this.context || !this.pipelines || !this.sampler) {
-      return;
+      return false;
     }
     if (srcW <= 0 || srcH <= 0) {
-      return;
-    }
-
-    const dstW = this.clampDimension(this.targetWidth > 0 ? this.targetWidth : srcW);
-    const dstH = this.clampDimension(this.targetHeight > 0 ? this.targetHeight : srcH);
-    if (this.canvas.width !== dstW || this.canvas.height !== dstH) {
-      this.canvas.width = dstW;
-      this.canvas.height = dstH;
-    }
-
-    const filter = selectActiveFilter(srcW, srcH, dstW, dstH, this.options.scalingMode);
-    this.activeFilter = filter;
-    // Only automatic native-size rendering selects passthrough.
-    const direct = filter === "passthrough" && this.options.casSharpness === 0;
-    if (direct) {
-      this.destroyResampledTexture();
-    } else {
-      this.ensureResampledTexture(dstW, dstH);
-    }
-
-    if (filter === "lanczos2") {
-      this.ensureIntermediateTexture(dstW, srcH);
-    } else {
-      this.destroyIntermediateTexture();
-    }
-
-    if (!direct && (!this.resampledTexView || !this.casBindGroup)) {
-      return;
+      return false;
     }
 
     try {
+      const dstW = this.clampDimension(this.targetWidth > 0 ? this.targetWidth : srcW);
+      const dstH = this.clampDimension(this.targetHeight > 0 ? this.targetHeight : srcH);
+      if (this.canvas.width !== dstW || this.canvas.height !== dstH) {
+        this.canvas.width = dstW;
+        this.canvas.height = dstH;
+      }
+
+      const filter = selectActiveFilter(srcW, srcH, dstW, dstH, this.options.scalingMode);
+      this.activeFilter = filter;
+      // Only automatic native-size rendering selects passthrough.
+      const direct = filter === "passthrough" && this.options.casSharpness === 0;
+      if (direct) {
+        this.destroyResampledTexture();
+      } else {
+        this.ensureResampledTexture(dstW, dstH);
+      }
+
+      if (filter === "lanczos2") {
+        this.ensureIntermediateTexture(dstW, srcH);
+      } else {
+        this.destroyIntermediateTexture();
+      }
+
+      if (!direct && (!this.resampledTexView || !this.casBindGroup || !this.casUniformBuf)) {
+        return false;
+      }
+
       const extTex = this.device.importExternalTexture({
         source: frame,
         colorSpace: "srgb",
@@ -525,7 +525,7 @@ export class WebGpuVideoRenderer implements VideoRenderer {
       const encoder = this.device.createCommandEncoder();
 
       const target = direct ? this.context.getCurrentTexture().createView() : this.resampledTexView;
-      if (!target) return;
+      if (!target) return false;
       if (filter === "lanczos2" && this.intermediateTexView && this.lanczosVBindGroup) {
         this.writeUniform4(this.lanczosHUniformBuf!, dstW, 0, 0, 0);
         this.writeUniform4(this.lanczosVUniformBuf!, dstH, 0, 0, 0);
@@ -607,8 +607,10 @@ export class WebGpuVideoRenderer implements VideoRenderer {
       if (!direct) this.encodeCasPass(encoder, false);
       this.submit(this.device, encoder);
       this.direct = direct;
+      return true;
     } catch (err) {
       console.warn("[mirror-renderer] WebGPU render failed:", err);
+      return false;
     }
   }
 

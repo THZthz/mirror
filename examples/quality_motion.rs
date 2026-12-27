@@ -1,5 +1,5 @@
 //! Synthetic desktop encoder quality probe. No capture permission or desktop content required.
-use mirror::capture::{CapturedFrame, FrameBuffer};
+use mirror::capture::{CapturedFrame, FrameBuffer, FrameOrigin};
 use mirror::encode::{EncoderConfig, VideoCodec, create_platform_encoder};
 use std::{env, fs, io::Write, path::Path, time::Instant};
 
@@ -68,7 +68,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             timestamp_us: i as u64 * 1_000_000 / u64::from(FPS),
             width: W as u32,
             height: H as u32,
-            still_refresh: i == 195,
+            origin: FrameOrigin::Live,
+            force_idr: i == 195,
             buffer: FrameBuffer::BgraBytes {
                 stride: (W * 4) as u32,
                 data,

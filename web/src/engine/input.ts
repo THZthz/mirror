@@ -121,6 +121,7 @@ export class InputCaptureController {
   private readonly activePointers = new Map<number, { buttons: number; point: NormalizedPoint }>();
   private moveEvent: "pointerrawupdate" | "pointermove" = "pointermove";
   private canvasRect: DOMRect | null = null;
+  private measuredAt = -Infinity;
   private rectObserver: ResizeObserver | null = null;
   private pendingMove: NormalizedPoint | null = null;
   private moveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -284,8 +285,12 @@ export class InputCaptureController {
     this.canvasRect = null;
   };
 
-  private getPoint(e: PointerEvent): NormalizedPoint {
-    this.canvasRect ??= this.canvas.getBoundingClientRect();
+  private getPoint(e: PointerEvent, buttonEvent = false): NormalizedPoint {
+    const now = performance.now();
+    if (buttonEvent || !this.canvasRect || now - this.measuredAt >= MOVE_INTERVAL_MS) {
+      this.canvasRect = this.canvas.getBoundingClientRect();
+      this.measuredAt = now;
+    }
     return normalizeClientPoint(e.clientX, e.clientY, this.canvasRect);
   }
 
@@ -480,11 +485,12 @@ export class InputCaptureController {
   private handlePointerMove = (event: Event): void => {
     if (this.paused()) return;
     const e = event as PointerEvent;
-    const point = this.getPoint(e);
     const pointer = this.activePointers.get(e.pointerId);
+    const buttonChange = pointer !== undefined && e.buttons !== undefined && e.buttons !== pointer.buttons;
+    const point = this.getPoint(e, buttonChange);
     if (pointer) {
       pointer.point = point;
-      if (e.buttons !== undefined && e.buttons !== pointer.buttons) {
+      if (buttonChange) {
         this.flushMove();
         this.reconcileModifiers(e);
         this.setPointerButtons(e.pointerId, e.buttons, point);
@@ -506,7 +512,7 @@ export class InputCaptureController {
       // Ignore synthetic events without active pointer IDs.
     }
     this.reconcileModifiers(e);
-    this.setPointerButtons(e.pointerId, e.buttons || BUTTON_MASKS[e.button], this.getPoint(e));
+    this.setPointerButtons(e.pointerId, e.buttons || BUTTON_MASKS[e.button], this.getPoint(e, true));
   };
 
   private setPointerButtons(pointerId: number, buttons: number, point: NormalizedPoint): void {
@@ -534,7 +540,7 @@ export class InputCaptureController {
     e.preventDefault();
     this.flushMove();
     this.reconcileModifiers(e);
-    this.releasePointer(e.pointerId, this.getPoint(e));
+    this.releasePointer(e.pointerId, this.getPoint(e, true));
   };
 
   private handlePointerCancel = (e: PointerEvent): void => {

@@ -65,6 +65,13 @@ fn default_codec_string_for_config(codec: VideoCodec, width: u32, height: u32) -
                 "hvc1.2.4.L120.B0"
             }
         }
+        VideoCodec::Hevc444EightBit => {
+            if high_res {
+                "hvc1.4.10.L153.BE.8"
+            } else {
+                "hvc1.4.10.L120.BE.8"
+            }
+        }
         VideoCodec::Hevc444 => {
             if high_res {
                 "hvc1.4.10.L153.BC.8"
@@ -127,6 +134,29 @@ impl CallbackState {
         Ok(index)
     }
 
+    fn reserve_or_complete(
+        &self,
+        timeout: Duration,
+        complete: impl FnOnce() -> Result<(), EncodeError>,
+    ) -> Result<usize, EncodeError> {
+        match self.reserve(timeout) {
+            Err(EncodeError::Timeout) => {
+                complete()?;
+                self.reserve(Duration::ZERO)
+            }
+            result => result,
+        }
+    }
+
+    fn needs_completion(&self, now: Instant) -> bool {
+        let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue
+            .submitted
+            .iter()
+            .flatten()
+            .any(|at| now.saturating_duration_since(*at) >= SLOT_TIMEOUT)
+    }
+
     fn finish(&self, slot: usize, result: Result<Option<EncodedFrame>, EncodeError>) {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         // A synchronous drop can be reported by both encode_frame and its callback.
@@ -137,7 +167,11 @@ impl CallbackState {
         match result {
             Ok(Some(frame)) => queue.ready.push(frame),
             Ok(None) => (),
-            Err(err) => queue.error = Some(err),
+            Err(err) => {
+                // A queued keyframe preceding this failure cannot establish recovery.
+                queue.ready.clear();
+                queue.error = Some(err);
+            }
         }
         self.slot_available.notify_one();
     }
@@ -164,6 +198,7 @@ pub struct VideoToolboxEncoder {
     closed: bool,
     shared_state: Arc<CallbackState>,
     config: EncoderConfig,
+    bounded_delay: bool,
     force_next_keyframe: bool,
     last_pts_us: Option<u64>,
 }
@@ -181,20 +216,12 @@ impl VideoToolboxEncoder {
             });
         }
 
-        if config.codec == VideoCodec::Hevc444 {
-            // Probe profile strings at runtime so an SDK without exported constants can load the binary.
-            return Self::try_profile(config, Some("HEVC_Main44410_AutoLevel")).or_else(|err| {
-                debug!(?err, "HEVC 4:4:4 10-bit unavailable, probing 8-bit");
-                Self::try_profile(config, Some("HEVC_Main444_AutoLevel"))
-            });
-        }
-        Self::try_profile(config, None)
-    }
-
-    fn try_profile(
-        config: EncoderConfig,
-        profile: Option<&'static str>,
-    ) -> Result<Self, EncodeError> {
+        // Each attempt targets only the negotiated profile, including its bit depth.
+        let profile = match config.codec {
+            VideoCodec::Hevc444 => Some("HEVC_Main44410_AutoLevel"),
+            VideoCodec::Hevc444EightBit => Some("HEVC_Main444_AutoLevel"),
+            _ => None,
+        };
         Self::create_session(config, profile, true).or_else(|err| {
             debug!(?err, codec = ?config.codec, "retrying VideoToolbox without EnableLowLatencyRateControl");
             Self::create_session(config, profile, false)
@@ -211,8 +238,7 @@ impl VideoToolboxEncoder {
         let shared_state = Arc::new(CallbackState::new(config.codec, default_codec_string));
         // VideoToolbox borrows this allocation until invalidate returns. The encoder owns its Arc.
         let callback_state = Arc::as_ptr(&shared_state).cast_mut();
-        let allow_software_fallback =
-            config.allow_software_fallback && config.codec != VideoCodec::Hevc444;
+        let allow_software_fallback = config.allow_software_fallback && profile.is_none();
         let encoder_spec = build_encoder_spec(allow_software_fallback, low_latency);
         let codec_type = if config.codec.is_hevc() {
             kCMVideoCodecType_HEVC
@@ -238,11 +264,12 @@ impl VideoToolboxEncoder {
 
         let session = NonNull::new(raw_session).ok_or(EncodeError::VideoToolbox(status))?;
         // Install the teardown guard before any fallible configuration or preparation.
-        let encoder = Self {
+        let mut encoder = Self {
             session: unsafe { CFRetained::from_raw(session) },
             closed: false,
             shared_state,
             config,
+            bounded_delay: false,
             force_next_keyframe: true,
             last_pts_us: None,
         };
@@ -269,6 +296,7 @@ impl VideoToolboxEncoder {
             enable_low_latency_rate_control = low_latency,
             max_allowed_frame_qp = ?config.max_allowed_frame_qp,
             max_allowed_frame_qp_accepted = qp_accepted,
+            bounded_delay = encoder.bounded_delay,
             profile,
             allow_software_fallback,
             "VideoToolbox compression session initialized"
@@ -285,7 +313,7 @@ impl VideoToolboxEncoder {
         Ok(())
     }
 
-    fn configure_session(&self, profile: Option<&'static str>) -> Result<bool, EncodeError> {
+    fn configure_session(&mut self, profile: Option<&'static str>) -> Result<bool, EncodeError> {
         unsafe {
             self.set_property(kVTCompressionPropertyKey_RealTime, CFBoolean::new(true))?;
             self.set_property(
@@ -293,13 +321,6 @@ impl VideoToolboxEncoder {
                 CFBoolean::new(false),
             )?;
             self.apply_fps(self.config.fps)?;
-            // Limit frame buffering inside the encoder for low latency; ignore if unsupported on SW fallback.
-            if let Err(err) = self.set_property(
-                kVTCompressionPropertyKey_MaxFrameDelayCount,
-                &CFNumber::new_i32(1),
-            ) {
-                debug!(?err, "MaxFrameDelayCount not accepted by encoder");
-            }
             match self.config.codec {
                 VideoCodec::H264 => {
                     self.set_property(
@@ -323,10 +344,12 @@ impl VideoToolboxEncoder {
                         kVTProfileLevel_HEVC_Main10_AutoLevel,
                     )?;
                 }
-                VideoCodec::Hevc444 => {
-                    let name = profile.ok_or(EncodeError::UnsupportedProfile(self.config.codec))?;
-                    let value = CFString::from_static_str(name);
-                    self.set_property(kVTCompressionPropertyKey_ProfileLevel, &value)?;
+                VideoCodec::Hevc422 | VideoCodec::Hevc444 | VideoCodec::Hevc444EightBit => {
+                    let name = profile.map(CFString::from_static_str);
+                    let value = name
+                        .as_deref()
+                        .unwrap_or(kVTProfileLevel_HEVC_Main42210_AutoLevel);
+                    self.set_property(kVTCompressionPropertyKey_ProfileLevel, value)?;
                     // Some encoders accept unknown profile names but select Main instead.
                     let mut raw: *mut CFType = std::ptr::null_mut();
                     let status = VTSessionCopyProperty(
@@ -340,18 +363,20 @@ impl VideoToolboxEncoder {
                         || readback
                             .as_deref()
                             .and_then(|v| v.downcast_ref::<CFString>())
-                            != Some(&value)
+                            != Some(value)
                     {
                         return Err(EncodeError::UnsupportedProfile(self.config.codec));
                     }
                 }
-                VideoCodec::Hevc422 => {
-                    self.set_property(
-                        kVTCompressionPropertyKey_ProfileLevel,
-                        kVTProfileLevel_HEVC_Main42210_AutoLevel,
-                    )?;
-                }
             }
+
+            self.bounded_delay = self
+                .set_property(
+                    kVTCompressionPropertyKey_MaxFrameDelayCount,
+                    &CFNumber::new_i32(1),
+                )
+                .inspect_err(|err| debug!(?err, "Using synchronous VideoToolbox submission"))
+                .is_ok();
 
             // Lock VUI color metadata to BT.709 primaries/matrix with sRGB transfer (falling back
             // to BT.709 transfer). Software fallback encoders may treat these as read-only.
@@ -453,7 +478,7 @@ impl VideoToolboxEncoder {
         Ok(())
     }
 
-    fn submit_frame(&mut self, frame: &CapturedFrame) -> Result<CMTime, EncodeError> {
+    fn submit_frame(&mut self, frame: &CapturedFrame) -> Result<(), EncodeError> {
         if self.closed {
             return Err(EncodeError::Closed);
         }
@@ -484,7 +509,7 @@ impl VideoToolboxEncoder {
             epoch: 0,
         };
 
-        let force_key = self.force_next_keyframe || frame.still_refresh;
+        let force_key = self.force_next_keyframe || frame.force_idr;
 
         let frame_props: Option<CFRetained<CFDictionary>> = if force_key {
             let key: &CFString = unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame };
@@ -496,7 +521,9 @@ impl VideoToolboxEncoder {
         };
 
         // Reserve before calling into VT, which can invoke the callback inline.
-        let slot = self.shared_state.reserve(SLOT_TIMEOUT)?;
+        let slot = self
+            .shared_state
+            .reserve_or_complete(SLOT_TIMEOUT, || self.complete_pending())?;
         let mut info_flags = VTEncodeInfoFlags::empty();
         let status = unsafe {
             self.session.encode_frame(
@@ -516,7 +543,20 @@ impl VideoToolboxEncoder {
         } else {
             self.force_next_keyframe = false;
         }
-        Ok(pts)
+        Ok(())
+    }
+
+    /// Complete all submissions without invalidating the session or consuming queued output.
+    fn complete_pending(&self) -> Result<(), EncodeError> {
+        if self.closed {
+            return Err(EncodeError::Closed);
+        }
+        // Callbacks acquire the queue lock while completion waits for them.
+        let status = unsafe { self.session.complete_frames(kCMTimeInvalid) };
+        if status != 0 {
+            return Err(EncodeError::VideoToolbox(status));
+        }
+        Ok(())
     }
 
     fn shutdown(&mut self) -> Result<(), EncodeError> {
@@ -542,11 +582,17 @@ static SLOT_IDS: [usize; MAX_INFLIGHT_FRAMES] = [0, 1];
 
 impl VideoEncoder for VideoToolboxEncoder {
     fn submit(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError> {
+        if !self.bounded_delay {
+            return self.encode(frame);
+        }
         self.submit_frame(frame)?;
         self.drain_ready()
     }
 
     fn drain_ready(&mut self) -> Result<Vec<EncodedFrame>, EncodeError> {
+        if !self.closed && self.shared_state.needs_completion(Instant::now()) {
+            self.complete_pending()?;
+        }
         self.shared_state.drain()
     }
 
@@ -570,12 +616,9 @@ impl VideoEncoder for VideoToolboxEncoder {
     }
 
     fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError> {
-        let pts = self.submit_frame(frame)?;
-        let status = unsafe { self.session.complete_frames(pts) };
-        if status != 0 {
-            return Err(EncodeError::VideoToolbox(status));
-        }
-        self.drain_ready()
+        self.submit_frame(frame)?;
+        self.complete_pending()?;
+        self.shared_state.drain()
     }
 
     fn flush(&mut self) -> Result<Vec<EncodedFrame>, EncodeError> {
@@ -775,16 +818,12 @@ fn encoded_sample(
 fn matches_requested_profile(codec: VideoCodec, actual: Option<&str>) -> bool {
     let actual = actual.unwrap_or_default();
     match codec {
+        VideoCodec::H264 => actual.starts_with("avc1."),
+        VideoCodec::Hevc420 => actual.starts_with("hvc1.1."),
         VideoCodec::HevcMain10 => actual.starts_with("hvc1.2."),
-        VideoCodec::Hevc444 => {
-            actual.starts_with("hvc1.4.")
-                && actual
-                    .split('.')
-                    .nth(4)
-                    .and_then(|b| u8::from_str_radix(b, 16).ok())
-                    .is_some_and(|b| matches!(b & 0x0f, 0x0c | 0x0e))
+        VideoCodec::Hevc422 | VideoCodec::Hevc444 | VideoCodec::Hevc444EightBit => {
+            VideoCodec::hevc_rext_profile(actual) == Some(codec)
         }
-        _ => true,
     }
 }
 
@@ -843,22 +882,26 @@ fn extract_annex_b(
     if total_len == 0 {
         return None;
     }
-    let (length_size, params, codec_string) = unsafe { sample_buffer.format_description() }
-        .and_then(|desc| {
-            if codec.is_hevc() {
-                extract_hevc_parameter_sets(&desc, keyframe)
-            } else {
-                extract_h264_parameter_sets(&desc, keyframe)
-            }
-        })
-        .unwrap_or((4, Vec::new(), None));
+    let desc = unsafe { sample_buffer.format_description() }?;
+    let (length_size, params, codec_string) =
+        extract_parameter_sets(&desc, codec.is_hevc(), keyframe)?;
     let mut out = AnnexB::with_capacity(params.len() + total_len);
     out.0.extend_from_slice(&params);
+    append_sample(&mut out, &buffer, total_len, length_size)?;
+    Some((out, codec_string))
+}
+
+fn append_sample(
+    out: &mut AnnexB,
+    buffer: &CMBlockBuffer,
+    total_len: usize,
+    length_size: usize,
+) -> Option<()> {
     match length_size {
         4 => {
             // Four-byte lengths occupy exactly the space needed for Annex-B start codes.
             let start = out.0.len();
-            append_block(&mut out.0, &buffer, 0, total_len)?;
+            append_block(&mut out.0, buffer, 0, total_len)?;
             replace_nal_lengths(&mut out.0[start..])?;
         }
         1 | 2 => {
@@ -870,7 +913,11 @@ fn extract_annex_b(
                     return None;
                 }
                 let status = unsafe {
-                    buffer.copy_data_bytes(offset, length_size, NonNull::from(&mut dst[0]).cast())
+                    buffer.copy_data_bytes(
+                        offset,
+                        length_size,
+                        NonNull::new(dst.as_mut_ptr())?.cast(),
+                    )
                 };
                 if status != 0 {
                     return None;
@@ -881,13 +928,13 @@ fn extract_annex_b(
                     return None;
                 }
                 out.0.extend_from_slice(&ANNEX_B_START_CODE);
-                append_block(&mut out.0, &buffer, offset, size)?;
+                append_block(&mut out.0, buffer, offset, size)?;
                 offset += size;
             }
         }
         _ => return None,
     }
-    Some((out, codec_string))
+    Some(())
 }
 
 /// CoreMedia also handles samples spanning multiple discontiguous memory blocks.
@@ -923,122 +970,105 @@ fn replace_nal_lengths(mut data: &mut [u8]) -> Option<()> {
     Some(())
 }
 
-fn extract_h264_parameter_sets(
-    format_desc: &CMFormatDescription,
-    include_bytes: bool,
-) -> Option<(usize, Vec<u8>, Option<String>)> {
-    let mut param_count: usize = 0;
-    let mut nal_header_len: i32 = 4;
-
-    let status = unsafe {
-        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-            format_desc,
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut param_count,
-            &mut nal_header_len,
-        )
-    };
-    if status != 0 {
-        return None;
+fn nal_length_size(width: i32) -> Option<usize> {
+    match width {
+        1 | 2 | 4 => Some(width as usize),
+        _ => None,
     }
-
-    let nal_len = (nal_header_len.max(1) as usize).min(4);
-    if !include_bytes {
-        return Some((nal_len, Vec::new(), None));
-    }
-
-    let mut out = Vec::new();
-    let mut codec_string = None;
-
-    for idx in 0..param_count {
-        let mut ptr: *const u8 = std::ptr::null();
-        let mut size: usize = 0;
-        let rc = unsafe {
-            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                format_desc,
-                idx,
-                &mut ptr,
-                &mut size,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        if rc == 0 && !ptr.is_null() && size > 0 {
-            let nalu = unsafe { std::slice::from_raw_parts(ptr, size) };
-            // SPS NALU type is 7: bytes [1..4] are profile_idc, constraint_set flags, level_idc.
-            if (nalu[0] & 0x1F) == 7 && nalu.len() >= 4 {
-                codec_string = Some(format!(
-                    "avc1.{:02x}{:02x}{:02x}",
-                    nalu[1], nalu[2], nalu[3]
-                ));
-            }
-            out.extend_from_slice(&ANNEX_B_START_CODE);
-            out.extend_from_slice(nalu);
-        }
-    }
-
-    Some((nal_len, out, codec_string))
 }
 
-fn extract_hevc_parameter_sets(
+fn extract_parameter_sets(
     format_desc: &CMFormatDescription,
-    include_bytes: bool,
+    hevc: bool,
+    keyframe: bool,
 ) -> Option<(usize, Vec<u8>, Option<String>)> {
-    let mut param_count: usize = 0;
-    let mut nal_header_len: i32 = 4;
-
+    let get = if hevc {
+        CMVideoFormatDescriptionGetHEVCParameterSetAtIndex
+    } else {
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex
+    };
+    let mut count = 0;
+    let mut width = 0;
     let status = unsafe {
-        CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+        get(
             format_desc,
             0,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut param_count,
-            &mut nal_header_len,
+            &mut count,
+            &mut width,
         )
     };
     if status != 0 {
         return None;
     }
-
-    let nal_len = (nal_header_len.max(1) as usize).min(4);
-    if !include_bytes {
-        return Some((nal_len, Vec::new(), None));
+    let length_size = nal_length_size(width)?;
+    if !keyframe {
+        return Some((length_size, Vec::new(), None));
     }
 
-    let mut out = Vec::new();
-    let mut codec_string = None;
-
-    for idx in 0..param_count {
-        let mut ptr: *const u8 = std::ptr::null();
-        let mut size: usize = 0;
-        let rc = unsafe {
-            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+    let sets = (0..count).map(|index| {
+        let mut ptr = std::ptr::null();
+        let mut size = 0;
+        let status = unsafe {
+            get(
                 format_desc,
-                idx,
+                index,
                 &mut ptr,
                 &mut size,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
             )
         };
-        if rc == 0 && !ptr.is_null() && size > 0 {
-            let nalu = unsafe { std::slice::from_raw_parts(ptr, size) };
-            let nal_type = (nalu[0] >> 1) & 0x3F;
-            // HEVC SPS NALU type is 33.
-            if nal_type == 33
-                && let Some(parsed) = parse_hevc_sps_codec_string(nalu)
-            {
-                codec_string = Some(parsed);
-            }
-            out.extend_from_slice(&ANNEX_B_START_CODE);
-            out.extend_from_slice(nalu);
+        if status != 0 || ptr.is_null() || size == 0 {
+            return None;
         }
-    }
+        // CoreMedia owns the bytes for the lifetime of this format description.
+        Some(unsafe { std::slice::from_raw_parts(ptr, size) })
+    });
+    let (params, codec) = collect_parameter_sets(hevc, sets)?;
+    Some((length_size, params, Some(codec)))
+}
 
-    Some((nal_len, out, codec_string))
+fn collect_parameter_sets<'a>(
+    hevc: bool,
+    sets: impl IntoIterator<Item = Option<&'a [u8]>>,
+) -> Option<(Vec<u8>, String)> {
+    let mut out = Vec::new();
+    let mut codec = None;
+    let mut has_vps = false;
+    let mut has_pps = false;
+    for set in sets {
+        let nalu = set?;
+        let header = *nalu.first()?;
+        let header_size = if hevc { 2 } else { 1 };
+        if header & 0x80 != 0 || nalu.len() <= header_size {
+            return None;
+        }
+        if hevc {
+            match (header >> 1) & 0x3f {
+                32 => has_vps = true,
+                33 => codec = Some(parse_hevc_sps_codec_string(nalu)?),
+                34 => has_pps = true,
+                _ => (),
+            }
+        } else {
+            match header & 0x1f {
+                7 => {
+                    let [_, profile, constraints, level] = *nalu.first_chunk::<4>()?;
+                    codec = Some(format!("avc1.{profile:02x}{constraints:02x}{level:02x}"));
+                }
+                8 => has_pps = true,
+                _ => (),
+            }
+        }
+        out.extend_from_slice(&ANNEX_B_START_CODE);
+        out.extend_from_slice(nalu);
+    }
+    if !has_pps || (hevc && !has_vps) {
+        return None;
+    }
+    Some((out, codec?))
 }
 
 /// Parses an HEVC SPS NAL unit into an RFC 6381 / ISO 14496-15 `hvc1.*` WebCodecs codec string.
@@ -1117,6 +1147,123 @@ mod tests {
         annex_b
             .windows(5)
             .any(|w| w[0..4] == ANNEX_B_START_CODE && ((w[4] >> 1) & 0x3F) == expected_type)
+    }
+
+    #[test]
+    fn short_nal_lengths_copy_both_bytes_from_core_media() {
+        use objc2_core_media::kCMBlockBufferAssureMemoryNowFlag;
+        let mut bytes = vec![1u8, 1];
+        bytes.extend([0x65; 257]);
+        bytes.extend([0, 1, 0x41]);
+        let mut raw = std::ptr::null_mut();
+        // CoreMedia allocates and owns the entire block. The fixture is copied into it.
+        let buffer = unsafe {
+            assert_eq!(
+                CMBlockBuffer::create_with_memory_block(
+                    None,
+                    std::ptr::null_mut(),
+                    bytes.len(),
+                    None,
+                    std::ptr::null(),
+                    0,
+                    bytes.len(),
+                    kCMBlockBufferAssureMemoryNowFlag,
+                    NonNull::from(&mut raw)
+                ),
+                0
+            );
+            let buffer = CFRetained::from_raw(NonNull::new(raw).unwrap());
+            assert_eq!(
+                CMBlockBuffer::replace_data_bytes(
+                    NonNull::new(bytes.as_mut_ptr()).unwrap().cast(),
+                    &buffer,
+                    0,
+                    bytes.len()
+                ),
+                0
+            );
+            buffer
+        };
+        let mut out = AnnexB::with_capacity(bytes.len());
+        append_sample(&mut out, &buffer, bytes.len(), 2).unwrap();
+        assert_eq!(&out[..4], &ANNEX_B_START_CODE);
+        assert_eq!(&out[4..261], &[0x65; 257]);
+        assert_eq!(&out[261..], &[0, 0, 0, 1, 0x41]);
+        assert!(append_sample(&mut out, &buffer, 1, 2).is_none());
+        let mut short = AnnexB::with_capacity(2);
+        append_sample(&mut short, &buffer, 2, 1).unwrap();
+        assert_eq!(&short[..], &[0, 0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn keyframes_require_supported_lengths_and_all_parameter_set_types() {
+        for width in -1..=6 {
+            assert_eq!(nal_length_size(width).is_some(), matches!(width, 1 | 2 | 4));
+        }
+        let avc: &[&[u8]] = &[&[0x67, 100, 0, 51], &[0x68, 1]];
+        let hevc: &[&[u8]] = &[
+            &[0x40, 1, 1],
+            &[0x42, 1, 1, 4, 8, 0, 0, 0, 0xbe, 8, 0, 0, 0, 0, 120],
+            &[0x44, 1, 1],
+        ];
+        for (is_hevc, sets, expected) in [
+            (false, avc, "avc1.640033"),
+            (true, hevc, "hvc1.4.10.L120.BE.8"),
+        ] {
+            let valid = sets.iter().copied().map(Some);
+            let (_, codec) = collect_parameter_sets(is_hevc, valid.clone()).unwrap();
+            assert_eq!(codec, expected);
+            assert!(collect_parameter_sets(is_hevc, valid.clone().chain([None])).is_none());
+            assert!(
+                collect_parameter_sets(is_hevc, valid.clone().chain([Some(&[][..])])).is_none()
+            );
+            for missing in 0..sets.len() {
+                let subset = valid
+                    .clone()
+                    .enumerate()
+                    .filter_map(|(i, set)| (i != missing).then_some(set));
+                assert!(collect_parameter_sets(is_hevc, subset).is_none());
+            }
+        }
+        assert!(collect_parameter_sets(false, [Some(&[0x67, 1][..]), Some(avc[1])]).is_none());
+    }
+
+    #[test]
+    fn aged_and_full_encoder_slots_trigger_nonterminal_completion() {
+        let state = CallbackState::new(VideoCodec::H264, "avc1.640033");
+        let before = Instant::now();
+        let first = state.reserve(Duration::ZERO).unwrap();
+        assert!(!state.needs_completion(before));
+        assert!(state.needs_completion(Instant::now() + SLOT_TIMEOUT));
+        let second = state.reserve(Duration::ZERO).unwrap();
+        let next = state
+            .reserve_or_complete(Duration::ZERO, || {
+                state.finish(first, Ok(None));
+                state.finish(second, Ok(None));
+                Ok(())
+            })
+            .unwrap();
+        state.finish(next, Ok(None));
+        assert!(!state.needs_completion(Instant::now() + SLOT_TIMEOUT));
+        assert!(state.reserve(Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn synchronous_submission_and_idle_completion_leave_the_session_reusable() {
+        let mut source = SyntheticFrameSource::new(320, 180, 60);
+        let mut cfg = EncoderConfig::default_h264(320, 180);
+        cfg.allow_software_fallback = true;
+        let mut encoder = VideoToolboxEncoder::new(cfg).unwrap();
+        let first = source.next_frame(Duration::ZERO).unwrap().unwrap();
+        encoder.submit_frame(&first).unwrap();
+        encoder.complete_pending().unwrap();
+        assert_eq!(encoder.drain_ready().unwrap().len(), 1);
+        encoder.bounded_delay = false;
+        for _ in 0..3 {
+            let raw = source.next_frame(Duration::ZERO).unwrap().unwrap();
+            assert_eq!(encoder.submit(&raw).unwrap().len(), 1);
+            assert!(!encoder.has_pending());
+        }
     }
 
     #[test]
@@ -1233,18 +1380,28 @@ mod tests {
 
     #[test]
     fn rext_constraint_bytes_distinguish_chroma_and_depth() {
-        for (byte, expected, is_444) in [
-            (0xbd, "hvc1.4.10.L120.BD.8", false),
-            (0xbc, "hvc1.4.10.L120.BC.8", true),
-            (0xbe, "hvc1.4.10.L120.BE.8", true),
+        for (byte, expected, profile) in [
+            (0xbd, "hvc1.4.10.L120.BD.8", Some(VideoCodec::Hevc422)),
+            (0xbc, "hvc1.4.10.L120.BC.8", Some(VideoCodec::Hevc444)),
+            (
+                0xbe,
+                "hvc1.4.10.L120.BE.8",
+                Some(VideoCodec::Hevc444EightBit),
+            ),
         ] {
             let sps = [0x42, 1, 1, 4, 8, 0, 0, 0, byte, 8, 0, 0, 0, 0, 120];
             let actual = parse_hevc_sps_codec_string(&sps);
             assert_eq!(actual.as_deref(), Some(expected));
-            assert_eq!(
-                matches_requested_profile(VideoCodec::Hevc444, actual.as_deref()),
-                is_444
-            );
+            for codec in [
+                VideoCodec::Hevc422,
+                VideoCodec::Hevc444,
+                VideoCodec::Hevc444EightBit,
+            ] {
+                assert_eq!(
+                    matches_requested_profile(codec, actual.as_deref()),
+                    Some(codec) == profile
+                );
+            }
         }
         assert_eq!(
             default_codec_string_for_config(VideoCodec::Hevc444, 3840, 2160),
@@ -1363,16 +1520,28 @@ mod tests {
             .next_frame(Duration::from_millis(50))
             .expect("synthetic frame")
             .expect("some frame");
-        let mut frames = encoder.encode(&raw).expect("encode frame");
+        let mut frames = match encoder.encode(&raw) {
+            Err(EncodeError::UnsupportedProfile(VideoCodec::Hevc422)) => {
+                // The source pixel format can constrain the profile at first submission.
+                cfg.codec = VideoCodec::Hevc420;
+                encoder = crate::encode::create_platform_encoder_with_fallback(cfg).unwrap();
+                encoder.encode(&raw).unwrap()
+            }
+            result => result.expect("encode frame"),
+        };
         frames.extend(encoder.flush().expect("flush encoder"));
 
-        assert!(!frames.is_empty());
-        assert!(frames[0].keyframe);
-        let codec_str = encoder.codec_string();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].keyframe && frames[0].codec_config);
         assert!(
-            codec_str.starts_with("hvc1.") || codec_str.starts_with("avc1."),
-            "unexpected fallback codec string: {codec_str}"
+            VideoCodec::Hevc422
+                .fallback_chain()
+                .contains(&encoder.codec())
         );
+        assert!(matches_requested_profile(
+            encoder.codec(),
+            Some(&encoder.codec_string())
+        ));
     }
 
     #[test]

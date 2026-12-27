@@ -144,13 +144,15 @@ impl QualityPreset {
         let presets = match (profile, codec) {
             (Tunnel, VideoCodec::Hevc420) => [(2_500, 5_000), (5_000, 10_000), (9_000, 15_000)],
             (Tunnel, VideoCodec::HevcMain10) => [(3_000, 6_000), (6_000, 12_000), (10_000, 17_000)],
-            (Tunnel, VideoCodec::Hevc444) => [(4_000, 8_000), (9_000, 17_000), (14_000, 20_000)],
+            (Tunnel, VideoCodec::Hevc444 | VideoCodec::Hevc444EightBit) => {
+                [(4_000, 8_000), (9_000, 17_000), (14_000, 20_000)]
+            }
             (Tunnel, _) => [(4_000, 8_000), (9_000, 17_000), (14_000, 20_000)],
             (WifiLan, VideoCodec::Hevc420) => [(8_000, 14_000), (16_000, 28_000), (26_000, 45_000)],
             (WifiLan, VideoCodec::HevcMain10) => {
                 [(9_000, 16_000), (18_000, 32_000), (30_000, 50_000)]
             }
-            (WifiLan, VideoCodec::Hevc444) => {
+            (WifiLan, VideoCodec::Hevc444 | VideoCodec::Hevc444EightBit) => {
                 [(14_000, 24_000), (26_000, 45_000), (40_000, 65_000)]
             }
             (WifiLan, _) => [(12_000, 20_000), (22_000, 38_000), (36_000, 60_000)],
@@ -160,7 +162,7 @@ impl QualityPreset {
             (WiredLan, VideoCodec::HevcMain10) => {
                 [(20_000, 36_000), (40_000, 70_000), (70_000, 110_000)]
             }
-            (WiredLan, VideoCodec::Hevc444) => {
+            (WiredLan, VideoCodec::Hevc444 | VideoCodec::Hevc444EightBit) => {
                 [(30_000, 50_000), (60_000, 100_000), (100_000, 150_000)]
             }
             (WiredLan, _) => [(25_000, 45_000), (50_000, 85_000), (85_000, 130_000)],
@@ -170,7 +172,7 @@ impl QualityPreset {
             (Direct, VideoCodec::HevcMain10) => {
                 [(35_000, 60_000), (65_000, 105_000), (105_000, 175_000)]
             }
-            (Direct, VideoCodec::Hevc444) => {
+            (Direct, VideoCodec::Hevc444 | VideoCodec::Hevc444EightBit) => {
                 [(50_000, 80_000), (95_000, 160_000), (160_000, 250_000)]
             }
             (Direct, _) => [(40_000, 70_000), (80_000, 130_000), (130_000, 210_000)],
@@ -537,6 +539,7 @@ mod tests {
                     (VideoCodec::Hevc420, "hevc_420"),
                     (VideoCodec::HevcMain10, "hevc_main10"),
                     (VideoCodec::Hevc444, "hevc_444"),
+                    (VideoCodec::Hevc444EightBit, "hevc_444"),
                 ] {
                     let rates = preset.bitrates_for_profile_and_codec(profile, codec);
                     assert!(rates.0 <= rates.1 && rates.1 <= ceiling);

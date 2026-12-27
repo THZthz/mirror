@@ -1039,7 +1039,28 @@ describe("InputCaptureController high-frequency movement", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("measures once until resize, captured scroll, fullscreen, observer or canvas replacement", () => {
+  it("tracks position-only shifts on moves and synchronously for both button edges", () => {
+    vi.useFakeTimers();
+    const { canvas, events, controller } = capture();
+    let left = 0;
+    canvas.getBoundingClientRect = () => ({ left, top: 0, width: 100, height: 100 });
+    const event = { ...pointer, clientX: 50 };
+    canvas.dispatch("pointermove", event);
+    left = 10;
+    vi.advanceTimersByTime(4);
+    canvas.dispatch("pointermove", event);
+    left = 25;
+    canvas.dispatch("pointerdown", event);
+    left = 30;
+    canvas.dispatch("pointerup", event);
+    expect(events).toEqual([
+      { ...move, x: 0.5 }, { ...move, x: 0.4 }, click(true), { ...click(false), x: 0.2 },
+    ]);
+    controller.detach();
+  });
+
+  it("caches move geometry within a burst and invalidates on layout events and canvas replacement", () => {
+    vi.useFakeTimers();
     const disconnect = vi.fn();
     const observe = vi.fn();
     let notify!: () => void;
@@ -1064,7 +1085,8 @@ describe("InputCaptureController high-frequency movement", () => {
       canvas.dispatch("pointermove", pointer);
       canvas.dispatch("pointerdown", pointer);
       canvas.dispatch("pointerup", pointer);
-      expect(measure).toHaveBeenCalledTimes(++calls);
+      calls += 3;
+      expect(measure).toHaveBeenCalledTimes(calls);
       expect(events.at(-1)).toEqual({ ...click(false), x: 0.5, y: 0.8 });
     }
     const next = makeTarget();

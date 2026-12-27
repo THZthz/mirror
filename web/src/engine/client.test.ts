@@ -194,11 +194,207 @@ describe("MirrorClient cursor and pointer transport", () => {
   });
 });
 
+function controlledDecoder() {
+  const configs: VideoDecoderConfig[] = [];
+  const submitted: number[] = [];
+  const reset = vi.fn();
+  const close = vi.fn();
+  let output!: VideoFrameOutputCallback;
+  let queued = 0;
+  vi.stubGlobal("EncodedVideoChunk", class {
+    constructor(init: EncodedVideoChunkInit) { Object.assign(this, init); }
+  });
+  vi.stubGlobal("VideoDecoder", class {
+    state = "unconfigured";
+    static async isConfigSupported() { return { supported: true }; }
+    constructor(init: VideoDecoderInit) { output = init.output; }
+    get decodeQueueSize() { return queued; }
+    configure(config: VideoDecoderConfig) {
+      configs.push(config);
+      this.state = "configured";
+    }
+    decode(chunk: EncodedVideoChunk) {
+      if (this.state !== "configured") throw new Error("decoder is unconfigured");
+      submitted.push(chunk.timestamp);
+      queued++;
+    }
+    reset() {
+      reset();
+      queued = 0;
+      this.state = "unconfigured";
+    }
+    close() {
+      close();
+      queued = 0;
+      this.state = "closed";
+    }
+  });
+  const present = (timestamp: number) => {
+    queued--;
+    const release = vi.fn();
+    output({ timestamp, displayWidth: 1280, displayHeight: 720, close: release } as unknown as VideoFrame);
+    expect(release).toHaveBeenCalledOnce();
+  };
+  return { configs, submitted, reset, close, present, setQueue: (size: number) => { queued = size; }, size: () => queued };
+}
+
+function acknowledgements(packets: ArrayBuffer[]) {
+  return packets.map((packet) => new DataView(packet))
+    .filter((view) => view.getUint8(1) === MessageType.DecodeAck)
+    .map((view) => [view.getUint32(4), view.getUint8(2), view.getBigUint64(8)]);
+}
+
 describe("MirrorClient pipeline telemetry", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("retires discarded Direct deltas during the entire keyframe wait", () => {
+    const { client, packets } = clipboardSession({});
+    const decoder = controlledDecoder();
+    vi.spyOn(client["renderer"], "render").mockReturnValue(true);
+    client.setConnectionProfile("direct");
+    client["handleBinaryMessage"](makeStreamInfoBuffer());
+    for (let seq = 1; seq <= 4; seq++) {
+      client["handleBinaryMessage"](makeVideoFramePacket(seq, BigInt(seq), seq === 1));
+      decoder.present(seq);
+    }
+    decoder.setQueue(3);
+    for (let seq = 5; seq <= 8; seq++) {
+      client["handleBinaryMessage"](makeVideoFramePacket(seq, BigInt(seq)));
+      decoder.setQueue(0);
+    }
+    expect(acknowledgements(packets)).toEqual([
+      [1, 0, 1n], [2, 0, 2n], [3, 0, 3n], [4, 0, 4n],
+      [5, 1, 5n], [6, 1, 6n], [7, 1, 7n], [8, 1, 8n],
+    ]);
+    expect(packets.filter((packet) => new DataView(packet).getUint8(1) === MessageType.KeyFrameRequest)).toHaveLength(1);
+    expect(client["pendingAckSeqs"].size).toBe(0);
+    client["handleBinaryMessage"](makeVideoFramePacket(9, 9n, true));
+    decoder.present(9);
+    expect(decoder.submitted).toEqual([1, 2, 3, 4, 9]);
+    expect(decoder.reset).not.toHaveBeenCalled();
+    client.disconnect();
+  });
+
+  it("resets saturated Direct work before accepting a recovery keyframe", () => {
+    const { client, packets } = clipboardSession({});
+    const decoder = controlledDecoder();
+    client.setConnectionProfile("direct");
+    client["handleBinaryMessage"](makeStreamInfoBuffer());
+    for (let seq = 1; seq <= 5; seq++) {
+      client["handleBinaryMessage"](makeVideoFramePacket(seq, BigInt(seq), seq === 1));
+    }
+    expect(decoder.size()).toBe(3);
+    client["handleBinaryMessage"](makeVideoFramePacket(6, 6n, true));
+    expect(decoder.size()).toBe(1);
+    expect(decoder.reset).toHaveBeenCalledOnce();
+    expect(decoder.configs).toEqual([decoder.configs[0], decoder.configs[0]]);
+    expect([...client["pendingAckSeqs"].keys()]).toEqual([6]);
+    expect(acknowledgements(packets).every(([, pressure]) => pressure === 1)).toBe(true);
+    for (let seq = 7; seq <= 12; seq++) {
+      client["handleBinaryMessage"](makeVideoFramePacket(seq, BigInt(seq), true));
+      expect(decoder.size()).toBeLessThanOrEqual(3);
+    }
+    expect(decoder.reset).toHaveBeenCalledTimes(3);
+    expect(packets.filter((packet) => new DataView(packet).getUint8(1) === MessageType.KeyFrameRequest)).toHaveLength(1);
+    client.disconnect();
+  });
+
+  it("presents on the same canvas after an explicit disconnect and reconnect", () => {
+    const drawImage = vi.fn();
+    const canvas = Object.assign(new EventTarget(), {
+      getContext: () => ({ drawImage }), focus: vi.fn(),
+      style: {}, parentElement: { clientWidth: 640, clientHeight: 360 },
+    });
+    const { client, packets } = clipboardSession({}, { canvas: canvas as unknown as HTMLCanvasElement });
+    const decoder = controlledDecoder();
+    for (const timestamp of [1, 2]) {
+      if (timestamp === 2) client.connect();
+      client["handleBinaryMessage"](makeStreamInfoBuffer());
+      client["handleBinaryMessage"](makeVideoFramePacket(1, BigInt(timestamp), true));
+      decoder.present(timestamp);
+      expect(drawImage).toHaveBeenCalledTimes(timestamp);
+      expect(drawImage).toHaveBeenLastCalledWith(expect.objectContaining({ timestamp }), 0, 0, 640, 360);
+      client.disconnect();
+    }
+    expect(acknowledgements(packets)).toEqual([[1, 0, 1n], [1, 0, 2n]]);
+  });
+
+  it("ignores initialization of a disposed GPU renderer during reconnect", async () => {
+    const first = deferred<void>();
+    const second = deferred<void>();
+    vi.spyOn(WebGpuVideoRenderer, "isSupported").mockReturnValue(true);
+    vi.spyOn(WebGpuVideoRenderer.prototype, "init")
+      .mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const { client } = clipboardSession({});
+    const decoder = controlledDecoder();
+    client.disconnect();
+    client.connect();
+    const draw = vi.spyOn(client["renderer"], "render").mockReturnValue(true);
+    client["handleBinaryMessage"](makeStreamInfoBuffer());
+    first.resolve();
+    await Promise.resolve();
+    expect(decoder.configs).toHaveLength(0);
+    expect(client["rendererReady"]).toBe(false);
+    second.resolve();
+    await client["rendererInitPromise"];
+    expect(decoder.configs).toHaveLength(1);
+    client["handleBinaryMessage"](makeVideoFramePacket(1, 1n, true));
+    decoder.present(1);
+    expect(draw).toHaveBeenCalledOnce();
+    client.disconnect();
+  });
+
+  it("uses the latest chroma depth for keyframe gating and decoder recovery", () => {
+    const { client, packets } = clipboardSession({});
+    const decoder = controlledDecoder();
+    const configure = (codecString: string) => client["handleBinaryMessage"](
+      makeStreamInfoPacket({ codecId: 4, width: 1280, height: 720, codecString }),
+    );
+    const eight = "hvc1.4.10.L120.BE.8";
+    const ten = "hvc1.4.10.L120.BC.8";
+    configure(eight);
+    client["handleBinaryMessage"](makeVideoFramePacket(1, 1n, true));
+    configure(ten);
+    expect(decoder.close).toHaveBeenCalledOnce();
+    client["handleBinaryMessage"](makeVideoFramePacket(2, 2n));
+    client["handleBinaryMessage"](makeVideoFramePacket(3, 3n, true));
+    expect(decoder.submitted).toEqual([1, 3]);
+    expect(acknowledgements(packets)).toEqual([[1, 1, 1n], [2, 1, 2n]]);
+    client["decoder"].reconfigure();
+    configure(eight);
+    expect(decoder.configs.map((config) => config.codec)).toEqual([eight, ten, ten, eight]);
+    client.disconnect();
+  });
+
+  it.each(["unavailable", "draw failure", "exception"])("reports %s as skipped and requests a still refresh", (failure) => {
+    vi.useFakeTimers();
+    let available = failure !== "unavailable";
+    const drawImage = vi.fn(() => { if (failure === "draw failure") throw new Error("lost"); });
+    const canvas = Object.assign(new EventTarget(), { getContext: () => available ? { drawImage } : null });
+    const { client, packets } = clipboardSession({}, { canvas: canvas as unknown as HTMLCanvasElement });
+    const decoder = controlledDecoder();
+    client["handleBinaryMessage"](makeStreamInfoBuffer());
+    if (failure === "exception") {
+      vi.spyOn(client["renderer"], "render").mockImplementationOnce(() => { throw new Error("failed"); });
+    }
+    client["handleBinaryMessage"](makeVideoFramePacket(1, 1n, true));
+    decoder.present(1);
+    expect(client["framesInWindow"]).toBe(0);
+    expect(client["pipeline"].skippedPresentations).toBe(1);
+    expect(acknowledgements(packets)).toEqual([[1, 1, 1n]]);
+    available = true;
+    drawImage.mockImplementation(() => {});
+    vi.advanceTimersByTime(200);
+    expect(new DataView(packets.at(-1)!).getUint8(1)).toBe(MessageType.KeyFrameRequest);
+    client["handleBinaryMessage"](makeVideoFramePacket(2, 2n, true));
+    decoder.present(2);
+    expect(client["framesInWindow"]).toBe(1);
+    expect(acknowledgements(packets).at(-1)).toEqual([2, 0, 2n]);
+    client.disconnect();
   });
 
   it("sends stream controls, samples monotonic RTT every two seconds and reports server timings", () => {
@@ -251,7 +447,7 @@ describe("MirrorClient pipeline telemetry", () => {
       close() {}
     });
     client["decoder"].configure({ codec: "avc1.640033" });
-    const render = vi.spyOn(client["renderer"], "render").mockImplementation(() => {});
+    const render = vi.spyOn(client["renderer"], "render").mockReturnValue(true);
     const close = vi.fn();
     for (let seq = 1; seq <= 3; seq++) {
       Object.assign(client["renderer"], { pendingSubmissions: seq === 3 ? 1 : 2 });
@@ -286,6 +482,7 @@ describe("MirrorClient pipeline telemetry", () => {
     vi.stubGlobal("VideoDecoder", class {
       state = "configured";
       get decodeQueueSize() { return size; }
+      reset() { size = 0; }
       configure() {}
       decode = decode;
       close() {}
@@ -322,7 +519,7 @@ describe("MirrorClient pipeline telemetry", () => {
       close() {}
     });
     client["decoder"].configure({ codec: "avc1.640033" });
-    vi.spyOn(client["renderer"], "render").mockImplementation(() => { clock.mockReturnValue(103.75); });
+    vi.spyOn(client["renderer"], "render").mockImplementation(() => { clock.mockReturnValue(103.75); return true; });
     client["handleBinaryMessage"](new Uint8Array([
       1, 1, 1, 0, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 99, 1,
     ]).buffer);
@@ -1274,15 +1471,16 @@ describe("MirrorClient reconnect behavior", () => {
       } else {
         control.open();
         if (failure === "missing offer") {
-          vi.advanceTimersByTime(3000);
+          vi.advanceTimersByTime(6000);
         } else {
           const video = openVideo(sockets);
           if (failure === "video timeout") {
-            vi.advanceTimersByTime(3000);
+            vi.advanceTimersByTime(5000);
             expect(video.close).toHaveBeenCalledTimes(1);
           } else {
-            if (failure === "lost video") video.onmessage?.({ data: makeStreamInfoBuffer() });
-            video.triggerClose(failure === "video rejection" ? 1008 : 1006, "");
+            video.triggerClose(failure === "video rejection" ? 1008 : 1006, "Rejected");
+            expect(sockets).toHaveLength(2);
+            vi.advanceTimersByTime(500);
           }
           video.triggerClose(1000, "late close");
         }
@@ -1291,6 +1489,9 @@ describe("MirrorClient reconnect behavior", () => {
       const single = sockets.at(-1)!;
       expect(new URL(single.url).pathname).toBe("/ws");
       expect(new URL(single.url).search).not.toBe(new URL(control.url).search);
+      if (failure !== "control rejection") {
+        expect(new URL(single.url).searchParams.get("previous")).toBe(new URL(control.url).searchParams.get("viewer"));
+      }
       single.open();
       expect(onPipelineMetrics).toHaveBeenLastCalledWith(expect.objectContaining({ transportMode: "single-ws" }));
       control.triggerClose(1000, "late close");
@@ -1305,6 +1506,79 @@ describe("MirrorClient reconnect behavior", () => {
       client.disconnect();
     },
   );
+
+  it.each([
+    [1008, "Video offer revoked or invalid", false],
+    [1008, "Video attachment rejected", false],
+    [1008, "", false],
+    [1006, "", false],
+    [1006, "", true],
+  ] as const)("honors control takeover after video close %i %s (streaming %s)", (code, reason, streaming) => {
+    const { client, sockets, onDisconnected, onReconnecting } = socketSession();
+    client.connect();
+    const control = sockets[0];
+    control.open();
+    const video = openVideo(sockets);
+    if (streaming) {
+      video.onmessage?.({ data: makeStreamInfoBuffer() });
+      video.onmessage?.({ data: makeVideoFramePacket(1, 1n, true) });
+    }
+    video.triggerClose(code, reason);
+    vi.advanceTimersByTime(250);
+    expect(control.close).not.toHaveBeenCalled();
+    control.triggerClose(1000, "Another connection took over this session");
+    vi.advanceTimersByTime(65_000);
+    expect(sockets).toHaveLength(2);
+    expect(onReconnecting).not.toHaveBeenCalled();
+    expect(onDisconnected).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("took over"));
+    client.disconnect();
+  });
+
+  it("treats a revoked offer as terminal even if the control close is lost", () => {
+    const { client, sockets, onReconnecting } = socketSession();
+    client.connect();
+    sockets[0].open();
+    openVideo(sockets).triggerClose(1008, "Video offer revoked or invalid");
+    vi.advanceTimersByTime(65_000);
+    expect(sockets).toHaveLength(2);
+    expect(onReconnecting).not.toHaveBeenCalled();
+    client.disconnect();
+  });
+
+  it.each(["confirmation", "stream info"])("allows slow capture startup after video %s", (confirmation) => {
+    const { client, sockets, onReconnecting, onPipelineMetrics } = socketSession();
+    client.connect();
+    sockets[0].open();
+    vi.advanceTimersByTime(4500);
+    expect(sockets).toHaveLength(1);
+    const video = openVideo(sockets);
+    vi.advanceTimersByTime(4000);
+    const data = confirmation === "confirmation"
+      ? new Uint8Array([1, MessageType.VideoChannelAttached, 0, 0]).buffer : makeStreamInfoBuffer();
+    video.onmessage?.({ data });
+    expect(onPipelineMetrics).toHaveBeenLastCalledWith(expect.objectContaining({ transportMode: "dual-ws" }));
+    vi.advanceTimersByTime(22_000);
+    video.onmessage?.({ data: makeStreamInfoBuffer() });
+    video.onmessage?.({ data: makeVideoFramePacket(1, 1n, true) });
+    vi.advanceTimersByTime(65_000);
+    expect(sockets).toHaveLength(2);
+    expect(onReconnecting).not.toHaveBeenCalled();
+    client.disconnect();
+  });
+
+  it("bounds the first-frame wait independently of repeated stream information", () => {
+    const { client, sockets, onReconnecting } = socketSession();
+    client.connect();
+    sockets[0].open();
+    const video = openVideo(sockets);
+    video.onmessage?.({ data: makeStreamInfoBuffer() });
+    vi.advanceTimersByTime(59_000);
+    video.onmessage?.({ data: makeStreamInfoBuffer() });
+    vi.advanceTimersByTime(1000);
+    expect(onReconnecting).toHaveBeenCalledExactlyOnceWith(1, 1000, expect.stringContaining("first frame"));
+    expect(sockets).toHaveLength(2);
+    client.disconnect();
+  });
 
   it.each([0, 1])("stops both sockets on displacement from socket %i during attachment", (index) => {
     const { client, sockets, onReconnecting, onDisconnected } = socketSession();
@@ -1328,6 +1602,7 @@ describe("MirrorClient reconnect behavior", () => {
     video.onmessage?.({ data: makeStreamInfoBuffer() });
     video.onmessage?.({ data: makeVideoFramePacket(1, 1n, true) });
     sockets[index].triggerClose(1006, "");
+    if (index === 1) vi.advanceTimersByTime(500);
     expect(sockets[1 - index].close).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(RECONNECT_BACKOFF_MS[0]);
     sockets[1 - index].triggerClose(1000, "stale");
@@ -1335,6 +1610,7 @@ describe("MirrorClient reconnect behavior", () => {
     expect(onDisconnected).not.toHaveBeenCalled();
     expect(sockets).toHaveLength(3);
     expect(new URL(sockets[2].url).pathname).toBe("/ws/control");
+    expect(new URL(sockets[2].url).searchParams.get("previous")).toBe(new URL(sockets[0].url).searchParams.get("viewer"));
     client.disconnect();
   });
 
@@ -1442,41 +1718,47 @@ describe("MirrorClient HEVC RExt probing, refinement debounce, and backpressure 
       hevc420: "hvc1.1.6.L120.B0",
       hevc422: "hvc1.4.10.L120.BD.8",
       hevcMain10: "hvc1.2.4.L120.B0",
-      hevc444: "hvc1.4.10.L120.BC.8",
+      hevc444TenBit: "hvc1.4.10.L120.BC.8",
       hevc444EightBit: "hvc1.4.10.L120.BE.8",
     });
     expect(selectHevcProbeCodecs(2560, 1440)).toEqual({
       hevc420: "hvc1.1.6.L153.B0",
       hevc422: "hvc1.4.10.L153.BD.8",
       hevcMain10: "hvc1.2.4.L153.B0",
-      hevc444: "hvc1.4.10.L153.BC.8",
+      hevc444TenBit: "hvc1.4.10.L153.BC.8",
       hevc444EightBit: "hvc1.4.10.L153.BE.8",
     });
     expect(selectHevcProbeCodecs(3840, 2160)).toEqual({
       hevc420: "hvc1.1.6.L153.B0",
       hevc422: "hvc1.4.10.L153.BD.8",
       hevcMain10: "hvc1.2.4.L153.B0",
-      hevc444: "hvc1.4.10.L153.BC.8",
+      hevc444TenBit: "hvc1.4.10.L153.BC.8",
       hevc444EightBit: "hvc1.4.10.L153.BE.8",
     });
   });
 
-  it("accepts an eight-bit-only 4:4:4 probe and rejects unavailable Main 10", async () => {
-    vi.spyOn(MirrorVideoDecoder, "isCodecSupported").mockImplementation(
-      async (codec) => codec === "hvc1.4.10.L120.BE.8",
-    );
-    expect(await MirrorVideoDecoder.probeVideoCapabilities()).toMatchObject({
-      hevc444: true, hevc422: false, hevcMain10: false,
+  it.each([
+    ["hvc1.4.10.L120.BE.8", 0x20],
+    ["hvc1.4.10.L120.BC.8", 0x08],
+  ] as const)("advertises only the probed 4:4:4 variant %s", async (supported, flag) => {
+    const { client, packets } = clipboardSession({}, { initialCodecPreference: "hevc_444" });
+    vi.spyOn(MirrorVideoDecoder, "isCodecSupported").mockImplementation(async (codec) => codec === supported);
+    await client["ensureCapabilitiesProbedForResolution"](1920, 1080);
+    expect(client["probedCaps"]).toMatchObject({
+      hevc444TenBit: flag === 0x08, hevc444EightBit: flag === 0x20, hevc422: false, hevcMain10: false,
     });
+    expect([...new Uint8Array(packets[0])]).toEqual([1, 6, flag, 5]);
+    client.disconnect();
   });
 
   it.each([
-    [4, "hevc_444", "hvc1.4.10.L120.BC.8", 0x07],
-    [3, "hevc_main10", "hvc1.2.4.L120.B0", 0x0b],
+    [4, "hevc_444", "hvc1.4.10.L120.BC.8", 0x33],
+    [4, "hevc_444", "hvc1.4.10.L120.BE.8", 0x1b],
+    [3, "hevc_main10", "hvc1.2.4.L120.B0", 0x2b],
   ] as const)("withdraws only the rejected profile for stream ID %i", async (codecId, preferred, codecString, flags) => {
     const { client, packets } = clipboardSession({}, { initialCodecPreference: preferred });
     vi.spyOn(MirrorVideoDecoder, "probeVideoCapabilities").mockResolvedValue({
-      h264: true, hevc420: true, hevc422: true, hevcMain10: true, hevc444: true,
+      h264: true, hevc420: true, hevc422: true, hevcMain10: true, hevc444TenBit: true, hevc444EightBit: true,
     });
     vi.spyOn(MirrorVideoDecoder.prototype, "configure").mockImplementation(() => {});
     vi.spyOn(MirrorVideoDecoder, "isCodecSupported").mockResolvedValue(false);
@@ -1484,7 +1766,7 @@ describe("MirrorClient HEVC RExt probing, refinement debounce, and backpressure 
     await client["ensureCapabilitiesProbedForResolution"](1920, 1080);
     client["handleBinaryMessage"](makeStreamInfoPacket({ codecId, codecString, width: 1920, height: 1080 }));
     await Promise.resolve();
-    expect(packets.map((p) => new DataView(p).getUint8(2))).toEqual([0x0f, flags]);
+    expect(packets.map((p) => new DataView(p).getUint8(2))).toEqual([0x3b, flags]);
     await client["ensureCapabilitiesProbedForResolution"](3840, 2160);
     expect(client["probedCaps"]).toMatchObject({ hevc422: true, hevc420: true });
     expect(new DataView(packets.at(-1)!).getUint8(2)).toBe(flags);
@@ -1573,7 +1855,7 @@ describe("MirrorClient HEVC RExt probing, refinement debounce, and backpressure 
 
     const probeVideoSpy = vi
       .spyOn(MirrorVideoDecoder, "probeVideoCapabilities")
-      .mockResolvedValue({ h264: true, hevc420: true, hevc422: true, hevcMain10: true, hevc444: true });
+      .mockResolvedValue({ h264: true, hevc420: true, hevc422: true, hevcMain10: true, hevc444TenBit: true, hevc444EightBit: true });
 
     const onStreamInfo = vi.fn();
     const canvas = {
@@ -1597,7 +1879,7 @@ describe("MirrorClient HEVC RExt probing, refinement debounce, and backpressure 
     ws.open();
     expect(probeVideoSpy).toHaveBeenCalledWith(1920, 1080);
     await vi.advanceTimersByTimeAsync(0);
-    expect(getSentCapabilityFlags(ws.send)).toEqual([0x0f]);
+    expect(getSentCapabilityFlags(ws.send)).toEqual([0x3b]);
 
     const video = openVideo(sockets);
     // First StreamInfo arrives at 4K with default HEVC 4:2:2 codecString.
@@ -1615,20 +1897,20 @@ describe("MirrorClient HEVC RExt probing, refinement debounce, and backpressure 
     expect(configuredConfigs).toHaveLength(1);
     expect(configuredConfigs[0].codec).toBe("hvc1.4.10.L153.BD.8");
 
-    // Refined StreamInfo arrives for the same codec & resolution; VideoDecoder must NOT be rebuilt.
+    // A level-only refinement preserves the decoder reference chain.
     video.onmessage?.({
       data: makeStreamInfoPacket({
         codecId: 2,
         width: 3840,
         height: 2160,
-        codecString: "hvc1.4.10.L153.B0.8",
+        codecString: "hvc1.4.10.L150.BD.8",
       }),
     });
     await vi.advanceTimersByTimeAsync(0);
     expect(configuredConfigs).toHaveLength(1);
     expect(onStreamInfo).toHaveBeenCalledTimes(2);
     expect(onStreamInfo).toHaveBeenLastCalledWith(
-      expect.objectContaining({ codecString: "hvc1.4.10.L153.B0.8" }),
+      expect.objectContaining({ codecString: "hvc1.4.10.L150.BD.8" }),
     );
 
     // Capabilities are independent of the first video packet.
@@ -1720,7 +2002,7 @@ describe("MirrorClient HEVC RExt probing, refinement debounce, and backpressure 
       hevc420: true,
       hevc422: true,
       hevcMain10: true,
-      hevc444: true,
+      hevc444TenBit: true, hevc444EightBit: true,
     });
 
     const canvas = {
@@ -1901,7 +2183,7 @@ describe("WebGPU renderer filter selection, init gating, and lossless canvas reb
 
     const probeVideoSpy = vi
       .spyOn(MirrorVideoDecoder, "probeVideoCapabilities")
-      .mockResolvedValue({ h264: true, hevc420: true, hevc422: true, hevcMain10: true, hevc444: true });
+      .mockResolvedValue({ h264: true, hevc420: true, hevc422: true, hevcMain10: true, hevc444TenBit: true, hevc444EightBit: true });
 
     const canvas = {
       addEventListener: vi.fn(),
@@ -2031,7 +2313,7 @@ describe("WebGPU renderer filter selection, init gating, and lossless canvas reb
       hevc420: true,
       hevc422: true,
       hevcMain10: true,
-      hevc444: true,
+      hevc444TenBit: true, hevc444EightBit: true,
     });
 
     const canvas = {
@@ -2142,7 +2424,7 @@ describe("WebGPU renderer filter selection, init gating, and lossless canvas reb
       hevc420: false,
       hevc422: false,
       hevcMain10: false,
-      hevc444: false,
+      hevc444TenBit: false, hevc444EightBit: false,
     });
 
     const canvas = {

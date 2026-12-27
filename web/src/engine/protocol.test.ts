@@ -49,6 +49,13 @@ describe("video channel handshake", () => {
     expect(() => decodeAttachVideoChannel(offer)).toThrow();
   });
 
+  it("accepts only an exact video attachment confirmation", () => {
+    expect(decodeServerMessage(new Uint8Array([1, 0x19, 0, 0]).buffer)).toEqual({ type: "video_channel_attached" });
+    for (const data of [[1, 0x19, 1, 0], [1, 0x19, 0, 0, 0]]) {
+      expect(() => decodeServerMessage(new Uint8Array(data).buffer)).toThrow();
+    }
+  });
+
   it("rejects malformed headers and short or oversized tokens", () => {
     for (const [encode, decode] of [
       [encodeVideoChannelOffer, decodeServerMessage],
@@ -188,7 +195,8 @@ describe("mirror engine protocol", () => {
   });
 
   it.each([
-    ["hevc_main10", 3, 0x04, 4],
+    ["hevc_main10", 3, 0x10, 4],
+    ["hevc_444", 4, 0x20, 5],
     ["hevc_444", 4, 0x08, 5],
   ] as const)("maps %s to its stream ID, capability bit and preference", (codec, id, flag, preference) => {
     const info = new Uint8Array(STREAM_INFO_HEADER_LEN);
@@ -196,9 +204,19 @@ describe("mirror engine protocol", () => {
     expect(decodeServerMessage(info.buffer)).toMatchObject({ info: { codec } });
     const caps = encodeClientCapabilities({
       hevc420: false, hevc422: false,
-      hevcMain10: codec === "hevc_main10", hevc444: codec === "hevc_444", preferredCodec: codec,
+      hevcMain10: codec === "hevc_main10", hevc444TenBit: flag === 0x08,
+      hevc444EightBit: flag === 0x20, preferredCodec: codec,
     });
     expect([...new Uint8Array(caps)]).toEqual([PROTOCOL_VERSION, MessageType.ClientCapabilities, flag, preference]);
+  });
+
+  it("keeps the reserved v1 capability distinct from Main10", () => {
+    const bytes = new Uint8Array(encodeClientCapabilities({
+      hevc420: false, hevc422: false, hevcMain10: true,
+      hevc444TenBit: false, hevc444EightBit: false, preferredCodec: "auto",
+    }));
+    expect([...bytes]).toEqual([1, 6, 0x10, 0]);
+    expect([...bytes]).not.toEqual([1, 6, 0x04, 0]);
   });
 
   it("decodes stream info, display lists, clipboard updates, and heartbeats", () => {
@@ -305,7 +323,8 @@ describe("mirror engine protocol", () => {
         hevc420: true,
         hevc422: true,
         hevcMain10: false,
-        hevc444: false,
+        hevc444TenBit: false,
+        hevc444EightBit: false,
         preferredCodec: "hevc_422",
       }),
     );

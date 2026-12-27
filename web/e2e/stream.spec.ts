@@ -61,6 +61,7 @@ declare global {
       keyframeRequests: number;
     };
     __triggerWebGpuDeviceLost?: () => boolean;
+    __takeover?: { waiting: boolean; closes: number[] };
   }
 }
 
@@ -706,6 +707,62 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await page.getByRole("button", { name: "Settings" }).click();
     await expect(page.getByTestId("pipeline-status")).toContainText("single-ws");
   });
+
+  for (const videoCode of [1008, 1006]) {
+    test(`keeps the new viewer when video closes with ${videoCode} before control takeover`, async ({ page, context }) => {
+      await prepareSyntheticViewer(page);
+      const sockets = trackSockets(page);
+      await page.addInitScript((code) => {
+        const order = { waiting: false, closes: [] as number[] };
+        window.__takeover = order;
+        let attach: (() => void) | undefined;
+        let releaseControl!: () => void;
+        const videoClosed = new Promise<void>((resolve) => { releaseControl = resolve; });
+        const Original = window.WebSocket;
+        window.WebSocket = class extends Original {
+          override send(data: Parameters<WebSocket["send"]>[0]) {
+            if (code === 1008 && new URL(this.url).pathname === "/ws/video") {
+              // Deliver the actual offer only after the other tab has registered.
+              attach = () => super.send(data);
+              order.waiting = true;
+              return;
+            }
+            super.send(data);
+          }
+
+          override set onclose(handler: WebSocket["onclose"]) {
+            super.onclose = async (event) => {
+              if (new URL(this.url).pathname === "/ws/video") {
+                // Model a proxy losing the established socket's close frame.
+                const close = code === 1006 ? new CloseEvent("close", { code }) : event;
+                order.closes.push(close.code);
+                handler?.call(this, close);
+                releaseControl();
+              } else {
+                attach?.();
+                await videoClosed;
+                order.closes.push(event.code);
+                handler?.call(this, event);
+              }
+            };
+          }
+        };
+      }, videoCode);
+      await login(page);
+      if (videoCode === 1008) {
+        await page.waitForFunction(() => window.__takeover?.waiting);
+      } else {
+        await expect.poll(async () => (await readFrameLeakMetrics(page)).decodedFrames).toBeGreaterThan(0);
+      }
+      const owner = await context.newPage();
+      await prepareSyntheticViewer(owner);
+      await owner.goto("/");
+      await expect(page.getByRole("alert")).toContainText(/another connection took over/i);
+      expect(await page.evaluate(() => window.__takeover?.closes)).toEqual([videoCode, 1000]);
+      await expect.poll(async () => (await readFrameLeakMetrics(owner)).decodedFrames).toBeGreaterThan(30);
+      expect(sockets.opened).toEqual(["/ws/control", "/ws/video"]);
+    });
+  }
 
   test("keeps the stream in the newest tab until the user reconnects", async ({
     page,

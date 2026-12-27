@@ -39,6 +39,9 @@ const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(400);
 /// Bounded video frame queue between the encoder thread and the WSS writer task.
 const VIDEO_QUEUE_CAPACITY: usize = 4;
 
+/// Bound an active frame write, including its configuration, after budget admission.
+const VIDEO_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Bounded control message queue between the reader/pipeline tasks and the WSS writer task.
 const CONTROL_QUEUE_CAPACITY: usize = 64;
 
@@ -233,6 +236,12 @@ impl DropUntilIdrController {
                     FrameDecision::DropWaitingForIdr
                 }
             }
+        }
+    }
+
+    fn require_keyframe(&mut self) {
+        if !self.is_draining() {
+            self.phase = CongestionPhase::AwaitingIdr;
         }
     }
 
@@ -532,7 +541,7 @@ impl Drop for SessionGuard {
 }
 
 /// A normal close tells the displaced viewer to stop reconnecting.
-fn preempted_close_frame() -> CloseFrame {
+pub(crate) fn preempted_close_frame() -> CloseFrame {
     CloseFrame {
         code: close_code::NORMAL,
         reason: "Another connection took over this session".into(),
@@ -1033,13 +1042,16 @@ impl ControlQueue {
         }
     }
 
-    async fn send(
+    async fn send<S: Sink<Message> + Unpin>(
         &mut self,
         event: ControlEvent,
-        sink: &mut WsSink,
+        sink: &mut S,
         threshold: Duration,
         log: &mut ThrottledCounter,
-    ) -> Result<(), String> {
+    ) -> Result<(), String>
+    where
+        S::Error: std::fmt::Display,
+    {
         match event {
             ControlEvent::Message(msg, kind) => {
                 send_ws_frame(sink, msg, kind, threshold, log).await
@@ -1090,11 +1102,14 @@ async fn run_video_channel(
 }
 
 /// The same budget, generation checks and ordered video writes apply to both transports.
-async fn run_ws_writer(
-    ws_sink: &mut WsSink,
+async fn run_ws_writer<S: Sink<Message> + Unpin>(
+    ws_sink: &mut S,
     mut control: Option<ControlQueue>,
     video: VideoQueue,
-) -> WriterExit {
+) -> WriterExit
+where
+    S::Error: std::fmt::Display,
+{
     let VideoQueue {
         frames: mut video_rx,
         mut generation,
@@ -1177,28 +1192,31 @@ async fn run_ws_writer(
             duration_us(now.saturating_duration_since(queued.encoded_at)),
             Ordering::Relaxed,
         );
-        if let Some(info) = queued.stream_info
-            && let Err(err) = send_ws_frame(
+        let write = async {
+            let threshold = slow_send_threshold(active.profile);
+            if let Some(info) = queued.stream_info {
+                send_ws_frame(
+                    ws_sink,
+                    Message::Binary(info),
+                    "stream_info",
+                    threshold,
+                    &mut slow_send_log,
+                )
+                .await?;
+            }
+            send_ws_frame(
                 ws_sink,
-                Message::Binary(info),
-                "stream_info",
-                slow_send_threshold(active.profile),
+                Message::Binary(queued.bytes),
+                "video",
+                threshold,
                 &mut slow_send_log,
             )
             .await
-        {
-            break ("send_error", Some(err));
-        }
-        if let Err(err) = send_ws_frame(
-            ws_sink,
-            Message::Binary(queued.bytes),
-            "video",
-            slow_send_threshold(active.profile),
-            &mut slow_send_log,
-        )
-        .await
-        {
-            break ("send_error", Some(err));
+        };
+        match tokio::time::timeout(VIDEO_WRITE_TIMEOUT, write).await {
+            Ok(Ok(())) => (),
+            Ok(Err(err)) => break ("send_error", Some(err)),
+            Err(_) => break ("video_write_timeout", Some("Video write timed out".into())),
         }
     };
 
@@ -1210,13 +1228,16 @@ async fn run_ws_writer(
     (exit_reason, exit_error)
 }
 
-async fn send_ws_frame(
-    ws_sink: &mut WsSink,
+async fn send_ws_frame<S: Sink<Message> + Unpin>(
+    ws_sink: &mut S,
     msg: Message,
     kind: &'static str,
     threshold: Duration,
     slow_send_log: &mut ThrottledCounter,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    S::Error: std::fmt::Display,
+{
     let started = Instant::now();
     let res = ws_sink.send(msg).await;
     let elapsed = started.elapsed();
@@ -1369,6 +1390,17 @@ impl VideoSettings {
         }
     }
 
+    /// Hardware rollback must respect the current browser advertisement.
+    fn rollback(self, active: Self) -> Option<Self> {
+        self.capabilities
+            .video_codecs()
+            .any(|codec| codec == active.codec)
+            .then_some(Self {
+                capabilities: self.capabilities,
+                ..active
+            })
+    }
+
     fn remaining_codecs(self) -> impl Iterator<Item = VideoCodec> {
         self.capabilities
             .video_codecs()
@@ -1434,7 +1466,12 @@ fn run_capture_encode_loop(
             Ok(g) => geometry = g,
             Err(err) => {
                 warn!(%err, "could not apply initial capture changes");
-                settings = initial;
+                let Some(restored) = settings.rollback(initial) else {
+                    let _ = pipeline_failed_tx
+                        .send(format!("cannot retain capture for this browser: {err}"));
+                    return;
+                };
+                settings = restored;
             }
         }
     }
@@ -1525,6 +1562,12 @@ fn run_capture_encode_loop(
                     Ok(g) => g,
                     Err(err) => {
                         warn!(error = %err, ?next, "capture reconfiguration failed");
+                        let Some(restored) = next.rollback(settings) else {
+                            let _ = pipeline_failed_tx
+                                .send(format!("cannot retain capture for this browser: {err}"));
+                            return;
+                        };
+                        settings = restored;
                         continue;
                     }
                 };
@@ -1554,6 +1597,12 @@ fn run_capture_encode_loop(
                     match next.rebuild_encoder(next_geometry, params) {
                         Ok(new_encoder) => encoder = new_encoder,
                         Err(err) => {
+                            let Some(restored) = next.rollback(settings) else {
+                                let _ = pipeline_failed_tx
+                                    .send(format!("no compatible encoder: {err}"));
+                                return;
+                            };
+                            settings = restored;
                             warn!(error = %err, "encoder creation failed, restoring capture settings");
                             if let Err(rollback) = capture.reconfigure(settings.capture_config()) {
                                 let _ = pipeline_failed_tx.send(format!(
@@ -1683,8 +1732,8 @@ fn run_capture_encode_loop(
                     if input.is_cancelled() {
                         break;
                     }
-                    if captured.still_refresh && video_tx.capacity() == 0 {
-                        captured.still_refresh = false;
+                    if captured.force_idr && video_tx.capacity() == 0 {
+                        captured.force_idr = false;
                     }
                     if force_idr {
                         encoder.request_keyframe();
@@ -1706,7 +1755,12 @@ fn run_capture_encode_loop(
             Ok(frames) if frames.is_empty() => continue,
             Ok(frames) => frames,
             Err(err) => {
-                warn!(error = %err, codec = ?settings.codec, "video encoder returned error");
+                if matches!(err, crate::encode::EncodeError::UnsupportedProfile(_)) {
+                    info!(error = %err, codec = ?settings.codec, "encoder profile unavailable for capture format");
+                } else {
+                    warn!(error = %err, codec = ?settings.codec, "video encoder returned error");
+                }
+                congestion.require_keyframe();
                 // A hardware session can reject a profile on its first actual pixel buffer.
                 if settings.codec.is_hevc() && !matches!(err, crate::encode::EncodeError::Timeout) {
                     fallback = settings.remaining_codecs().nth(1);
@@ -1888,6 +1942,138 @@ mod tests {
             };
             WireMessage::decode(data).unwrap()
         })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_video_has_no_deadline_but_a_stalled_write_stops_the_writer() {
+        for stream_info in [None, Some(Bytes::from_static(b"config"))] {
+            let (tx, frames) = mpsc::channel(1);
+            let (_generation, generation) = watch::channel(StreamGeneration {
+                id: 1,
+                profile: ConnectionProfile::Tunnel,
+            });
+            let video = VideoQueue {
+                frames,
+                generation,
+                queue_us: Arc::default(),
+            };
+            let mut sink = Box::pin(futures_util::sink::unfold((), |_, _: Message| {
+                std::future::pending::<Result<(), std::io::Error>>()
+            }));
+            let mut writer = std::pin::pin!(run_ws_writer(&mut sink, None, video));
+            assert!(
+                tokio::time::timeout(HEARTBEAT_TIMEOUT * 2, &mut writer)
+                    .await
+                    .is_err()
+            );
+            tx.send(QueuedVideoFrame {
+                generation: 1,
+                seq: 1,
+                encoded_at: Instant::now(),
+                stream_info,
+                bytes: Bytes::from_static(b"video"),
+            })
+            .await
+            .unwrap();
+            let start = tokio::time::Instant::now();
+            let (reason, _) = tokio::time::timeout(VIDEO_WRITE_TIMEOUT * 2, writer)
+                .await
+                .unwrap();
+            assert_eq!(reason, "video_write_timeout");
+            assert!(start.elapsed() >= VIDEO_WRITE_TIMEOUT);
+        }
+    }
+
+    #[test]
+    fn encoder_fallback_and_rollback_require_the_advertised_depth() {
+        use crate::encode::CodecPreference;
+        let mut settings = VideoSettings {
+            profile: ConnectionProfile::Tunnel,
+            cursor_mode: CursorMode::Local,
+            fps: 60,
+            preset: None,
+            codec: VideoCodec::H264,
+            capabilities: Default::default(),
+            scale: ResolutionScale::Native100,
+            display_id: None,
+        };
+        let mut caps = ClientCapabilitiesPacket {
+            hevc_444_10: true,
+            preferred_codec: CodecPreference::Hevc444,
+            ..Default::default()
+        };
+        settings.apply(PipelineCommand::UpdateCapabilities(caps));
+        assert_eq!(
+            settings.remaining_codecs().collect::<Vec<_>>(),
+            [VideoCodec::Hevc444, VideoCodec::H264]
+        );
+        let ten_bit = settings;
+        caps.hevc_444_8 = true;
+        settings.apply(PipelineCommand::UpdateCapabilities(caps));
+        assert_eq!(
+            settings.remaining_codecs().nth(1),
+            Some(VideoCodec::Hevc444EightBit)
+        );
+        assert!(settings.rollback(ten_bit).is_some());
+        caps.hevc_444_10 = false;
+        settings.apply(PipelineCommand::UpdateCapabilities(caps));
+        assert!(settings.rollback(ten_bit).is_none());
+        assert_eq!(
+            settings.remaining_codecs().collect::<Vec<_>>(),
+            [VideoCodec::Hevc444EightBit, VideoCodec::H264]
+        );
+    }
+
+    #[test]
+    fn encoder_failure_suppresses_dependent_frames_through_recovery() {
+        let mut state = DropUntilIdrController::new();
+        state.require_keyframe();
+        for _ in 0..3 {
+            assert_eq!(
+                state.evaluate(false, false),
+                FrameDecision::DropWaitingForIdr
+            );
+        }
+        assert_eq!(state.evaluate(true, false), FrameDecision::Send);
+        assert_eq!(state.evaluate(false, false), FrameDecision::Send);
+        state.mark_dropped_frame();
+        state.require_keyframe();
+        assert!(state.is_draining());
+    }
+
+    #[test]
+    fn direct_pressure_feedback_allows_immediate_recovery_idr() {
+        let start = Instant::now();
+        let now = start + Duration::from_millis(5);
+        let mut tracker = RttAckTracker::new();
+        tracker.set_profile(ConnectionProfile::Direct);
+        for seq in 1..=4 {
+            tracker.record_sent(seq, start, 1200);
+            tracker.record_ack(seq, now);
+        }
+        for seq in 5..=8 {
+            tracker.record_sent(seq, now, 1200);
+        }
+        let mut congestion = DropUntilIdrController::new();
+        let blocked = tracker.is_congested(9, 60, now, 100_000);
+        assert_eq!(
+            congestion.evaluate_at(false, blocked, now),
+            FrameDecision::DropAndRequestIdr
+        );
+        assert!(!tracker.is_drained(9, 100_000));
+        let recovered = now + Duration::from_millis(20);
+        for seq in 5..=8 {
+            tracker.record_feedback(seq, recovered, true);
+        }
+        assert_eq!(tracker.pending_bytes(), 0);
+        assert_eq!(tracker.inflight_frames(9), 0);
+        assert_eq!(tracker.baseline_rtt(), Some(Duration::from_millis(5)));
+        assert_eq!(tracker.latest_rtt(), None);
+        assert!(congestion.check_drain_complete(true, tracker.is_drained(9, 100_000), recovered));
+        assert_eq!(
+            congestion.evaluate_at(true, false, recovered),
+            FrameDecision::Send
+        );
     }
 
     #[tokio::test]

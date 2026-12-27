@@ -20,8 +20,10 @@ export const FLAG_CODEC_CONFIG = 0x02;
 
 export const CAP_FLAG_HEVC_420 = 0x01;
 export const CAP_FLAG_HEVC_422 = 0x02;
-export const CAP_FLAG_HEVC_MAIN10 = 0x04;
-export const CAP_FLAG_HEVC_444 = 0x08;
+// Protocol v1 permanently reserves 0x04. It conveys no video capability.
+export const CAP_FLAG_HEVC_444_10 = 0x08;
+export const CAP_FLAG_HEVC_MAIN10 = 0x10;
+export const CAP_FLAG_HEVC_444_8 = 0x20;
 export const ACK_FLAG_CLIENT_PRESSURE = 0x01;
 
 const INPUT_SUBTYPE_MOUSE_MOVE = 0x01;
@@ -56,6 +58,7 @@ export const MessageType = {
   CursorState: 0x16,
   VideoChannelOffer: 0x17,
   AttachVideoChannel: 0x18,
+  VideoChannelAttached: 0x19,
   HeartbeatPing: 0x20,
   HeartbeatPong: 0x21,
 } as const;
@@ -143,12 +146,14 @@ export interface ClientCapabilitiesPacket {
   hevc420: boolean;
   hevc422: boolean;
   hevcMain10: boolean;
-  hevc444: boolean;
+  hevc444TenBit: boolean;
+  hevc444EightBit: boolean;
   preferredCodec: CodecPreferenceWire;
 }
 
 export type ServerMessage =
   | { type: "video_channel_offer"; token: Uint8Array }
+  | { type: "video_channel_attached" }
   | ({ type: "cursor_shape" } & CursorShape)
   | ({ type: "cursor_state" } & CursorState)
   | { type: "video_frame"; packet: VideoFramePacket }
@@ -207,6 +212,12 @@ export function decodeServerMessage(buffer: ArrayBuffer): ServerMessage {
   const msgType = view.getUint8(1);
 
   switch (msgType) {
+    case MessageType.VideoChannelAttached:
+      if (buffer.byteLength !== COMMON_HEADER_LEN || view.getUint16(2) !== 0) {
+        throw new Error("Invalid video attachment confirmation");
+      }
+      return { type: "video_channel_attached" };
+
     case MessageType.VideoChannelOffer:
       return { type: "video_channel_offer", token: decodeVideoToken(buffer, msgType) };
 
@@ -465,7 +476,8 @@ export function encodeClientCapabilities(caps: ClientCapabilitiesPacket): ArrayB
   if (caps.hevc420) flags |= CAP_FLAG_HEVC_420;
   if (caps.hevc422) flags |= CAP_FLAG_HEVC_422;
   if (caps.hevcMain10) flags |= CAP_FLAG_HEVC_MAIN10;
-  if (caps.hevc444) flags |= CAP_FLAG_HEVC_444;
+  if (caps.hevc444TenBit) flags |= CAP_FLAG_HEVC_444_10;
+  if (caps.hevc444EightBit) flags |= CAP_FLAG_HEVC_444_8;
   const prefWire = caps.preferredCodec === "auto" ? 0 : VIDEO_CODECS.indexOf(caps.preferredCodec) + 1;
   view.setUint8(0, PROTOCOL_VERSION);
   view.setUint8(1, MessageType.ClientCapabilities);

@@ -231,6 +231,7 @@ impl SessionBackend for SyntheticSessionBackend {
 #[derive(Deserialize)]
 struct ViewerQuery {
     viewer: Option<String>,
+    previous: Option<String>,
 }
 
 struct ActiveSession {
@@ -315,12 +316,22 @@ impl AppState {
     async fn register_session(
         &self,
         viewer: Option<String>,
-    ) -> (
+        previous_viewer: Option<&str>,
+    ) -> Option<(
         Arc<SessionInput>,
         watch::Sender<bool>,
         Arc<CaptureObservation>,
-    ) {
+    )> {
         let mut guard = self.active_session.lock().await;
+        // Automatic retries may replace their own registration or use a vacant session.
+        // Only an explicit connection may displace another viewer.
+        if let Some(previous) = previous_viewer
+            && guard
+                .as_ref()
+                .is_some_and(|active| active.viewer.as_deref() != Some(previous))
+        {
+            return None;
+        }
 
         let previous = guard.take();
         if let Some(prev) = &previous {
@@ -377,7 +388,7 @@ impl AppState {
                 &format!("Remote desktop session #{session_id} is now active."),
             );
         }
-        (input, done_tx, capture_observation)
+        Some((input, done_tx, capture_observation))
     }
 
     async fn offer_video(
@@ -898,7 +909,17 @@ async fn ws_handler(
     }
     let dual = parts.uri.path() == "/ws/control";
     ws.on_upgrade(move |mut socket| async move {
-        let (input, done_tx, capture_observation) = state.register_session(query.viewer).await;
+        let Some((input, done_tx, capture_observation)) = state
+            .register_session(query.viewer, query.previous.as_deref())
+            .await
+        else {
+            let _ = socket
+                .send(Message::Close(Some(
+                    crate::transport::preempted_close_frame(),
+                )))
+                .await;
+            return;
+        };
         let session_id = input.id;
         let mut video = None;
         if dual && let Some((token, receiver)) = state.offer_video(session_id, cookie_id).await {
@@ -949,11 +970,22 @@ async fn attach_video(state: Arc<AppState>, mut socket: WebSocket, cookie_id: St
         && data.len() == COMMON_HEADER_LEN + VIDEO_TOKEN_LEN
         && let Ok(WireMessage::AttachVideoChannel { token }) = WireMessage::decode(data)
     {
-        // Verification, consumption and handoff are serialized with session takeover.
-        let mut active = state.active_session.lock().await;
-        if let Some(session) = active.as_mut()
-            && let Some(sender) = session.claim_video(&cookie_id, &token)
-        {
+        // Consume the offer atomically. Its receiver belongs only to this control session.
+        let sender = state
+            .active_session
+            .lock()
+            .await
+            .as_mut()
+            .and_then(|session| session.claim_video(&cookie_id, &token));
+        if let Some(sender) = sender {
+            // Confirm attachment independently of capture discovery and encoder startup.
+            let attached = Message::Binary(WireMessage::VideoChannelAttached.encode());
+            if !matches!(
+                timeout(VIDEO_HANDSHAKE_TIMEOUT, socket.send(attached)).await,
+                Ok(Ok(()))
+            ) {
+                return;
+            }
             match sender.send(socket) {
                 Ok(()) => return,
                 Err(returned) => socket = returned,
@@ -963,7 +995,7 @@ async fn attach_video(state: Arc<AppState>, mut socket: WebSocket, cookie_id: St
     let _ = socket
         .send(Message::Close(Some(CloseFrame {
             code: close_code::POLICY,
-            reason: "Video attachment rejected".into(),
+            reason: "Video offer revoked or invalid".into(),
         })))
         .await;
 }
@@ -1327,14 +1359,17 @@ mod tests {
         };
         assert_eq!(upload("").await, StatusCode::OK);
         assert_eq!(upload("?viewer=missing").await, StatusCode::CONFLICT);
-        let (legacy, _done, _) = state.register_session(None).await;
+        let (legacy, _done, _) = state.register_session(None, None).await.unwrap();
         assert_eq!(upload("").await, StatusCode::OK);
         assert!(legacy.start(1));
         assert_eq!(upload("").await, StatusCode::OK);
         assert_eq!(upload("?viewer=missing").await, StatusCode::CONFLICT);
         state.clear_session(legacy.id).await;
 
-        let (viewer, _done, _) = state.register_session(Some("current".into())).await;
+        let (viewer, _done, _) = state
+            .register_session(Some("current".into()), None)
+            .await
+            .unwrap();
         assert_eq!(upload("").await, StatusCode::CONFLICT);
         assert_eq!(upload("?viewer=other").await, StatusCode::CONFLICT);
         assert_eq!(upload("?viewer=current").await, StatusCode::OK);
@@ -1352,7 +1387,10 @@ mod tests {
         let app = Router::new()
             .route("/api/clipboard/image", post(post_clipboard_image_handler))
             .with_state(state.clone());
-        let (_, done, _) = state.register_session(Some("tab".into())).await;
+        let (_, done, _) = state
+            .register_session(Some("tab".into()), None)
+            .await
+            .unwrap();
         let (started, reading) = tokio::sync::oneshot::channel();
         let (resume, wait) = tokio::sync::oneshot::channel();
         let body = Body::from_stream(futures_util::stream::once(async move {
@@ -1373,7 +1411,10 @@ mod tests {
         );
         reading.await.unwrap();
         done.send(true).unwrap();
-        let (_current, _done, _) = state.register_session(Some("tab".into())).await;
+        let (_current, _done, _) = state
+            .register_session(Some("tab".into()), None)
+            .await
+            .unwrap();
         resume.send(()).unwrap();
         assert_eq!(
             upload.await.unwrap().unwrap().status(),
@@ -1402,7 +1443,10 @@ mod tests {
                     .unwrap(),
             )
         };
-        let (first, _stalled, _) = state.register_session(Some("first".into())).await;
+        let (first, _stalled, _) = state
+            .register_session(Some("first".into()), None)
+            .await
+            .unwrap();
         assert!(first.start(1));
         let press = |session: &SessionInput, code: &str| {
             session
@@ -1417,7 +1461,10 @@ mod tests {
                 .unwrap();
         };
         press(&first, "ShiftLeft");
-        let (second, _done, _) = state.register_session(Some("second".into())).await;
+        let (second, _done, _) = state
+            .register_session(Some("second".into()), None)
+            .await
+            .unwrap();
         assert!(first.is_cancelled());
         assert!(second.id > first.id);
         assert!(second.start(2));
@@ -1471,13 +1518,13 @@ mod tests {
         let backend = Arc::new(SyntheticSessionBackend::new(640, 360));
         let state = AppState::new(test_config(), backend);
 
-        let (input1, done1, _) = state.register_session(None).await;
+        let (input1, done1, _) = state.register_session(None, None).await.unwrap();
         assert_eq!(input1.id, 1);
 
         let mut connectors = tokio::task::JoinSet::new();
         for _ in 0..2 {
             let state = Arc::clone(&state);
-            connectors.spawn(async move { state.register_session(None).await });
+            connectors.spawn(async move { state.register_session(None, None).await.unwrap() });
         }
 
         // First session receives cancel before either waiter can replace it.
@@ -1569,12 +1616,12 @@ mod tests {
             test_config(),
             Arc::new(SyntheticSessionBackend::new(640, 360)),
         );
-        let (first, first_done, _) = state.register_session(None).await;
+        let (first, first_done, _) = state.register_session(None, None).await.unwrap();
         let _ = first_done.send(true);
         state.clear_session(first.id).await;
         assert!(state.active_session.lock().await.is_none());
 
-        let (second, _second_done, _) = state.register_session(None).await;
+        let (second, _second_done, _) = state.register_session(None, None).await.unwrap();
         // Clearing an older id must not disturb the newer active session.
         state.clear_session(first.id).await;
         assert_eq!(

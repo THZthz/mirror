@@ -201,6 +201,7 @@ async fn heartbeat(control: &mut ClientSocket) {
 }
 
 async fn initial_video(control: &mut ClientSocket, video: &mut ClientSocket) {
+    assert_eq!(next_packet(video).await, WireMessage::VideoChannelAttached);
     let WireMessage::StreamInfo(info) = next_packet(video).await else {
         panic!("missing initial video configuration");
     };
@@ -242,7 +243,7 @@ async fn dual_socket_negotiates_queued_controls_before_the_first_video_frame() {
         WireMessage::SelectDisplay { display_id: 2 },
         WireMessage::ClientCapabilities(ClientCapabilitiesPacket {
             hevc_420: true,
-            hevc_444: true,
+            hevc_444_10: true,
             ..Default::default()
         }),
     ] {
@@ -250,6 +251,10 @@ async fn dual_socket_negotiates_queued_controls_before_the_first_video_frame() {
     }
     heartbeat(&mut control).await;
     let mut video = host.attach(token).await;
+    assert_eq!(
+        next_packet(&mut video).await,
+        WireMessage::VideoChannelAttached
+    );
     let WireMessage::StreamInfo(info) = next_packet(&mut video).await else {
         panic!("missing negotiated video configuration");
     };
@@ -262,6 +267,46 @@ async fn dual_socket_negotiates_queued_controls_before_the_first_video_frame() {
     assert_eq!(frame.seq, 1);
     assert!(frame.keyframe);
     assert!(!host.backend.synthetic_telemetry().unwrap().shows_cursor);
+}
+
+#[tokio::test]
+async fn keyframes_use_only_advertised_hevc_profiles_or_the_h264_baseline() {
+    let host = TestHost::start().await;
+    for (flags, preference, expected) in [
+        (0x02, 3, VideoCodec::Hevc422),
+        (0x08, 5, VideoCodec::Hevc444),
+        (0x20, 5, VideoCodec::Hevc444EightBit),
+        (0x04, 0, VideoCodec::H264),
+    ] {
+        let (mut control, token) = host.control().await;
+        control
+            .send(WsMessage::Binary(vec![1, 6, flags, preference].into()))
+            .await
+            .unwrap();
+        heartbeat(&mut control).await;
+        let mut video = host.attach(token).await;
+        assert_eq!(
+            next_packet(&mut video).await,
+            WireMessage::VideoChannelAttached
+        );
+        let WireMessage::StreamInfo(info) = next_packet(&mut video).await else {
+            panic!("missing video configuration");
+        };
+        if info.codec == VideoCodec::H264 {
+            assert!(info.codec_string.starts_with("avc1."));
+        } else {
+            assert_eq!(info.codec, expected);
+            assert_eq!(
+                VideoCodec::hevc_rext_profile(&info.codec_string),
+                Some(expected)
+            );
+        }
+        assert!(
+            matches!(next_packet(&mut video).await, WireMessage::VideoFrame(frame)
+            if frame.keyframe && frame.codec_config && frame.seq == 1)
+        );
+        control.close(None).await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -376,6 +421,29 @@ async fn silent_and_expired_video_attachments_leave_control_responsive() {
     tokio::time::sleep_until(expiry).await;
     expect_close(&mut host.attach(token).await, CloseCode::Policy).await;
     heartbeat(&mut control).await;
+}
+
+#[tokio::test]
+async fn revoked_video_and_late_automatic_retries_cannot_displace_the_new_control() {
+    let host = TestHost::start().await;
+    let mut first = connect_path(host.addr, &host.cookie, "/ws/control?viewer=first").await;
+    let WireMessage::VideoChannelOffer { token } = next_packet(&mut first).await else {
+        panic!("expected an offer")
+    };
+    let (mut owner, current) = host.control().await;
+    // Read the video rejection and attempt recovery before consuming the takeover close.
+    expect_close(&mut host.attach(token).await, CloseCode::Policy).await;
+    for endpoint in [
+        "/ws?viewer=retry&previous=first",
+        "/ws/control?viewer=retry&previous=first",
+    ] {
+        let mut stale = connect_path(host.addr, &host.cookie, endpoint).await;
+        expect_close(&mut stale, CloseCode::Normal).await;
+    }
+    expect_close(&mut first, CloseCode::Normal).await;
+    let mut video = host.attach(current).await;
+    initial_video(&mut owner, &mut video).await;
+    heartbeat(&mut owner).await;
 }
 
 #[tokio::test]
@@ -781,6 +849,28 @@ impl SessionBackend for PausedBackend {
     fn allow_software_encoder_fallback(&self) -> bool {
         true
     }
+}
+
+#[tokio::test]
+async fn video_attachment_is_confirmed_while_capture_startup_is_blocked() {
+    let (clipboard, resume) = PausedClipboard::pause_at(Stall::CaptureStartup);
+    let host = TestHost::with_backend(PausedBackend {
+        synthetic: SyntheticSessionBackend::new(640, 360),
+        clipboard: clipboard.clone(),
+    })
+    .await;
+    let (mut control, token) = host.control().await;
+    timeout(Duration::from_secs(2), clipboard.entered.notified())
+        .await
+        .unwrap();
+    let mut video = host.attach(token).await;
+    assert_eq!(
+        next_packet(&mut video).await,
+        WireMessage::VideoChannelAttached
+    );
+    resume.send(()).unwrap();
+    expect_close(&mut control, CloseCode::Error).await;
+    expect_close(&mut video, CloseCode::Error).await;
 }
 
 #[tokio::test]
