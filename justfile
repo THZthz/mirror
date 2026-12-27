@@ -93,6 +93,7 @@ install-agent: package
     <plist version="1.0">
     <dict>
       <key>Label</key><string>{{bundle_id}}</string>
+      <key>ProcessType</key><string>Interactive</string>
       <key>ProgramArguments</key>
       <array>
         <string>/Applications/Mirror.app/Contents/MacOS/mirror</string>

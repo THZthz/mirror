@@ -3,7 +3,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
+use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
@@ -702,7 +702,7 @@ fn start_sc_stream(
             )
         };
 
-        let video_queue = DispatchQueue::new("dev.mirror.screencapture", DispatchQueueAttr::SERIAL);
+        let video_queue = crate::scheduling::capture_queue();
         let add_video_res = unsafe {
             stream
                 .addStreamOutput_type_sampleHandlerQueue_error(
@@ -1122,7 +1122,7 @@ mod tests {
 
     #[test]
     fn serial_configuration_boundary_excludes_queued_and_in_progress_frames() {
-        let queue = DispatchQueue::new("dev.mirror.test.capture", DispatchQueueAttr::SERIAL);
+        let queue = crate::scheduling::capture_queue();
         let frames = Arc::new(Mutex::new(CaptureFrames::new()));
         let generation = frames.lock().unwrap().generation;
         assert!(frames.lock().unwrap().publish(generation, 1));

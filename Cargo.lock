@@ -992,6 +992,7 @@ dependencies = [
  "hex",
  "hmac",
  "http-body-util",
+ "libc",
  "mime_guess",
  "objc2",
  "objc2-app-kit",

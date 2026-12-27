@@ -32,8 +32,7 @@ fn generate_ephemeral_dev_password() -> String {
     hex::encode(bytes)
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     load_dotenv();
 
     tracing_subscriber::fmt()
@@ -42,6 +41,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
+    mirror::host_runtime()?.block_on(serve())
+}
+
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = Config::parse();
     config.validate()?;
 

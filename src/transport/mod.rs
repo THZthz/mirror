@@ -754,6 +754,9 @@ pub(crate) async fn run_wss_session(
     let pipeline_handle = std::thread::Builder::new()
         .name("mirror-pipeline".to_owned())
         .spawn(move || {
+            #[cfg(target_os = "macos")]
+            crate::scheduling::prioritize_pipeline();
+
             // Control commands accumulate until the video writer can deliver the first IDR.
             if ready_rx.blocking_recv().is_err() {
                 return;
