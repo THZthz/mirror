@@ -1,7 +1,9 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
+use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
 use axum::{
     Extension, Json, Router,
     body::Bytes,
@@ -15,7 +17,9 @@ use axum::{
 };
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Semaphore, watch};
+use subtle::ConstantTimeEq;
+use tokio::sync::{Mutex, Semaphore, oneshot, watch};
+use tokio::time::{Instant, timeout};
 use tracing::{info, warn};
 
 use crate::capture::{
@@ -29,7 +33,8 @@ use crate::clipboard::{
 use crate::config::Config;
 use crate::cursor::{CursorProvider, SyntheticCursorProvider};
 use crate::input::{InputInjector, ObservedInputInjector, RecordingInputSink, SessionInput};
-use crate::transport::{SessionParams, run_wss_session, start_session_resource};
+use crate::protocol::{COMMON_HEADER_LEN, VIDEO_TOKEN_LEN, WireMessage};
+use crate::transport::{SessionParams, SessionSockets, run_wss_session, start_session_resource};
 
 pub mod auth;
 pub mod login_log;
@@ -207,8 +212,38 @@ struct ViewerQuery {
 struct ActiveSession {
     input: Arc<SessionInput>,
     viewer: Option<String>,
+    video: Option<PendingVideo>,
     done_rx: watch::Receiver<bool>,
     capture_observation: Arc<CaptureObservation>,
+}
+
+const VIDEO_OFFER_TTL: Duration = Duration::from_secs(10);
+const VIDEO_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct PendingVideo {
+    cookie_id: String,
+    token: [u8; VIDEO_TOKEN_LEN],
+    expires: Instant,
+    socket: oneshot::Sender<WebSocket>,
+}
+
+impl ActiveSession {
+    fn claim_video(
+        &mut self,
+        cookie_id: &str,
+        token: &[u8; VIDEO_TOKEN_LEN],
+    ) -> Option<oneshot::Sender<WebSocket>> {
+        if self.input.is_cancelled() {
+            return None;
+        }
+        self.video
+            .take_if(|offer| {
+                Instant::now() < offer.expires
+                    && offer.cookie_id == cookie_id
+                    && bool::from(offer.token.ct_eq(token))
+            })
+            .map(|offer| offer.socket)
+    }
 }
 
 pub struct AppState {
@@ -274,6 +309,7 @@ impl AppState {
         *guard = Some(ActiveSession {
             input: Arc::clone(&input),
             viewer,
+            video: None,
             done_rx,
             capture_observation: capture_observation.clone(),
         });
@@ -318,6 +354,24 @@ impl AppState {
             );
         }
         (input, done_tx, capture_observation)
+    }
+
+    async fn offer_video(
+        &self,
+        session_id: u64,
+        cookie_id: String,
+    ) -> Option<([u8; VIDEO_TOKEN_LEN], oneshot::Receiver<WebSocket>)> {
+        let mut active = self.active_session.lock().await;
+        let session = active.as_mut().filter(|s| s.input.id == session_id)?;
+        let (socket, receiver) = oneshot::channel();
+        let token = rand::random();
+        session.video = Some(PendingVideo {
+            cookie_id,
+            token,
+            expires: Instant::now() + VIDEO_OFFER_TTL,
+            socket,
+        });
+        Some((token, receiver))
     }
 
     async fn clear_session(&self, session_id: u64) {
@@ -385,6 +439,8 @@ pub fn build_router_with_backend(config: Config, backend: Arc<dyn SessionBackend
         )
         .route("/api/synthetic/state", get(synthetic_state_handler))
         .route("/ws", get(ws_handler))
+        .route("/ws/control", get(ws_handler))
+        .route("/ws/video", get(ws_handler))
         .fallback(serve_embedded_asset)
         .with_state(state)
 }
@@ -802,9 +858,9 @@ async fn ws_handler(
         return (StatusCode::FORBIDDEN, "invalid WebSocket Origin").into_response();
     }
 
-    if !state.auth.is_authenticated(&parts.headers) {
+    let Some(cookie_id) = state.auth.authenticated_session_id(&parts.headers) else {
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
-    }
+    };
 
     let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
         Ok(ws) => ws
@@ -813,18 +869,35 @@ async fn ws_handler(
         Err(rejection) => return rejection.into_response(),
     };
 
-    ws.on_upgrade(move |socket| async move {
+    if parts.uri.path() == "/ws/video" {
+        return ws.on_upgrade(move |socket| attach_video(state, socket, cookie_id));
+    }
+    let dual = parts.uri.path() == "/ws/control";
+    ws.on_upgrade(move |mut socket| async move {
         let (input, done_tx, capture_observation) = state.register_session(query.viewer).await;
         let session_id = input.id;
+        let mut video = None;
+        if dual && let Some((token, receiver)) = state.offer_video(session_id, cookie_id).await {
+            let offer = WireMessage::VideoChannelOffer { token };
+            if socket.send(Message::Binary(offer.encode())).await.is_err() {
+                state.clear_session(session_id).await;
+                return;
+            }
+            video = Some(receiver);
+        }
+        let sockets = SessionSockets {
+            control: socket,
+            video,
+        };
         let capture_state = Arc::clone(&state);
-        let capture = start_session_resource(socket, &input, move || {
+        let capture = start_session_resource(sockets, &input, move || {
             capture_state
                 .backend
                 .create_capture(&capture_state.config)
                 .map_err(|err| format_capture_close_reason(&err))
         })
         .await;
-        if let Some((socket, capture)) = capture {
+        if let Some((sockets, capture)) = capture {
             let clipboard = state.backend.clipboard();
             let params = SessionParams {
                 profile: state.config.profile,
@@ -837,7 +910,7 @@ async fn ws_handler(
             let clipboard_images = Arc::clone(&state.clipboard_images);
             let cursor = state.backend.cursor();
             run_wss_session(
-                socket,
+                sockets,
                 capture,
                 input,
                 clipboard,
@@ -853,11 +926,40 @@ async fn ws_handler(
     })
 }
 
+async fn attach_video(state: Arc<AppState>, mut socket: WebSocket, cookie_id: String) {
+    if let Ok(Some(Ok(Message::Binary(data)))) =
+        timeout(VIDEO_HANDSHAKE_TIMEOUT, socket.recv()).await
+        && data.len() == COMMON_HEADER_LEN + VIDEO_TOKEN_LEN
+        && let Ok(WireMessage::AttachVideoChannel { token }) = WireMessage::decode(data)
+    {
+        // Verification, consumption and handoff are serialized with session takeover.
+        let mut active = state.active_session.lock().await;
+        if let Some(session) = active.as_mut()
+            && let Some(sender) = session.claim_video(&cookie_id, &token)
+        {
+            match sender.send(socket) {
+                Ok(()) => return,
+                Err(returned) => socket = returned,
+            }
+        }
+    }
+    let _ = socket
+        .send(Message::Close(Some(CloseFrame {
+            code: close_code::POLICY,
+            reason: "Video attachment rejected".into(),
+        })))
+        .await;
+}
+
 async fn serve_embedded_asset(uri: Uri) -> Response {
     let raw_path = uri.path().trim_start_matches('/');
 
     // Never serve index.html for unknown API or WebSocket endpoints.
-    if raw_path == "api" || raw_path.starts_with("api/") || raw_path == "ws" {
+    if raw_path == "api"
+        || raw_path.starts_with("api/")
+        || raw_path == "ws"
+        || raw_path.starts_with("ws/")
+    {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
 
@@ -1082,60 +1184,30 @@ mod tests {
     async fn ws_rejects_bad_origin_and_unauthenticated_requests() {
         let app = build_router(test_config());
 
-        // Missing Origin -> 403.
-        let no_origin = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/ws")
+        for path in ["/ws", "/ws/control", "/ws/video"] {
+            for (origin, status) in [
+                (None, StatusCode::FORBIDDEN),
+                (Some("https://attacker.example"), StatusCode::FORBIDDEN),
+                (Some("http://127.0.0.1:8443"), StatusCode::UNAUTHORIZED),
+            ] {
+                let mut request = Request::builder()
+                    .uri(path)
                     .header(header::HOST, "127.0.0.1:8443")
                     .header(header::CONNECTION, "upgrade")
                     .header(header::UPGRADE, "websocket")
                     .header(header::SEC_WEBSOCKET_VERSION, "13")
-                    .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(no_origin.status(), StatusCode::FORBIDDEN);
-
-        // Cross-origin -> 403.
-        let bad_origin = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/ws")
-                    .header(header::HOST, "127.0.0.1:8443")
-                    .header(header::ORIGIN, "https://attacker.example")
-                    .header(header::CONNECTION, "upgrade")
-                    .header(header::UPGRADE, "websocket")
-                    .header(header::SEC_WEBSOCKET_VERSION, "13")
-                    .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
-
-        // Valid Origin but unauthenticated -> 401.
-        let unauth = app
-            .oneshot(
-                Request::builder()
-                    .uri("/ws")
-                    .header(header::HOST, "127.0.0.1:8443")
-                    .header(header::ORIGIN, "http://127.0.0.1:8443")
-                    .header(header::CONNECTION, "upgrade")
-                    .header(header::UPGRADE, "websocket")
-                    .header(header::SEC_WEBSOCKET_VERSION, "13")
-                    .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+                    .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==");
+                if let Some(origin) = origin {
+                    request = request.header(header::ORIGIN, origin);
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status, "{path} with origin {origin:?}");
+            }
+        }
     }
 
     #[tokio::test]

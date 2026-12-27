@@ -327,19 +327,23 @@ impl AuthManager {
     }
 
     pub fn is_authenticated(&self, headers: &HeaderMap) -> bool {
-        let Some(token) = extract_cookie(headers, SESSION_COOKIE_NAME) else {
-            return false;
-        };
-        self.validate_token(&token)
+        extract_cookie(headers, SESSION_COOKIE_NAME)
+            .is_some_and(|token| self.validate_token(&token))
+    }
+
+    pub(super) fn authenticated_session_id(&self, headers: &HeaderMap) -> Option<String> {
+        let token = extract_cookie(headers, SESSION_COOKIE_NAME)?;
+        self.valid_session_id(&token).map(str::to_owned)
     }
 
     pub fn validate_token(&self, token: &str) -> bool {
-        let now = unix_now_secs();
-        let Some((sid, _expires_at)) = self.verify_token_parts(token, now) else {
-            return false;
-        };
+        self.valid_session_id(token).is_some()
+    }
+
+    fn valid_session_id<'a>(&self, token: &'a str) -> Option<&'a str> {
+        let (sid, _) = self.verify_token_parts(token, unix_now_secs())?;
         let revoked = self.revoked_sessions.lock().expect("revoked lock");
-        !revoked.contains_key(sid)
+        (!revoked.contains_key(sid)).then_some(sid)
     }
 
     /// Parses and verifies signature & expiry of a session token without touching revocation state.

@@ -24,6 +24,11 @@ const BASE_STATS: StreamStats = {
 };
 
 describe("buildPipelineStatus", () => {
+  it.each(["dual-ws", "single-ws"] as const)("shows the active %s transport", (transportMode) => {
+    const model = buildPipelineStatus(null, { ...BASE_STATS, transportMode });
+    expect(model.connection).toBe(`Wired LAN · 90 Hz · ${transportMode}`);
+  });
+
   it("uses the active codec and link for average and peak labels", () => {
     for (const codec of ["h264", "hevc_422"] as const) {
       expect(presetBitrates("wifi-lan", codec, "medium")).toEqual([22000, 38000]);

@@ -9,6 +9,7 @@ export const PIPELINE_METRICS_HEADER_LEN = 24;
 export const CLIPBOARD_IMAGE_READY_LEN = 16;
 export const CURSOR_SHAPE_HEADER_LEN = 20;
 export const CURSOR_STATE_LEN = 12;
+export const VIDEO_TOKEN_LEN = 16;
 export const MAX_CURSOR_BYTES = 64 * 1024;
 export const MAX_CURSOR_DIMENSION = 128;
 export const CURSOR_CACHE_SIZE = 32;
@@ -50,6 +51,8 @@ export const MessageType = {
   SetCursorMode: 0x14,
   CursorShape: 0x15,
   CursorState: 0x16,
+  VideoChannelOffer: 0x17,
+  AttachVideoChannel: 0x18,
   HeartbeatPing: 0x20,
   HeartbeatPong: 0x21,
 } as const;
@@ -139,6 +142,7 @@ export interface ClientCapabilitiesPacket {
 }
 
 export type ServerMessage =
+  | { type: "video_channel_offer"; token: Uint8Array }
   | ({ type: "cursor_shape" } & CursorShape)
   | ({ type: "cursor_state" } & CursorState)
   | { type: "video_frame"; packet: VideoFramePacket }
@@ -197,6 +201,9 @@ export function decodeServerMessage(buffer: ArrayBuffer): ServerMessage {
   const msgType = view.getUint8(1);
 
   switch (msgType) {
+    case MessageType.VideoChannelOffer:
+      return { type: "video_channel_offer", token: decodeVideoToken(buffer, msgType) };
+
     case MessageType.VideoFrame:
       return { type: "video_frame", packet: decodeVideoFramePacket(buffer) };
 
@@ -333,6 +340,37 @@ export function decodeServerMessage(buffer: ArrayBuffer): ServerMessage {
     default:
       throw new Error(`Unexpected server message type: 0x${msgType.toString(16)}`);
   }
+}
+
+type VideoHandshake = typeof MessageType.VideoChannelOffer | typeof MessageType.AttachVideoChannel;
+
+function decodeVideoToken(buffer: ArrayBuffer, kind: VideoHandshake): Uint8Array {
+  const bytes = new Uint8Array(buffer);
+  if (bytes.length !== COMMON_HEADER_LEN + VIDEO_TOKEN_LEN ||
+      bytes[0] !== PROTOCOL_VERSION || bytes[1] !== kind || bytes[2] !== 0 || bytes[3] !== 0) {
+    throw new Error("Invalid video channel handshake");
+  }
+  return bytes.subarray(COMMON_HEADER_LEN);
+}
+
+function encodeVideoToken(kind: VideoHandshake, token: Uint8Array): ArrayBuffer {
+  if (token.length !== VIDEO_TOKEN_LEN) throw new RangeError("Invalid video token length");
+  const bytes = new Uint8Array(COMMON_HEADER_LEN + VIDEO_TOKEN_LEN);
+  bytes.set([PROTOCOL_VERSION, kind]);
+  bytes.set(token, COMMON_HEADER_LEN);
+  return bytes.buffer;
+}
+
+export function encodeVideoChannelOffer(token: Uint8Array): ArrayBuffer {
+  return encodeVideoToken(MessageType.VideoChannelOffer, token);
+}
+
+export function encodeAttachVideoChannel(token: Uint8Array): ArrayBuffer {
+  return encodeVideoToken(MessageType.AttachVideoChannel, token);
+}
+
+export function decodeAttachVideoChannel(buffer: ArrayBuffer): Uint8Array {
+  return decodeVideoToken(buffer, MessageType.AttachVideoChannel);
 }
 
 export function encodeDecodeAck(seq: number, timestampUs: bigint): ArrayBuffer {

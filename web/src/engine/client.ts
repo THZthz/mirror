@@ -6,6 +6,7 @@ import {
   CSS_CURSORS,
   CURSOR_CACHE_SIZE,
   decodeServerMessage,
+  encodeAttachVideoChannel,
   encodeClientCapabilities,
   encodeClipboardText,
   encodeDecodeAck,
@@ -40,7 +41,10 @@ import {
   type VideoRenderer,
 } from "./renderer";
 
+export type TransportMode = "dual-ws" | "single-ws";
+
 export interface PipelineStats {
+  transportMode: TransportMode | null;
   connectionProfile: ConnectionProfile;
   targetFps: number;
   capturePixelFormat: string;
@@ -53,6 +57,7 @@ export interface PipelineStats {
 }
 
 export const DEFAULT_PIPELINE_STATS: Readonly<PipelineStats> = {
+  transportMode: null,
   connectionProfile: "tunnel",
   targetFps: 60,
   capturePixelFormat: "pending",
@@ -111,6 +116,7 @@ type ClipboardSyncResult = "sent" | "skipped" | "failed";
 
 const STATS_INTERVAL_MS = 500;
 const HEARTBEAT_PING_INTERVAL_MS = 2_000;
+const VIDEO_ATTACH_TIMEOUT_MS = 3_000;
 const MOVE_BACKPRESSURE_BYTES = 64 * 1024;
 
 const PASTE_SYNC_TIMEOUT_MS = 1500;
@@ -177,11 +183,14 @@ export class MirrorClient {
 
   private readonly decoder: MirrorVideoDecoder;
   private readonly inputCapture: InputCaptureController;
+  // All client traffic except the video attachment uses the control (or shared) socket.
   private ws: WebSocket | null = null;
+  private videoWs: WebSocket | null = null;
+  private videoTimer: number | null = null;
   private cursorMode: CursorMode;
   private activeCursor = "default";
   private readonly cursorShapes = new Map<bigint, string>();
-  // Async clipboard and codec work belongs to a single WebSocket connection.
+  // Async clipboard and codec work belongs to one viewer registration.
   private connection = new AbortController();
   private viewerId = "";
   private statsTimer: number | null = null;
@@ -356,14 +365,27 @@ export class MirrorClient {
   }
 
   connect(): void {
-    this.abortConnection();
+    this.openSession("dual-ws");
+  }
+
+  private endpoint(channel: "control" | "video" | "single"): string {
+    const url = new URL(this.options.wsUrl ?? defaultWebSocketUrl(), globalThis.location?.href);
+    const base = url.pathname.replace(/\/control\/?$/, "").replace(/\/$/, "");
+    url.pathname = channel === "single" ? base : `${base}/${channel}`;
+    if (channel === "video") url.search = "";
+    else url.searchParams.set("viewer", this.viewerId);
+    return url.href;
+  }
+
+  private openSession(mode: TransportMode): void {
     this.clearReconnectTimer();
+    this.abortConnection();
     if (this.ws) {
       this.stopTimers();
       this.inputCapture.detach();
-      const previous = this.ws;
-      this.ws = null;
-      previous.close(1000, "client reconnect");
+      this.closeSockets("client reconnect");
+      this.decoder.close();
+      this.pendingStreamInfo = null;
     }
     this.connection = new AbortController();
     this.viewerId = crypto.randomUUID();
@@ -374,16 +396,23 @@ export class MirrorClient {
     this.attachCanvasObservers();
     this.syncCanvasLayout();
 
-    const url = this.options.wsUrl ?? defaultWebSocketUrl();
-    const endpoint = new URL(url, globalThis.location?.href);
-    endpoint.searchParams.set("viewer", this.viewerId);
-    const ws = new WebSocket(endpoint.href);
+    const dual = mode === "dual-ws";
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(this.endpoint(dual ? "control" : "single"));
+    } catch {
+      if (dual) return this.openSession("single-ws");
+      this.sessionClosed(1006, "WebSocket unavailable");
+      return;
+    }
     ws.binaryType = "arraybuffer";
     this.ws = ws;
+    let opened = false;
 
     ws.onopen = () => {
       if (this.ws !== ws) return;
-      console.info("[mirror-engine] WebSocket connected", { url });
+      opened = true;
+      console.info("[mirror-engine] WebSocket connected", { mode });
       this.clearReconnectTimer();
       this.hasAnnouncedCapabilities = false;
       this.lastProbedResolutionKey = null;
@@ -395,70 +424,126 @@ export class MirrorClient {
       this.txBytesInWindow = 0;
       this.rttMs = 0;
       this.pendingAckSeqs.clear();
-      this.pipeline = { ...DEFAULT_PIPELINE_STATS };
+      this.pipeline = { ...DEFAULT_PIPELINE_STATS, transportMode: dual ? null : mode };
       this.lastStatsAt = performance.now();
       this.sendBinary(encodeSetCursorMode(this.cursorMode));
       this.inputCapture.attach();
       this.startTimers();
       this.scheduleCapabilityProbeFallback();
       this.emitDiagnosticsIfChanged();
+      if (dual) this.waitForVideo(ws);
+      this.options.onPipelineMetrics?.({ ...this.pipeline });
       this.options.onConnected?.();
     };
 
     ws.onmessage = (event) => {
       if (this.ws === ws && event.data instanceof ArrayBuffer) {
-        this.handleBinaryMessage(event.data);
+        this.handleBinaryMessage(event.data, dual ? "control" : "single");
       }
-    };
-
-    ws.onerror = () => {
-      // onclose fires immediately after onerror.
     };
 
     ws.onclose = (event) => {
       if (this.ws !== ws) return;
-      this.ws = null;
-      this.abortConnection();
-      const logFn = this.closed || event.code === 1000 ? console.info : console.warn;
-      logFn("[mirror-engine] WebSocket closed", {
-        code: event.code,
-        reason: event.reason || "(none)",
-        wasClean: event.wasClean,
-        expectedClose: this.closed,
-      });
-      this.stopTimers();
-      this.detachCanvasObservers();
-      this.inputCapture.detach();
-      this.decoder.close();
-      this.pendingStreamInfo = null;
-      if (!this.closed) {
-        const displayReason = event.reason
-          ? `${event.reason} (code ${event.code})`
-          : `closed (code ${event.code})`;
-        if (
-          shouldAutoReconnect(event.code, event.reason ?? "", this.closed) &&
-          this.reconnectAttempt < RECONNECT_BACKOFF_MS.length
-        ) {
-          const delayMs = RECONNECT_BACKOFF_MS[this.reconnectAttempt];
-          this.reconnectAttempt += 1;
-          console.info("[mirror-engine] scheduling auto-reconnect", {
-            attempt: this.reconnectAttempt,
-            delayMs,
-            reason: displayReason,
-          });
-          this.options.onReconnecting?.(this.reconnectAttempt, delayMs, displayReason);
-          this.clearReconnectTimer();
-          this.reconnectTimer = window.setTimeout(() => {
-            this.reconnectTimer = null;
-            if (!this.closed) {
-              this.connect();
-            }
-          }, delayMs);
-          return;
-        }
-        this.options.onDisconnected?.(displayReason);
+      // Browsers hide HTTP upgrade status and report a failed handshake as an abnormal close.
+      const attaching = this.videoWs !== null && this.videoTimer !== null;
+      if (dual && event.code !== 1000 &&
+          (!opened || (attaching && shouldAutoReconnect(event.code, event.reason, this.closed)))) {
+        this.openSession("single-ws");
+        return;
+      }
+      this.sessionClosed(event.code, event.reason);
+    };
+  }
+
+  private waitForVideo(control: WebSocket): void {
+    this.clearVideoTimer();
+    const timer = window.setTimeout(() => {
+      if (this.ws === control && this.videoTimer === timer) this.openSession("single-ws");
+    }, VIDEO_ATTACH_TIMEOUT_MS);
+    this.videoTimer = timer;
+  }
+
+  private clearVideoTimer(): void {
+    if (this.videoTimer !== null) {
+      window.clearTimeout(this.videoTimer);
+      this.videoTimer = null;
+    }
+  }
+
+  private attachVideo(token: Uint8Array): void {
+    if (!this.ws || this.videoWs || this.videoTimer === null) return;
+    this.waitForVideo(this.ws);
+    let video: WebSocket;
+    try {
+      video = new WebSocket(this.endpoint("video"));
+    } catch {
+      this.openSession("single-ws");
+      return;
+    }
+    video.binaryType = "arraybuffer";
+    this.videoWs = video;
+    video.onopen = () => {
+      if (this.videoWs !== video) return;
+      video.onopen = null;
+      const packet = encodeAttachVideoChannel(token);
+      try {
+        video.send(packet);
+        this.txBytesInWindow += packet.byteLength;
+        this.totalTxBytes += packet.byteLength;
+      } catch {
+        this.openSession("single-ws");
       }
     };
+    video.onmessage = (event) => {
+      if (this.videoWs === video && event.data instanceof ArrayBuffer) {
+        this.handleBinaryMessage(event.data, "video");
+      }
+    };
+    video.onclose = (event) => {
+      if (this.videoWs !== video) return;
+      // Normal closes displace both sockets, including during attachment.
+      if (this.videoTimer !== null && event.code !== 1000 &&
+          (event.code === 1008 || shouldAutoReconnect(event.code, event.reason, this.closed))) {
+        this.openSession("single-ws");
+        return;
+      }
+      this.sessionClosed(event.code, event.reason);
+    };
+  }
+
+  private closeSockets(reason: string): void {
+    this.clearVideoTimer();
+    const sockets = [this.ws, this.videoWs];
+    this.ws = null;
+    this.videoWs = null;
+    for (const socket of sockets) {
+      if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+        socket.close(1000, reason);
+      }
+    }
+  }
+
+  private sessionClosed(code: number, reason: string): void {
+    this.closeSockets("peer disconnected");
+    this.abortConnection();
+    this.stopTimers();
+    this.detachCanvasObservers();
+    this.inputCapture.detach();
+    this.decoder.close();
+    this.pendingStreamInfo = null;
+    if (this.closed) return;
+    const displayReason = reason ? `${reason} (code ${code})` : `closed (code ${code})`;
+    if (shouldAutoReconnect(code, reason, this.closed) && this.reconnectAttempt < RECONNECT_BACKOFF_MS.length) {
+      const delayMs = RECONNECT_BACKOFF_MS[this.reconnectAttempt++];
+      this.clearReconnectTimer();
+      this.reconnectTimer = window.setTimeout(() => {
+        this.reconnectTimer = null;
+        if (!this.closed) this.connect();
+      }, delayMs);
+      this.options.onReconnecting?.(this.reconnectAttempt, delayMs, displayReason);
+      return;
+    }
+    this.options.onDisconnected?.(displayReason);
   }
 
   setCursorMode(mode: CursorMode): void {
@@ -928,13 +1013,7 @@ export class MirrorClient {
     this.stopTimers();
     this.detachCanvasObservers();
     this.inputCapture.detach();
-    if (
-      this.ws &&
-      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
-    ) {
-      this.ws.close(1000, "client disconnect");
-    }
-    this.ws = null;
+    this.closeSockets("client disconnect");
     this.pendingStreamInfo = null;
     this.framesInWindow = 0;
     this.bytesInWindow = 0;
@@ -1224,7 +1303,10 @@ export class MirrorClient {
     );
   }
 
-  private handleBinaryMessage(buffer: ArrayBuffer): void {
+  private handleBinaryMessage(
+    buffer: ArrayBuffer,
+    source: "control" | "video" | "single" = "single",
+  ): void {
     this.rxBytesInWindow += buffer.byteLength;
     this.totalRxBytes += buffer.byteLength;
     let msg;
@@ -1235,7 +1317,13 @@ export class MirrorClient {
       return;
     }
 
+    const video = msg.type === "stream_info" || msg.type === "video_frame";
+    if (source !== "single" && video !== (source === "video")) return;
     switch (msg.type) {
+      case "video_channel_offer":
+        if (source === "control") this.attachVideo(msg.token);
+        break;
+
       case "cursor_shape":
         this.cacheCursor(msg.shapeId, cursorCss(msg));
         break;
@@ -1331,6 +1419,11 @@ export class MirrorClient {
       }
 
       case "video_frame": {
+        if (source === "video" && this.videoTimer !== null) {
+          this.clearVideoTimer();
+          this.pipeline.transportMode = "dual-ws";
+          this.options.onPipelineMetrics?.({ ...this.pipeline });
+        }
         const pkt = msg.packet;
         this.bytesInWindow += pkt.payload.byteLength;
         if (!this.rendererReady || !this.decoder.isConfigured()) {

@@ -195,13 +195,73 @@ pub async fn load_or_generate_rustls_config(
     Ok((rustls_config, paths))
 }
 
-/// Applies low-latency socket options (`TCP_NODELAY` and bounded send buffer) to accepted sockets.
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::os::fd::AsRawFd;
+
+    use super::*;
+
+    const IPPROTO_TCP: i32 = 6;
+    const TCP_NOTSENT_LOWAT: i32 = 0x201;
+    const UNSENT_BYTES: i32 = 32 * 1024;
+
+    unsafe extern "C" {
+        fn setsockopt(fd: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
+        #[cfg(test)]
+        fn getsockopt(fd: i32, level: i32, name: i32, value: *mut i32, len: *mut u32) -> i32;
+    }
+
+    pub(super) fn limit_unsent(stream: &TcpStream) {
+        // SAFETY: The socket and integer are live for the call. Darwin uses a 32-bit socklen_t.
+        let status = unsafe {
+            setsockopt(
+                stream.as_raw_fd(),
+                IPPROTO_TCP,
+                TCP_NOTSENT_LOWAT,
+                &UNSENT_BYTES,
+                size_of::<i32>() as u32,
+            )
+        };
+        if status != 0 {
+            debug!(error = %io::Error::last_os_error(), "failed to set TCP_NOTSENT_LOWAT");
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_socket_limits_unsent_data_to_32_kib() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        LowLatencyTcpAcceptor::configure_stream(&stream).unwrap();
+        let mut value = 0;
+        let mut len = size_of::<i32>() as u32;
+        // SAFETY: Both output pointers refer to live, writable integers of the indicated size.
+        let status = unsafe {
+            getsockopt(
+                stream.as_raw_fd(),
+                IPPROTO_TCP,
+                TCP_NOTSENT_LOWAT,
+                &mut value,
+                &mut len,
+            )
+        };
+        assert_eq!(status, 0, "{}", io::Error::last_os_error());
+        assert_eq!(len as usize, size_of::<i32>());
+        assert_eq!(value, 32 * 1024);
+    }
+}
+
+/// Applies low-latency socket options to accepted sockets.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LowLatencyTcpAcceptor;
 
 impl LowLatencyTcpAcceptor {
     pub fn configure_stream(stream: &TcpStream) -> io::Result<()> {
         stream.set_nodelay(true)?;
+        #[cfg(target_os = "macos")]
+        macos::limit_unsent(stream);
         // Best-effort bounded send buffer to limit TCP queue buildup over single-port tunnels.
         let sock = SockRef::from(stream);
         if let Err(err) = sock.set_send_buffer_size(BOUNDED_TCP_SEND_BUF_BYTES) {

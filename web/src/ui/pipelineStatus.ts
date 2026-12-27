@@ -74,7 +74,8 @@ export function buildPipelineStatus(
   const cs = diagnostics?.frameColorSpace;
 
   return {
-    connection: `${PROFILE_LABELS[stats.connectionProfile]} · ${stats.targetFps} Hz`,
+    connection: [PROFILE_LABELS[stats.connectionProfile], `${stats.targetFps} Hz`, stats.transportMode]
+      .filter(Boolean).join(" · "),
     capturePixelFormat: stats.capturePixelFormat,
     activeBitrate: bitratePair(stats.activeBitrateKbps, stats.activeMaxBitrateKbps),
     rendererLabel: !diagnostics ? "Initializing…" : isWebGpu ? "WebGPU" : "Canvas2D",

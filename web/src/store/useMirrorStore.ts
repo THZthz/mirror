@@ -268,7 +268,11 @@ export const useMirrorStore = create<MirrorState>((set) => ({
   confirmBeforeUnload: loadConfirmBeforeUnload(),
   scalingMode: initialImagePrefs.scalingMode,
   casSharpness: initialImagePrefs.casSharpness,
-  setStatus: (status) => set(status === "connected" ? { status } : { status, keyboardMenuOpen: false }),
+  setStatus: (status) => set((state) => status === "connected" ? { status } : {
+    status,
+    keyboardMenuOpen: false,
+    stats: { ...state.stats, transportMode: null },
+  }),
   endSession: (lastError = null) => set({ ...initialSessionState, lastError }),
   setLastError: (lastError) => set({ lastError }),
   setConnectionProfile: (profile) => {

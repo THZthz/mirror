@@ -41,6 +41,7 @@ pub const CLIPBOARD_IMAGE_READY_LEN: usize = 16;
 
 pub const CURSOR_SHAPE_HEADER_LEN: usize = COMMON_HEADER_LEN + 8 + 4 * 2;
 pub const CURSOR_STATE_LEN: usize = COMMON_HEADER_LEN + 8;
+pub const VIDEO_TOKEN_LEN: usize = 16;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -86,6 +87,8 @@ pub enum MessageType {
     SetCursorMode = 0x14,
     CursorShape = 0x15,
     CursorState = 0x16,
+    VideoChannelOffer = 0x17,
+    AttachVideoChannel = 0x18,
     HeartbeatPing = 0x20,
     HeartbeatPong = 0x21,
 }
@@ -113,6 +116,8 @@ impl TryFrom<u8> for MessageType {
             0x14 => Ok(Self::SetCursorMode),
             0x15 => Ok(Self::CursorShape),
             0x16 => Ok(Self::CursorState),
+            0x17 => Ok(Self::VideoChannelOffer),
+            0x18 => Ok(Self::AttachVideoChannel),
             0x20 => Ok(Self::HeartbeatPing),
             0x21 => Ok(Self::HeartbeatPong),
             other => Err(ProtocolError::UnknownMessageType(other)),
@@ -138,6 +143,8 @@ pub enum ProtocolError {
     InvalidPixelFormat,
     #[error("invalid cursor mode, state or shape")]
     InvalidCursor,
+    #[error("invalid video channel handshake")]
+    InvalidVideoChannel,
     #[error("invalid resolution scale: {0}")]
     InvalidResolutionScale(u8),
     #[error("invalid codec identifier: {0}")]
@@ -311,6 +318,12 @@ pub enum WireMessage {
     DecodeAck(DecodeAckPacket),
     KeyFrameRequest,
     StreamInfo(StreamInfoPacket),
+    VideoChannelOffer {
+        token: [u8; VIDEO_TOKEN_LEN],
+    },
+    AttachVideoChannel {
+        token: [u8; VIDEO_TOKEN_LEN],
+    },
     SetQualityPreset(QualityPreset),
     SetConnectionProfile {
         profile: ConnectionProfile,
@@ -368,6 +381,17 @@ impl WireMessage {
     pub fn encode(&self) -> Bytes {
         match self {
             Self::VideoFrame(pkt) => pkt.encode(),
+            Self::VideoChannelOffer { token } | Self::AttachVideoChannel { token } => {
+                let kind = if matches!(self, Self::VideoChannelOffer { .. }) {
+                    MessageType::VideoChannelOffer
+                } else {
+                    MessageType::AttachVideoChannel
+                };
+                let mut buf = BytesMut::with_capacity(COMMON_HEADER_LEN + VIDEO_TOKEN_LEN);
+                buf.extend_from_slice(&[PROTOCOL_VERSION, kind as u8, 0, 0]);
+                buf.extend_from_slice(token);
+                buf.freeze()
+            }
             Self::DecodeAck(ack) => {
                 let mut buf = BytesMut::with_capacity(DECODE_ACK_LEN);
                 buf.put_u8(PROTOCOL_VERSION);
@@ -570,6 +594,19 @@ impl WireMessage {
 
         match msg_type {
             MessageType::VideoFrame => Ok(Self::VideoFrame(VideoFramePacket::decode(data)?)),
+            MessageType::VideoChannelOffer | MessageType::AttachVideoChannel => {
+                if data[2..COMMON_HEADER_LEN] != [0, 0] {
+                    return Err(ProtocolError::InvalidVideoChannel);
+                }
+                let token = data[COMMON_HEADER_LEN..]
+                    .try_into()
+                    .map_err(|_| ProtocolError::InvalidVideoChannel)?;
+                Ok(if msg_type == MessageType::VideoChannelOffer {
+                    Self::VideoChannelOffer { token }
+                } else {
+                    Self::AttachVideoChannel { token }
+                })
+            }
             MessageType::DecodeAck => {
                 if data.len() < DECODE_ACK_LEN {
                     return Err(ProtocolError::Truncated {
@@ -993,6 +1030,31 @@ mod tests {
 
             let pong = WireMessage::HeartbeatPong { timestamp_ms };
             prop_assert_eq!(WireMessage::decode(pong.encode()).unwrap(), pong);
+        }
+    }
+
+    #[test]
+    fn video_channel_packets_require_exact_length_and_zero_reserved_bytes() {
+        let token = std::array::from_fn(|i| i as u8);
+        for (kind, message) in [
+            (0x17, WireMessage::VideoChannelOffer { token }),
+            (0x18, WireMessage::AttachVideoChannel { token }),
+        ] {
+            let bytes = message.encode();
+            assert_eq!(&bytes[..4], &[1, kind, 0, 0]);
+            assert_eq!(&bytes[4..], &token);
+            assert_eq!(WireMessage::decode(bytes.clone()).unwrap(), message);
+            for len in 0..bytes.len() {
+                assert!(WireMessage::decode(bytes.slice(..len)).is_err());
+            }
+            let mut extra = bytes.to_vec();
+            extra.push(0);
+            assert!(WireMessage::decode(extra.into()).is_err());
+            for index in [0, 2, 3] {
+                let mut invalid = bytes.to_vec();
+                invalid[index] ^= 1;
+                assert!(WireMessage::decode(invalid.into()).is_err());
+            }
         }
     }
 

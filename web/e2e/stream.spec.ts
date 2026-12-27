@@ -63,6 +63,17 @@ declare global {
   }
 }
 
+function trackSockets(page: Page) {
+  const opened: string[] = [];
+  const closed: string[] = [];
+  page.on("websocket", (socket) => {
+    const path = new URL(socket.url()).pathname;
+    opened.push(path);
+    socket.on("close", () => closed.push(path));
+  });
+  return { opened, closed };
+}
+
 async function prepareSyntheticViewer(page: Page): Promise<void> {
   await page.addInitScript(() => {
     // Switching tabs can trigger clipboard sync. Keep the machine clipboard out of traces.
@@ -189,6 +200,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
   test("logs in, decodes non-blank frames without VideoFrame leaks, and round-trips input", async ({
     page,
   }) => {
+    const sockets = trackSockets(page);
     await prepareSyntheticViewer(page);
 
     // Rejects wrong password before accepting the real one.
@@ -208,6 +220,8 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
         message: "expected WebCodecs VideoDecoder to decode >= 5 frames",
       })
       .toBeGreaterThanOrEqual(5);
+    expect(sockets.opened).toEqual(["/ws/control", "/ws/video"]);
+    expect(sockets.closed).toEqual([]);
 
     // Verify source resolution & GPU badge via HUD & renderer diagnostics, and physical canvas 16:9 alignment.
     await ensureHudExpanded(page);
@@ -658,10 +672,45 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await expect.poll(guarded).toBe(false);
   });
 
+  test("falls back when the server returns HTTP 404 for the control upgrade", async ({ page }) => {
+    await prepareSyntheticViewer(page);
+    await page.addInitScript(() => {
+      const OriginalWebSocket = window.WebSocket;
+      window.WebSocket = class extends OriginalWebSocket {
+        constructor(url: string | URL, protocols?: string | string[]) {
+          const endpoint = new URL(url);
+          if (endpoint.pathname === "/ws/control") {
+            endpoint.pathname = "/ws/unavailable";
+            endpoint.search = "";
+          }
+          super(endpoint, protocols);
+        }
+      };
+    });
+    const sockets = trackSockets(page);
+    await login(page);
+    await expect.poll(async () => (await readFrameLeakMetrics(page)).decodedFrames).toBeGreaterThan(5);
+    expect(sockets.opened).toEqual(["/ws/unavailable", "/ws"]);
+    await ensureHudExpanded(page);
+    await page.getByRole("button", { name: "Settings" }).click();
+    await expect(page.getByTestId("pipeline-status")).toContainText("single-ws");
+  });
+
+  test("streams over one socket when the video upgrade is rejected", async ({ page }) => {
+    await prepareSyntheticViewer(page);
+    await page.routeWebSocket("**/ws/video", (ws) => ws.close({ code: 1008, reason: "Rejected" }));
+    await login(page);
+    await expect.poll(async () => (await readFrameLeakMetrics(page)).decodedFrames).toBeGreaterThan(5);
+    await ensureHudExpanded(page);
+    await page.getByRole("button", { name: "Settings" }).click();
+    await expect(page.getByTestId("pipeline-status")).toContainText("single-ws");
+  });
+
   test("keeps the stream in the newest tab until the user reconnects", async ({
     page,
     context,
   }) => {
+    const firstSockets = trackSockets(page);
     await prepareSyntheticViewer(page);
     await login(page);
     await expect
@@ -670,9 +719,12 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await ensureHudExpanded(page);
     await page.getByRole("button", { name: "Settings" }).click();
     await expect(page.getByRole("dialog")).toBeVisible();
+    await expect(page.getByTestId("pipeline-status")).toContainText("dual-ws");
+    expect(firstSockets.opened).toEqual(["/ws/control", "/ws/video"]);
 
     // Opening the same host in a new tab reuses the authenticated session cookie.
     const second = await context.newPage();
+    const secondSockets = trackSockets(second);
     await prepareSyntheticViewer(second);
     await second.goto("/");
 
@@ -682,6 +734,9 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
       .poll(async () => (await readFrameLeakMetrics(second)).decodedFrames)
       .toBeGreaterThan(30);
     await expect(second.locator("canvas")).toBeVisible();
+    expect(secondSockets.opened).toEqual(["/ws/control", "/ws/video"]);
+    await expect.poll(() => [...firstSockets.closed].sort()).toEqual(["/ws/control", "/ws/video"]);
+    expect(firstSockets.opened).toHaveLength(2);
     await expect(page.getByRole("button", { name: "Connect", exact: true })).toBeVisible();
 
     // Sign in again without reloading the first tab. A stale dialog would pause input.
@@ -693,6 +748,8 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await expect
       .poll(async () => (await readFrameLeakMetrics(page)).decodedFrames)
       .toBeGreaterThan(firstSessionFrames);
+    await expect.poll(() => [...secondSockets.closed].sort()).toEqual(["/ws/control", "/ws/video"]);
+    expect(firstSockets.opened).toEqual(["/ws/control", "/ws/video", "/ws/control", "/ws/video"]);
     await expect(page.getByRole("dialog")).toBeHidden();
     const priorEvents = (await fetchSyntheticTelemetry(page)).input_events.length;
     await page.keyboard.press("KeyJ");

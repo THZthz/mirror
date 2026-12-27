@@ -78,7 +78,11 @@ type ClientSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
 async fn connect_ws(addr: SocketAddr, cookie: &str) -> ClientSocket {
-    let url = format!("ws://{addr}/ws");
+    connect_path(addr, cookie, "/ws").await
+}
+
+async fn connect_path(addr: SocketAddr, cookie: &str, path: &str) -> ClientSocket {
+    let url = format!("ws://{addr}{path}");
     let mut req = url.into_client_request().unwrap();
     req.headers_mut()
         .insert(header::ORIGIN, format!("http://{addr}").parse().unwrap());
@@ -89,6 +93,309 @@ async fn connect_ws(addr: SocketAddr, cookie: &str) -> ClientSocket {
         .expect("WS connect");
     assert_eq!(resp.status().as_u16(), 101);
     ws
+}
+
+struct TestHost<B = SyntheticSessionBackend> {
+    addr: SocketAddr,
+    cookie: String,
+    backend: Arc<B>,
+    server: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl TestHost {
+    async fn start() -> Self {
+        Self::with_backend(SyntheticSessionBackend::new(640, 360)).await
+    }
+}
+
+impl<B: SessionBackend + 'static> TestHost<B> {
+    async fn with_backend(backend: B) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let backend = Arc::new(backend);
+        let config = test_config(addr);
+        let password = config.password.clone();
+        let app = build_router_with_backend(config, backend.clone());
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let cookie = login_and_get_cookie(addr, &password).await;
+        Self {
+            addr,
+            cookie,
+            backend,
+            server,
+        }
+    }
+
+    async fn control(&self) -> (ClientSocket, [u8; 16]) {
+        let mut control = connect_path(self.addr, &self.cookie, "/ws/control").await;
+        let WireMessage::VideoChannelOffer { token } = next_packet(&mut control).await else {
+            panic!("expected a video channel offer");
+        };
+        (control, token)
+    }
+
+    async fn attach(&self, token: [u8; 16]) -> ClientSocket {
+        let mut video = connect_path(self.addr, &self.cookie, "/ws/video").await;
+        send_packet(&mut video, WireMessage::AttachVideoChannel { token }).await;
+        video
+    }
+}
+
+impl<B> Drop for TestHost<B> {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn send_packet(ws: &mut ClientSocket, message: WireMessage) {
+    ws.send(WsMessage::Binary(message.encode())).await.unwrap();
+}
+
+async fn next_packet(ws: &mut ClientSocket) -> WireMessage {
+    let message = timeout(Duration::from_secs(4), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let WsMessage::Binary(bytes) = message else {
+        panic!("expected a binary message");
+    };
+    WireMessage::decode(bytes).unwrap()
+}
+
+async fn expect_close(ws: &mut ClientSocket, code: CloseCode) {
+    timeout(Duration::from_secs(6), async {
+        loop {
+            match ws.next().await.expect("missing close").unwrap() {
+                WsMessage::Close(Some(frame)) => {
+                    assert_eq!(frame.code, code);
+                    if code == CloseCode::Normal {
+                        assert!(frame.reason.contains("took over"));
+                    }
+                    break;
+                }
+                WsMessage::Binary(_) if code != CloseCode::Policy => {}
+                _ => panic!("expected a close with status {code:?}"),
+            }
+        }
+    })
+    .await
+    .expect("close timeout");
+}
+
+async fn heartbeat(control: &mut ClientSocket) {
+    send_packet(control, WireMessage::HeartbeatPing { timestamp_ms: 123 }).await;
+    timeout(Duration::from_secs(4), async {
+        loop {
+            match next_packet(control).await {
+                WireMessage::HeartbeatPong { timestamp_ms: 123 } => break,
+                WireMessage::VideoFrame(_) | WireMessage::StreamInfo(_) => {
+                    panic!("video on control")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("control heartbeat timeout");
+}
+
+async fn initial_video(control: &mut ClientSocket, video: &mut ClientSocket) {
+    let WireMessage::StreamInfo(info) = next_packet(video).await else {
+        panic!("missing initial video configuration");
+    };
+    assert_eq!((info.width, info.height), (640, 360));
+    assert!(info.max_bitrate_kbps <= 24_000);
+    let WireMessage::VideoFrame(frame) = next_packet(video).await else {
+        panic!("expected a frame immediately after configuration");
+    };
+    assert!(frame.keyframe);
+    assert_eq!(frame.seq, 1);
+    send_packet(
+        control,
+        WireMessage::DecodeAck(DecodeAckPacket {
+            seq: frame.seq,
+            timestamp_us: frame.timestamp_us,
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn dual_socket_control_and_ordered_video_share_one_session() {
+    let host = TestHost::start().await;
+    let (mut control, token) = host.control().await;
+    assert!(matches!(
+        next_packet(&mut control).await,
+        WireMessage::DisplayList(_)
+    ));
+    let movement = InputEvent::MouseMove { x: 0.25, y: 0.5 };
+    for message in [
+        WireMessage::SetCursorMode {
+            mode: CursorMode::Local,
+        },
+        WireMessage::SetConnectionProfile {
+            profile: ConnectionProfile::Tunnel,
+        },
+        WireMessage::SetTargetFps { fps: 60 },
+        WireMessage::InputEvent(movement.clone()),
+    ] {
+        send_packet(&mut control, message).await;
+    }
+    heartbeat(&mut control).await;
+    assert_eq!(host.backend.input_sink.snapshot(), [movement]);
+    let mut video = host.attach(token).await;
+    initial_video(&mut control, &mut video).await;
+    assert_eq!(host.backend.input_sink.session_starts(), 1);
+    timeout(Duration::from_secs(4), async {
+        let (mut cursor, mut metrics) = (false, false);
+        while !(cursor && metrics) {
+            match next_packet(&mut control).await {
+                WireMessage::CursorState { .. } => cursor = true,
+                WireMessage::PipelineMetrics(m) => {
+                    assert_eq!(m.profile, ConnectionProfile::Tunnel);
+                    assert_eq!(m.target_fps, 60);
+                    assert!(m.max_bitrate_kbps <= 24_000);
+                    metrics = true;
+                }
+                WireMessage::VideoFrame(_) | WireMessage::StreamInfo(_) => {
+                    panic!("video on control")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    send_packet(
+        &mut control,
+        WireMessage::SetResolutionScale(ResolutionScale::Scale50),
+    )
+    .await;
+    timeout(Duration::from_secs(4), async {
+        loop {
+            match next_packet(&mut video).await {
+                WireMessage::StreamInfo(info) if info.width == 320 => {
+                    assert_eq!(info.height, 180);
+                    assert!(matches!(
+                        next_packet(&mut video).await,
+                        WireMessage::VideoFrame(frame) if frame.keyframe
+                    ));
+                    break;
+                }
+                WireMessage::VideoFrame(_) | WireMessage::StreamInfo(_) => {}
+                _ => panic!("control packet on video"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    heartbeat(&mut control).await;
+}
+
+#[tokio::test]
+async fn video_offer_requires_the_first_packet_matching_cookie_and_single_use_token() {
+    let host = TestHost::start().await;
+    let other = login_and_get_cookie(host.addr, &test_config(host.addr).password).await;
+    let (mut control, token) = host.control().await;
+    let mut wrong_cookie = connect_path(host.addr, &other, "/ws/video").await;
+    send_packet(&mut wrong_cookie, WireMessage::AttachVideoChannel { token }).await;
+    expect_close(&mut wrong_cookie, CloseCode::Policy).await;
+    let mut wrong_first = connect_path(host.addr, &host.cookie, "/ws/video").await;
+    send_packet(&mut wrong_first, WireMessage::KeyFrameRequest).await;
+    expect_close(&mut wrong_first, CloseCode::Policy).await;
+    let mut invalid = token;
+    invalid[15] ^= 1;
+    expect_close(&mut host.attach(invalid).await, CloseCode::Policy).await;
+    heartbeat(&mut control).await;
+
+    let mut video = host.attach(token).await;
+    initial_video(&mut control, &mut video).await;
+    expect_close(&mut host.attach(token).await, CloseCode::Policy).await;
+    heartbeat(&mut control).await;
+    assert!(matches!(
+        next_packet(&mut video).await,
+        WireMessage::VideoFrame(_)
+    ));
+    assert_eq!(host.backend.input_sink.session_starts(), 1);
+    assert_eq!(host.backend.input_sink.session_ends(), 0);
+}
+
+#[tokio::test]
+async fn silent_and_expired_video_attachments_leave_control_responsive() {
+    let host = TestHost::start().await;
+    let (mut control, token) = host.control().await;
+    let expiry = tokio::time::Instant::now() + Duration::from_millis(10_100);
+    let mut silent = connect_path(host.addr, &host.cookie, "/ws/video").await;
+    expect_close(&mut silent, CloseCode::Policy).await;
+    heartbeat(&mut control).await;
+    tokio::time::sleep_until(expiry).await;
+    expect_close(&mut host.attach(token).await, CloseCode::Policy).await;
+    heartbeat(&mut control).await;
+}
+
+#[tokio::test]
+async fn control_takeover_closes_both_channels_and_revokes_pending_offers() {
+    let host = TestHost::start().await;
+    let (mut pending, stale) = host.control().await;
+    let (mut first, token) = host.control().await;
+    expect_close(&mut pending, CloseCode::Normal).await;
+    expect_close(&mut host.attach(stale).await, CloseCode::Policy).await;
+    let mut video = host.attach(token).await;
+    initial_video(&mut first, &mut video).await;
+    let key = InputEvent::Key {
+        code: "ShiftLeft".into(),
+        pressed: true,
+    };
+    let button = InputEvent::MouseButton {
+        button: 0,
+        pressed: true,
+        x: 0.25,
+        y: 0.5,
+    };
+    for event in [&key, &button] {
+        send_packet(&mut first, WireMessage::InputEvent(event.clone())).await;
+    }
+    heartbeat(&mut first).await;
+    let (mut second, token) = host.control().await;
+    expect_close(&mut first, CloseCode::Normal).await;
+    expect_close(&mut video, CloseCode::Normal).await;
+    let mut replacement = host.attach(token).await;
+    initial_video(&mut second, &mut replacement).await;
+    assert!(host.backend.input_sink.snapshot().ends_with(&[
+        key,
+        button,
+        InputEvent::ReleaseAllModifiers
+    ]));
+    assert_eq!(
+        host.backend.input_sink.session_starts(),
+        host.backend.input_sink.session_ends() + 1
+    );
+}
+
+#[tokio::test]
+async fn unexpected_disconnect_closes_the_peer_and_releases_input() {
+    let host = TestHost::start().await;
+    for (index, drop_control) in [true, false].into_iter().enumerate() {
+        let (mut control, token) = host.control().await;
+        let mut video = host.attach(token).await;
+        initial_video(&mut control, &mut video).await;
+        let (lost, mut peer) = if drop_control {
+            (control, video)
+        } else {
+            (video, control)
+        };
+        drop(lost);
+        expect_close(&mut peer, CloseCode::Error).await;
+        timeout(Duration::from_secs(2), async {
+            while host.backend.input_sink.session_ends() < index as u64 + 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 }
 
 async fn next_cursor_message(ws: &mut ClientSocket) -> WireMessage {
@@ -362,6 +669,17 @@ struct PausedClipboard {
 }
 
 impl PausedClipboard {
+    fn pause_at(at: Stall) -> (Arc<Self>, tokio::sync::oneshot::Sender<()>) {
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        let provider = Arc::new(Self {
+            inner: InMemoryClipboard::new(),
+            at,
+            entered: tokio::sync::Notify::new(),
+            resume: std::sync::Mutex::new(Some(wait)),
+        });
+        (provider, resume)
+    }
+
     fn pause_once(&self, at: Stall) -> bool {
         if self.at != at {
             return false;
@@ -420,6 +738,33 @@ impl SessionBackend for PausedBackend {
     }
 }
 
+#[tokio::test]
+async fn loss_of_video_interrupts_a_stalled_control_write() {
+    let (clipboard, resume) = PausedClipboard::pause_at(Stall::TextWrite);
+    let host = TestHost::with_backend(PausedBackend {
+        synthetic: SyntheticSessionBackend::new(640, 360),
+        clipboard: clipboard.clone(),
+    })
+    .await;
+    let (mut control, token) = host.control().await;
+    let mut video = host.attach(token).await;
+    initial_video(&mut control, &mut video).await;
+    send_packet(&mut control, WireMessage::ClipboardText("text".into())).await;
+    timeout(Duration::from_secs(2), clipboard.entered.notified())
+        .await
+        .unwrap();
+    drop(video);
+    expect_close(&mut control, CloseCode::Error).await;
+    timeout(Duration::from_secs(2), async {
+        while host.backend.synthetic.input_sink.session_ends() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("session stopped while clipboard write was blocked");
+    resume.send(()).unwrap();
+}
+
 async fn assert_takeover_during(stall: Stall) {
     use axum::{
         body::Body,
@@ -429,13 +774,7 @@ async fn assert_takeover_during(stall: Stall) {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let (resume, wait) = tokio::sync::oneshot::channel();
-    let clipboard = Arc::new(PausedClipboard {
-        inner: InMemoryClipboard::new(),
-        at: stall,
-        entered: tokio::sync::Notify::new(),
-        resume: std::sync::Mutex::new(Some(wait)),
-    });
+    let (clipboard, resume) = PausedClipboard::pause_at(stall);
     let backend = Arc::new(PausedBackend {
         synthetic: SyntheticSessionBackend::new(320, 180),
         clipboard: clipboard.clone(),

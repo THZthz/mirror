@@ -5,8 +5,11 @@ import {
   CSS_CURSORS,
   CURSOR_SHAPE_HEADER_LEN,
   MAX_CURSOR_BYTES,
+  decodeAttachVideoChannel,
   decodeServerMessage,
   decodeVideoFramePacket,
+  encodeAttachVideoChannel,
+  encodeVideoChannelOffer,
   encodeClientCapabilities,
   encodeClipboardImageReady,
   encodeClipboardText,
@@ -32,6 +35,40 @@ import {
 import { normalizeClientPoint } from "./input";
 import { detectDefaultModifierMode, isRemoteCommandCode, remapKeyboardCode, resolveModifierMode } from "./keymap";
 import { getReconnectSyncPreferences, useMirrorStore } from "../store/useMirrorStore";
+
+describe("video channel handshake", () => {
+  const token = Uint8Array.from({ length: 16 }, (_, i) => i);
+  it("matches the offer and attachment wire layouts in both directions", () => {
+    const offer = encodeVideoChannelOffer(token);
+    expect([...new Uint8Array(offer)]).toEqual([1, 0x17, 0, 0, ...token]);
+    expect(decodeServerMessage(offer)).toEqual({ type: "video_channel_offer", token });
+    const attach = encodeAttachVideoChannel(token);
+    expect([...new Uint8Array(attach)]).toEqual([1, 0x18, 0, 0, ...token]);
+    expect(decodeAttachVideoChannel(attach)).toEqual(token);
+    expect(() => decodeServerMessage(attach)).toThrow();
+    expect(() => decodeAttachVideoChannel(offer)).toThrow();
+  });
+
+  it("rejects malformed headers and short or oversized tokens", () => {
+    for (const [encode, decode] of [
+      [encodeVideoChannelOffer, decodeServerMessage],
+      [encodeAttachVideoChannel, decodeAttachVideoChannel],
+    ] as const) {
+      const packet = encode(token);
+      for (const index of [0, 2, 3]) {
+        const invalid = new Uint8Array(packet.slice(0));
+        invalid[index] ^= 1;
+        expect(() => decode(invalid.buffer)).toThrow();
+      }
+      for (const size of [0, 15, 17]) {
+        expect(() => encode(new Uint8Array(size))).toThrow();
+        const bytes = new Uint8Array(4 + size);
+        bytes.set(new Uint8Array(packet, 0, 4));
+        expect(() => decode(bytes.buffer)).toThrow();
+      }
+    }
+  });
+});
 
 describe("cursor protocol", () => {
   const shape = {

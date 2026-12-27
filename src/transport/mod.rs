@@ -78,6 +78,7 @@ struct QueuedVideoFrame {
     generation: u64,
     seq: u32,
     encoded_at: Instant,
+    stream_info: Option<Bytes>,
     bytes: Bytes,
 }
 
@@ -522,12 +523,24 @@ fn preempted_close_frame() -> CloseFrame {
     }
 }
 
+pub(crate) struct SessionSockets {
+    pub control: WebSocket,
+    pub video: Option<oneshot::Receiver<WebSocket>>,
+}
+
+/// Stop new handoffs and include a socket already delivered during cancellation.
+fn take_pending_video(receiver: &mut Option<oneshot::Receiver<WebSocket>>) -> Option<WebSocket> {
+    let mut receiver = receiver.take()?;
+    receiver.close();
+    receiver.try_recv().ok()
+}
+
 /// Run blocking capture or encoder startup without delaying a preemption close.
 pub(crate) async fn start_session_resource<T: Send + 'static>(
-    socket: WebSocket,
+    sockets: SessionSockets,
     input: &Arc<SessionInput>,
     create: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Option<(WebSocket, T)> {
+) -> Option<(SessionSockets, T)> {
     let owner = Arc::clone(input);
     let startup = async move {
         tokio::task::spawn_blocking(move || {
@@ -545,15 +558,15 @@ pub(crate) async fn start_session_resource<T: Send + 'static>(
         result = startup => result,
     };
     let error = match result {
-        Some(Ok(resource)) if !input.is_cancelled() => return Some((socket, resource)),
+        Some(Ok(resource)) if !input.is_cancelled() => return Some((sockets, resource)),
         Some(Err(reason)) => Some(reason),
         _ => None,
     };
-    close_startup(socket, input, error).await;
+    close_startup(sockets, input, error).await;
     None
 }
 
-async fn close_startup(mut socket: WebSocket, input: &SessionInput, error: Option<String>) {
+async fn close_startup(mut sockets: SessionSockets, input: &SessionInput, error: Option<String>) {
     let frame = match error {
         Some(reason) if !input.is_cancelled() => {
             warn!(session_id = input.id, %reason, "streaming session startup failed");
@@ -569,20 +582,33 @@ async fn close_startup(mut socket: WebSocket, input: &SessionInput, error: Optio
         }
         _ => preempted_close_frame(),
     };
-    let _ = tokio::time::timeout(
-        WRITER_SHUTDOWN_TIMEOUT,
-        socket.send(Message::Close(Some(frame))),
-    )
+    let video = take_pending_video(&mut sockets.video);
+    close_sockets(sockets.control, video, frame).await;
+}
+
+/// Flush both close frames concurrently, even if one TCP connection is backpressured.
+async fn close_sockets<S: Sink<Message> + Unpin>(
+    mut control: S,
+    video: Option<S>,
+    frame: CloseFrame,
+) {
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        let _ = tokio::join!(control.send(Message::Close(Some(frame.clone()))), async {
+            if let Some(mut video) = video {
+                let _ = video.send(Message::Close(Some(frame))).await;
+            }
+        });
+    })
     .await;
 }
 
-/// Runs a complete live streaming session over an upgraded Axum WebSocket.
+/// Runs one streaming session with either a shared socket or a dedicated video socket.
 ///
 /// Owns capture, encoding, adaptive bitrate control, drop-until-IDR backpressure, decode-ACK
 /// tracking, heartbeats, clipboard sync, input injection, and input release on exit
 /// or preemption.
 pub(crate) async fn run_wss_session(
-    socket: WebSocket,
+    sockets: SessionSockets,
     capture: Box<dyn CaptureSource>,
     input: Arc<SessionInput>,
     clipboard: Arc<dyn ClipboardProvider>,
@@ -591,7 +617,7 @@ pub(crate) async fn run_wss_session(
     params: SessionParams,
 ) {
     if input.is_cancelled() {
-        return close_startup(socket, &input, None).await;
+        return close_startup(sockets, &input, None).await;
     }
     let geometry = capture.geometry();
 
@@ -605,7 +631,7 @@ pub(crate) async fn run_wss_session(
         allow_software_fallback: params.allow_software_fallback,
     };
 
-    let Some((socket, encoder)) = start_session_resource(socket, &input, move || {
+    let Some((sockets, encoder)) = start_session_resource(sockets, &input, move || {
         create_platform_encoder_with_fallback(encoder_config).map_err(|err| err.to_string())
     })
     .await
@@ -613,20 +639,12 @@ pub(crate) async fn run_wss_session(
         return;
     };
     if !input.start(geometry.display_id) {
-        return close_startup(socket, &input, None).await;
+        return close_startup(sockets, &input, None).await;
     }
     let session_guard = SessionGuard {
         input: Arc::clone(&input),
     };
 
-    let initial_info = build_stream_info(
-        encoder.codec(),
-        geometry,
-        params.fps,
-        params.bitrate_kbps,
-        params.max_bitrate_kbps,
-        encoder.codec_string(),
-    );
     let initial_displays = build_display_list(capture.as_ref(), geometry.display_id);
 
     let (video_tx, video_rx) = mpsc::channel::<QueuedVideoFrame>(VIDEO_QUEUE_CAPACITY);
@@ -650,22 +668,22 @@ pub(crate) async fn run_wss_session(
         WireMessage::DisplayList(initial_displays),
         "display_list",
     );
-    send_control(
-        &control_tx,
-        WireMessage::StreamInfo(initial_info),
-        "stream_info",
-    );
 
+    let (ready_tx, ready_rx) = oneshot::channel();
     let (pipeline_failed_tx, mut pipeline_failed_rx) = oneshot::channel();
     let pipeline_ack_tracker = Arc::clone(&ack_tracker);
     let pipeline_control_tx = control_tx.clone();
     let pipeline_input = Arc::clone(&input);
     if input.is_cancelled() {
-        return close_startup(socket, &input, None).await;
+        return close_startup(sockets, &input, None).await;
     }
     let pipeline_handle = std::thread::Builder::new()
         .name("mirror-pipeline".to_owned())
         .spawn(move || {
+            // Control commands accumulate until the video writer can deliver the first IDR.
+            if ready_rx.blocking_recv().is_err() {
+                return;
+            }
             run_capture_encode_loop(
                 capture,
                 encoder,
@@ -684,38 +702,51 @@ pub(crate) async fn run_wss_session(
         })
         .expect("failed to spawn capture/encode thread");
 
-    if input.is_cancelled() {
-        return close_startup(socket, &input, None).await;
-    }
     let (mut clipboard_sync, clipboard_control) =
         ClipboardSyncState::new(clipboard, clipboard_images);
     let mut clipboard_poll_task = Some(clipboard_sync.spawn_poll_host_change());
     let cursor_task = tokio::spawn(cursor::sync(cursor, cursor_rx, control_tx.clone()));
     let mut initial_poll = true;
-    let (ws_sink, mut ws_stream) = socket.split();
+    let (mut control_sink, mut ws_stream) = sockets.control.split();
     let (writer_cancel_tx, writer_cancel_rx) = oneshot::channel();
-
     let writer_input = Arc::clone(&input);
     let mut writer_handle = tokio::spawn(async move {
-        let mut sink = ws_sink;
-        // Cancellation also interrupts a send waiting for socket capacity.
-        let frame = tokio::select! {
-            biased;
-            shutdown = writer_cancel_rx => shutdown.unwrap_or(None),
-            _ = writer_input.cancelled() => Some(preempted_close_frame()),
-            result = run_ws_writer(
-                &mut sink,
-                control_rx,
-                clipboard_control,
-                video_rx,
-                ws_pong_rx,
-                writer_generation,
-                writer_queue_us,
-            ) => return result,
+        let control = ControlQueue {
+            messages: control_rx,
+            clipboard: clipboard_control,
+            pongs: ws_pong_rx,
         };
-        let _ = tokio::time::timeout(Duration::from_millis(500), sink.send(Message::Close(frame)))
-            .await;
-        ("cancelled", None)
+        let video = VideoQueue {
+            frames: video_rx,
+            generation: writer_generation,
+            queue_us: writer_queue_us,
+        };
+        let mut pending = sockets.video;
+        let mut video_sink = None;
+        let write = async {
+            if let Some(receiver) = pending.as_mut() {
+                let profile = video.generation.clone();
+                tokio::select! {
+                    result = run_control_writer(&mut control_sink, control, profile) => result,
+                    result = run_video_channel(receiver, &mut video_sink, ready_tx, video) => result,
+                }
+            } else {
+                let _ = ready_tx.send(());
+                run_ws_writer(&mut control_sink, Some(control), video).await
+            }
+        };
+        // A blocked video send must neither delay controls nor prevent a takeover close.
+        let (frame, result) = tokio::select! {
+            biased;
+            shutdown = writer_cancel_rx => (shutdown.unwrap_or_else(|_| channel_closed_frame()), ("cancelled", None)),
+            _ = writer_input.cancelled() => (preempted_close_frame(), ("preempted", None)),
+            result = write => (channel_closed_frame(), result),
+        };
+        if video_sink.is_none() {
+            video_sink = take_pending_video(&mut pending).map(|socket| socket.split().0);
+        }
+        close_sockets(control_sink, video_sink, frame).await;
+        result
     });
 
     let mut heartbeat = HeartbeatTracker::new(HEARTBEAT_TIMEOUT);
@@ -738,121 +769,129 @@ pub(crate) async fn run_wss_session(
     );
 
     let mut exit_detail: Option<String> = None;
-    let mut close_frame = None;
-    let reader_exit_reason = loop {
-        tokio::select! {
-            biased;
+    let mut close_frame = channel_closed_frame();
+    let read_control = async {
+        loop {
+            tokio::select! {
+                biased;
 
-            _ = input.cancelled() => {
-                close_frame = Some(preempted_close_frame());
-                break "preempted";
-            }
-
-            result = &mut writer_handle => {
-                let (reason, detail) =
-                    result.unwrap_or_else(|err| ("task_failed", Some(err.to_string())));
-                info!(
-                    writer_exit = reason,
-                    error = detail.as_deref().unwrap_or(""),
-                    "WSS reader exiting because writer task stopped"
-                );
-                exit_detail = detail;
-                break "writer_stopped";
-            }
-
-            failure = &mut pipeline_failed_rx => {
-                let reason =
-                    failure.unwrap_or_else(|_| "Capture pipeline stopped unexpectedly".to_owned());
-                let close_reason = crate::protocol::truncate_utf8_at_char_boundary(
-                    &reason,
-                    MAX_WS_CLOSE_REASON_BYTES,
-                )
-                .to_owned();
-                warn!(reason = %close_reason, "WSS reader exiting because capture/encode pipeline failed");
-                exit_detail = Some(close_reason.clone());
-                close_frame = Some(CloseFrame {
-                    code: close_code::ERROR,
-                    reason: close_reason.into(),
-                });
-                break "pipeline_failed";
-            }
-
-            _ = ping_interval.tick() => {
-                let now = Instant::now();
-                if heartbeat.is_expired(now) {
-                    warn!("client heartbeat timeout exceeded; closing session");
-                    break "heartbeat_timeout";
-                }
-                let ping = WireMessage::HeartbeatPing { timestamp_ms: unix_now_ms() };
-                send_control(&control_tx, ping, "heartbeat_ping");
-            }
-
-            _ = clipboard_interval.tick() => {
-                if clipboard_poll_task.is_none() {
-                    clipboard_poll_task = Some(clipboard_sync.spawn_poll_host_change());
-                }
-            }
-
-            poll_res = async {
-                clipboard_poll_task
-                    .as_mut()
-                    .expect("clipboard poll task guarded")
-                    .await
-            }, if clipboard_poll_task.is_some() => {
-                clipboard_poll_task = None;
-                let initial = std::mem::take(&mut initial_poll);
-                match poll_res {
-                    Ok(Some(outcome)) => {
-                        input.with_active(|_| clipboard_sync.apply_poll_outcome(outcome, initial));
+                _ = ping_interval.tick() => {
+                    let now = Instant::now();
+                    if heartbeat.is_expired(now) {
+                        warn!("client heartbeat timeout exceeded; closing session");
+                        break "heartbeat_timeout";
                     }
-                    Ok(None) => {}
-                    Err(err) => {
-                        warn!(error = %err, "blocking clipboard poll task failed");
+                    let ping = WireMessage::HeartbeatPing { timestamp_ms: unix_now_ms() };
+                    send_control(&control_tx, ping, "heartbeat_ping");
+                }
+
+                _ = clipboard_interval.tick() => {
+                    if clipboard_poll_task.is_none() {
+                        clipboard_poll_task = Some(clipboard_sync.spawn_poll_host_change());
                     }
                 }
-            }
 
-            incoming = ws_stream.next() => {
-                match incoming {
-                    Some(Ok(Message::Binary(payload))) => {
-                        heartbeat.record_activity(Instant::now());
-                        handle_client_binary(
-                            payload,
-                            &input,
-                            &mut clipboard_sync,
-                            &cmd_tx,
-                            &control_tx,
-                            &ack_tracker,
-                        ).await;
-                    }
-                    Some(Ok(Message::Pong(_))) => {
-                        heartbeat.record_activity(Instant::now());
-                    }
-                    Some(Ok(Message::Ping(data))) => {
-                        heartbeat.record_activity(Instant::now());
-                        if let Err(err) = ws_pong_tx.try_send(data) {
-                            warn!(error = %err, "failed to enqueue WebSocket pong");
+                poll_res = async {
+                    clipboard_poll_task
+                        .as_mut()
+                        .expect("clipboard poll task guarded")
+                        .await
+                }, if clipboard_poll_task.is_some() => {
+                    clipboard_poll_task = None;
+                    let initial = std::mem::take(&mut initial_poll);
+                    match poll_res {
+                        Ok(Some(outcome)) => {
+                            input.with_active(|_| clipboard_sync.apply_poll_outcome(outcome, initial));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            warn!(error = %err, "blocking clipboard poll task failed");
                         }
                     }
-                    Some(Ok(Message::Close(frame))) => {
-                        info!(?frame, "WSS client sent close frame");
-                        break "client_close";
-                    }
-                    None => {
-                        info!("WSS client stream ended");
-                        break "stream_eof";
-                    }
-                    Some(Ok(Message::Text(_))) => {
-                        heartbeat.record_activity(Instant::now());
-                    }
-                    Some(Err(err)) => {
-                        warn!(error = %err, "WSS read error");
-                        exit_detail = Some(err.to_string());
-                        break "read_error";
+                }
+
+                incoming = ws_stream.next() => {
+                    match incoming {
+                        Some(Ok(Message::Binary(payload))) => {
+                            heartbeat.record_activity(Instant::now());
+                            handle_client_binary(
+                                payload,
+                                &input,
+                                &mut clipboard_sync,
+                                &cmd_tx,
+                                &control_tx,
+                                &ack_tracker,
+                            ).await;
+                        }
+                        Some(Ok(Message::Pong(_))) => {
+                            heartbeat.record_activity(Instant::now());
+                        }
+                        Some(Ok(Message::Ping(data))) => {
+                            heartbeat.record_activity(Instant::now());
+                            if let Err(err) = ws_pong_tx.try_send(data) {
+                                warn!(error = %err, "failed to enqueue WebSocket pong");
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) => {
+                            info!("WSS client sent close frame");
+                            break "client_close";
+                        }
+                        None => {
+                            info!("WSS client stream ended");
+                            break "stream_eof";
+                        }
+                        Some(Ok(Message::Text(_))) => {
+                            heartbeat.record_activity(Instant::now());
+                        }
+                        Some(Err(err)) => {
+                            warn!(error = %err, "WSS read error");
+                            exit_detail = Some(err.to_string());
+                            break "read_error";
+                        }
                     }
                 }
             }
         }
+    };
+
+    // A stalled clipboard operation must not mask the loss of the video channel.
+    let reader_exit_reason = tokio::select! {
+        biased;
+        _ = input.cancelled() => {
+            close_frame = preempted_close_frame();
+            "preempted"
+        }
+
+        result = &mut writer_handle => {
+            let (reason, detail) =
+                result.unwrap_or_else(|err| ("task_failed", Some(err.to_string())));
+            info!(
+                writer_exit = reason,
+                error = detail.as_deref().unwrap_or(""),
+                "WSS reader exiting because writer task stopped"
+            );
+            exit_detail = detail;
+            "writer_stopped"
+        }
+
+        failure = &mut pipeline_failed_rx => {
+            let reason =
+                failure.unwrap_or_else(|_| "Capture pipeline stopped unexpectedly".to_owned());
+            let close_reason = crate::protocol::truncate_utf8_at_char_boundary(
+                &reason,
+                MAX_WS_CLOSE_REASON_BYTES,
+            )
+            .to_owned();
+            warn!(reason = %close_reason, "WSS reader exiting because capture/encode pipeline failed");
+            exit_detail = Some(close_reason.clone());
+            close_frame = CloseFrame {
+                code: close_code::ERROR,
+                reason: close_reason.into(),
+            };
+            "pipeline_failed"
+        }
+
+        reason = read_control => reason,
     };
 
     debug!(reason = reader_exit_reason, "WSS reader task exiting");
@@ -860,7 +899,7 @@ pub(crate) async fn run_wss_session(
     cursor_task.abort();
     let _ = writer_cancel_tx.send(close_frame);
     drop(session_guard);
-    // A completed writer may already have been joined in the reader loop.
+    // A completed writer may already have been joined by the session supervisor.
     if !writer_handle.is_finished()
         && tokio::time::timeout(WRITER_SHUTDOWN_TIMEOUT, &mut writer_handle)
             .await
@@ -891,15 +930,110 @@ pub(crate) async fn run_wss_session(
     }
 }
 
-async fn run_ws_writer(
-    ws_sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    mut control_rx: mpsc::Receiver<WireMessage>,
-    mut clipboard: ClipboardControl,
-    mut video_rx: mpsc::Receiver<QueuedVideoFrame>,
-    mut ws_pong_rx: mpsc::Receiver<Bytes>,
-    mut generation: watch::Receiver<StreamGeneration>,
+type WsSink = futures_util::stream::SplitSink<WebSocket, Message>;
+type WriterExit = (&'static str, Option<String>);
+
+fn channel_closed_frame() -> CloseFrame {
+    CloseFrame {
+        code: close_code::ERROR,
+        reason: "Streaming channel closed".into(),
+    }
+}
+
+struct VideoQueue {
+    frames: mpsc::Receiver<QueuedVideoFrame>,
+    generation: watch::Receiver<StreamGeneration>,
     queue_us: Arc<AtomicU32>,
-) -> (&'static str, Option<String>) {
+}
+
+struct ControlQueue {
+    messages: mpsc::Receiver<WireMessage>,
+    clipboard: ClipboardControl,
+    pongs: mpsc::Receiver<Bytes>,
+}
+
+enum ControlEvent {
+    Message(Message, &'static str),
+    Clipboard,
+}
+
+impl ControlQueue {
+    async fn next(&mut self) -> ControlEvent {
+        tokio::select! {
+            biased;
+            Some(data) = self.pongs.recv() => ControlEvent::Message(Message::Pong(data), "ws_pong"),
+            Some(msg) = self.messages.recv() => ControlEvent::Message(Message::Binary(msg.encode()), "control"),
+            Ok(()) = self.clipboard.changed() => ControlEvent::Clipboard,
+        }
+    }
+
+    async fn send(
+        &mut self,
+        event: ControlEvent,
+        sink: &mut WsSink,
+        threshold: Duration,
+        log: &mut ThrottledCounter,
+    ) -> Result<(), String> {
+        match event {
+            ControlEvent::Message(msg, kind) => {
+                send_ws_frame(sink, msg, kind, threshold, log).await
+            }
+            ControlEvent::Clipboard => self
+                .clipboard
+                .send_pending(sink)
+                .await
+                .map_err(|err| err.to_string()),
+        }
+    }
+}
+
+async fn run_control_writer(
+    sink: &mut WsSink,
+    mut control: ControlQueue,
+    generation: watch::Receiver<StreamGeneration>,
+) -> WriterExit {
+    let mut log = ThrottledCounter::new(LOG_THROTTLE_INTERVAL);
+    loop {
+        let event = control.next().await;
+        let threshold = slow_send_threshold(generation.borrow().profile);
+        if let Err(err) = control.send(event, sink, threshold, &mut log).await {
+            return ("send_error", Some(err));
+        }
+    }
+}
+
+async fn run_video_channel(
+    receiver: &mut oneshot::Receiver<WebSocket>,
+    sink: &mut Option<WsSink>,
+    ready: oneshot::Sender<()>,
+    video: VideoQueue,
+) -> WriterExit {
+    let Ok(Ok(socket)) = tokio::time::timeout(HEARTBEAT_TIMEOUT, receiver).await else {
+        return ("video_attachment_timeout", None);
+    };
+    let (sender, mut incoming) = socket.split();
+    let sink = sink.insert(sender);
+    let _ = ready.send(());
+    tokio::select! {
+        result = run_ws_writer(sink, None, video) => result,
+        _ = async {
+            // Axum handles WebSocket ping/pong. Application messages belong on control.
+            while matches!(incoming.next().await, Some(Ok(Message::Ping(_) | Message::Pong(_)))) {}
+        } => ("video_disconnected", None),
+    }
+}
+
+/// The same budget, generation checks and ordered video writes apply to both transports.
+async fn run_ws_writer(
+    ws_sink: &mut WsSink,
+    mut control: Option<ControlQueue>,
+    video: VideoQueue,
+) -> WriterExit {
+    let VideoQueue {
+        frames: mut video_rx,
+        mut generation,
+        queue_us,
+    } = video;
     let mut slow_send_log = ThrottledCounter::new(LOG_THROTTLE_INTERVAL);
     let mut stale_drop_log = ThrottledCounter::new(LOG_THROTTLE_INTERVAL);
     let mut active = *generation.borrow_and_update();
@@ -919,23 +1053,13 @@ async fn run_ws_writer(
                 continue;
             }
 
-            Some(pong_data) = ws_pong_rx.recv() => {
-                if let Err(err) = send_ws_frame(ws_sink, Message::Pong(pong_data), "ws_pong", threshold, &mut slow_send_log).await {
+            Some((queue, event)) = async {
+                let queue = control.as_mut()?;
+                let event = queue.next().await;
+                Some((queue, event))
+            } => {
+                if let Err(err) = queue.send(event, ws_sink, threshold, &mut slow_send_log).await {
                     break ("send_error", Some(err));
-                }
-                continue;
-            }
-
-            Some(ctrl_msg) = control_rx.recv() => {
-                if let Err(err) = send_ws_frame(ws_sink, Message::Binary(ctrl_msg.encode()), "control", threshold, &mut slow_send_log).await {
-                    break ("send_error", Some(err));
-                }
-                continue;
-            }
-
-            Ok(()) = clipboard.changed() => {
-                if let Err(err) = clipboard.send_pending(ws_sink).await {
-                    break ("send_error", Some(err.to_string()));
                 }
                 continue;
             }
@@ -968,7 +1092,7 @@ async fn run_ws_writer(
             continue;
         }
         let now = Instant::now();
-        let size = queued.bytes.len();
+        let size = queued.bytes.len() + queued.stream_info.as_ref().map_or(0, Bytes::len);
         let Some(ready_at) = budget.ready_at(size, now) else {
             warn!(
                 size,
@@ -987,6 +1111,18 @@ async fn run_ws_writer(
             duration_us(now.saturating_duration_since(queued.encoded_at)),
             Ordering::Relaxed,
         );
+        if let Some(info) = queued.stream_info
+            && let Err(err) = send_ws_frame(
+                ws_sink,
+                Message::Binary(info),
+                "stream_info",
+                slow_send_threshold(active.profile),
+                &mut slow_send_log,
+            )
+            .await
+        {
+            break ("send_error", Some(err));
+        }
         if let Err(err) = send_ws_frame(
             ws_sink,
             Message::Binary(queued.bytes),
@@ -1009,7 +1145,7 @@ async fn run_ws_writer(
 }
 
 async fn send_ws_frame(
-    ws_sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    ws_sink: &mut WsSink,
     msg: Message,
     kind: &'static str,
     threshold: Duration,
@@ -1106,6 +1242,8 @@ async fn handle_client_binary(
         }
         WireMessage::HeartbeatPong { .. } => {}
         WireMessage::VideoFrame(_)
+        | WireMessage::VideoChannelOffer { .. }
+        | WireMessage::AttachVideoChannel { .. }
         | WireMessage::CursorShape { .. }
         | WireMessage::CursorState { .. }
         | WireMessage::PipelineMetrics(_)
@@ -1221,10 +1359,11 @@ fn run_capture_encode_loop(
     let mut abr = AdaptiveBitrateController::new(params.bitrate_kbps, params.max_bitrate_kbps);
     let mut idr_limiter = IdrRecoveryLimiter::default();
     let mut idr_pending = false;
-    let mut force_idr = false;
+    let mut force_idr = true;
     let mut next_seq: u32 = 1;
     let mut active_generation = stream_generation.borrow().id;
     let mut announced_codec = encoder.codec_string();
+    let mut announce_stream = true;
     let mut settings = VideoSettings {
         profile: params.profile,
         cursor_mode: CursorMode::Embedded,
@@ -1381,18 +1520,7 @@ fn run_capture_encode_loop(
             force_idr = true;
             next_metrics_at = Instant::now();
             info!(?settings, avg, peak, "updated stream settings");
-            send_control(
-                &control_tx,
-                WireMessage::StreamInfo(build_stream_info(
-                    settings.codec,
-                    geometry,
-                    settings.fps,
-                    avg,
-                    peak,
-                    announced_codec.clone(),
-                )),
-                "stream_info",
-            );
+            announce_stream = true;
         }
 
         let now = Instant::now();
@@ -1481,20 +1609,8 @@ fn run_capture_encode_loop(
         encode_us = duration_us(encoded_at.duration_since(encode_started));
         let current_codec = encoder.codec_string();
         if current_codec != announced_codec {
-            announced_codec = current_codec.clone();
-            let (cur_avg, cur_max) = encoder.bitrates();
-            send_control(
-                &control_tx,
-                WireMessage::StreamInfo(build_stream_info(
-                    encoder.codec(),
-                    geometry,
-                    settings.fps,
-                    cur_avg,
-                    cur_max,
-                    current_codec,
-                )),
-                "stream_info",
-            );
+            announced_codec = current_codec;
+            announce_stream = true;
         }
 
         let now = Instant::now();
@@ -1524,13 +1640,29 @@ fn run_capture_encode_loop(
                     let seq = next_seq;
                     next_seq = next_seq.wrapping_add(1).max(1);
                     let encoded_bytes = frame.data.len();
+                    // Keep configuration with the first frame it describes, including across
+                    // queue pressure, codec parameter changes and generation invalidation.
+                    let stream_info = announce_stream.then(|| {
+                        let (avg, peak) = encoder.bitrates();
+                        WireMessage::StreamInfo(build_stream_info(
+                            encoder.codec(),
+                            geometry,
+                            settings.fps,
+                            avg,
+                            peak,
+                            announced_codec.clone(),
+                        ))
+                        .encode()
+                    });
                     match video_tx.try_send(QueuedVideoFrame {
+                        stream_info,
                         generation: active_generation,
                         seq,
                         encoded_at,
                         bytes: VideoFramePacket::encode_frame(seq, frame),
                     }) {
                         Ok(()) => {
+                            announce_stream = false;
                             if let Ok(mut guard) = ack_tracker.lock() {
                                 guard.record_sent(seq, now, encoded_bytes);
                             }
@@ -1540,29 +1672,15 @@ fn run_capture_encode_loop(
                                 && encoder.update_bitrate(next_avg, next_max).is_ok()
                             {
                                 info!(next_avg, next_max, "ABR recovered bitrate upward");
-                                send_control(
-                                    &control_tx,
-                                    WireMessage::StreamInfo(build_stream_info(
-                                        encoder.codec(),
-                                        geometry,
-                                        settings.fps,
-                                        next_avg,
-                                        next_max,
-                                        encoder.codec_string(),
-                                    )),
-                                    "stream_info",
-                                );
+                                announce_stream = true;
                             }
                         }
                         Err(mpsc::error::TrySendError::Full(_)) => {
                             congestion.mark_dropped_frame();
-                            apply_congestion_backoff(
+                            announce_stream |= apply_congestion_backoff(
                                 now,
                                 &mut abr,
                                 encoder.as_mut(),
-                                geometry,
-                                settings.fps,
-                                &control_tx,
                                 true,
                                 diag,
                             );
@@ -1575,13 +1693,10 @@ fn run_capture_encode_loop(
                 FrameDecision::DropAndRequestIdr => {
                     debug!("delivery congestion detected, draining queue before recovery IDR");
                     if queue_full || has_ack {
-                        apply_congestion_backoff(
+                        announce_stream |= apply_congestion_backoff(
                             now,
                             &mut abr,
                             encoder.as_mut(),
-                            geometry,
-                            settings.fps,
-                            &control_tx,
                             queue_full,
                             diag,
                         );
@@ -1595,17 +1710,13 @@ fn run_capture_encode_loop(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_congestion_backoff(
     now: Instant,
     abr: &mut AdaptiveBitrateController,
     encoder: &mut dyn VideoEncoder,
-    geometry: DisplayGeometry,
-    fps: u32,
-    control_tx: &mpsc::Sender<WireMessage>,
     queue_full: bool,
     diag: ((u32, u32, u64, u64), usize, Duration),
-) {
+) -> bool {
     if let Some((next_avg, next_max)) = abr.on_congestion(now)
         && encoder.update_bitrate(next_avg, next_max).is_ok()
     {
@@ -1622,19 +1733,9 @@ fn apply_congestion_backoff(
             queueing_ms,
             "ABR reduced bitrate under congestion"
         );
-        send_control(
-            control_tx,
-            WireMessage::StreamInfo(build_stream_info(
-                encoder.codec(),
-                geometry,
-                fps,
-                next_avg,
-                next_max,
-                encoder.codec_string(),
-            )),
-            "stream_info",
-        );
+        return true;
     }
+    false
 }
 
 fn unix_now_ms() -> u64 {
@@ -2074,6 +2175,7 @@ mod tests {
             generation: 2,
             seq: pkt.seq,
             encoded_at: Instant::now(),
+            stream_info: None,
             bytes: pkt.encode(),
         };
         assert!(!frame.is_stale(1));

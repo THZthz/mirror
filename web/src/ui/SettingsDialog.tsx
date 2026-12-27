@@ -502,7 +502,7 @@ export function SettingsDialog({
                     </dd>
                   </div>
                   <div className="bg-[#131314] px-3 py-2">
-                    <dt className="text-[10px] text-[#8E918F]">Connection · Target FPS</dt>
+                    <dt className="text-[10px] text-[#8E918F]">Connection · Target FPS · Transport</dt>
                     <dd className="mt-1 font-mono text-xs">{pipeline.connection}</dd>
                   </div>
                   <div className="bg-[#131314] px-3 py-2">
