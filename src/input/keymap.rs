@@ -59,10 +59,13 @@ pub fn browser_code_to_macos_keycode(code: &str) -> Option<u16> {
         "Backquote" => 0x32,
         "Backspace" => 0x33,
         "Escape" => 0x35,
+        "IntlYen" => 0x5D,
+        "IntlRo" => 0x5E,
+        "ContextMenu" => 0x6E,
 
         // Modifiers
-        "MetaRight" => 0x36,
-        "MetaLeft" => 0x37,
+        "MetaRight" | "OSRight" => 0x36,
+        "MetaLeft" | "OSLeft" => 0x37,
         "ShiftLeft" => 0x38,
         "CapsLock" => 0x39,
         "AltLeft" => 0x3A,
@@ -124,6 +127,7 @@ pub fn browser_code_to_macos_keycode(code: &str) -> Option<u16> {
         "Numpad7" => 0x59,
         "Numpad8" => 0x5B,
         "Numpad9" => 0x5C,
+        "NumpadComma" => 0x5F,
 
         _ => return None,
     };
@@ -152,8 +156,8 @@ impl ModifierKey {
             "ControlRight" => Some(Self::ControlRight),
             "AltLeft" => Some(Self::AltLeft),
             "AltRight" => Some(Self::AltRight),
-            "MetaLeft" => Some(Self::MetaLeft),
-            "MetaRight" => Some(Self::MetaRight),
+            "MetaLeft" | "OSLeft" => Some(Self::MetaLeft),
+            "MetaRight" | "OSRight" => Some(Self::MetaRight),
             _ => None,
         }
     }
@@ -215,9 +219,8 @@ impl ModifierState {
         self.meta_left || self.meta_right
     }
 
-    /// Returns all currently pressed non-latching modifier keys and clears them.
-    pub fn release_all(&mut self) -> Vec<ModifierKey> {
-        let mut released = Vec::new();
+    /// Clears one held key so its keyup can carry the remaining modifier state.
+    pub fn release_next(&mut self) -> Option<ModifierKey> {
         let pairs = [
             (&mut self.shift_left, ModifierKey::ShiftLeft),
             (&mut self.shift_right, ModifierKey::ShiftRight),
@@ -231,10 +234,15 @@ impl ModifierState {
         for (slot, key) in pairs {
             if *slot {
                 *slot = false;
-                released.push(key);
+                return Some(key);
             }
         }
-        released
+        None
+    }
+
+    /// Returns all currently pressed non-latching modifier keys and clears them.
+    pub fn release_all(&mut self) -> Vec<ModifierKey> {
+        std::iter::from_fn(|| self.release_next()).collect()
     }
 }
 
@@ -250,6 +258,27 @@ mod tests {
         assert_eq!(browser_code_to_macos_keycode("MetaLeft"), Some(0x37));
         assert_eq!(browser_code_to_macos_keycode("ArrowUp"), Some(0x7E));
         assert_eq!(browser_code_to_macos_keycode("UnknownKey"), None);
+    }
+
+    #[test]
+    fn maps_context_menu_jis_keys_and_command_aliases() {
+        for (code, keycode) in [
+            ("ContextMenu", 0x6E),
+            ("IntlYen", 0x5D),
+            ("IntlRo", 0x5E),
+            ("NumpadComma", 0x5F),
+        ] {
+            assert_eq!(browser_code_to_macos_keycode(code), Some(keycode));
+            assert_eq!(ModifierKey::from_browser_code(code), None);
+        }
+        for (code, key, keycode) in [
+            ("OSLeft", ModifierKey::MetaLeft, 0x37),
+            ("OSRight", ModifierKey::MetaRight, 0x36),
+        ] {
+            assert_eq!(browser_code_to_macos_keycode(code), Some(keycode));
+            assert_eq!(ModifierKey::from_browser_code(code), Some(key));
+            assert_eq!(key.macos_keycode(), keycode);
+        }
     }
 
     #[test]

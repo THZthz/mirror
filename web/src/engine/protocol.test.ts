@@ -26,7 +26,7 @@ import {
   VIDEO_FRAME_HEADER_LEN,
 } from "./protocol";
 import { normalizeClientPoint } from "./input";
-import { detectDefaultModifierMode, remapKeyboardCode, resolveModifierMode } from "./keymap";
+import { detectDefaultModifierMode, isRemoteCommandCode, remapKeyboardCode, resolveModifierMode } from "./keymap";
 import { getReconnectSyncPreferences, useMirrorStore } from "../store/useMirrorStore";
 
 describe("mirror engine protocol", () => {
@@ -216,6 +216,15 @@ describe("mirror engine protocol", () => {
 
     expect(remapKeyboardCode("ControlLeft", "passthrough")).toBe("ControlLeft");
     expect(remapKeyboardCode("KeyC", "win_ctrl_to_cmd")).toBe("KeyC");
+  });
+
+  it.each(["Left", "Right"])("normalizes OS%s before remapping and Command detection", (side) => {
+    const alias = `OS${side}`;
+    expect(isRemoteCommandCode(alias)).toBe(true);
+    expect(remapKeyboardCode(alias, "passthrough")).toBe(`Meta${side}`);
+    expect(isRemoteCommandCode(remapKeyboardCode(alias, "passthrough"))).toBe(true);
+    expect(remapKeyboardCode(alias, "win_ctrl_to_cmd")).toBe(`Control${side}`);
+    expect(remapKeyboardCode(alias, "win_alt_to_cmd")).toBe(`Alt${side}`);
   });
 
   it("clamps normalized pointer coordinates to [0, 1]", () => {

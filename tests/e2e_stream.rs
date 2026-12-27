@@ -11,13 +11,14 @@ use tokio_tungstenite::tungstenite::{
     Message as WsMessage, client::IntoClientRequest, protocol::frame::coding::CloseCode,
 };
 
-use mirror::clipboard::ClipboardProvider;
+use mirror::capture::{CaptureError, CaptureSource};
+use mirror::clipboard::{ClipboardProvider, InMemoryClipboard};
 use mirror::config::{ColorRange, Config, QualityPreset, ResolutionScale};
 use mirror::encode::{CodecPreference, VideoCodec};
-use mirror::input::InputEvent;
+use mirror::input::{InputEvent, InputInjector};
 use mirror::protocol::{ClientCapabilitiesPacket, DecodeAckPacket, WireMessage};
 use mirror::server::tls::LowLatencyTcpAcceptor;
-use mirror::server::{SyntheticSessionBackend, build_router_with_backend};
+use mirror::server::{SessionBackend, SyntheticSessionBackend, build_router_with_backend};
 
 fn test_config(addr: SocketAddr) -> Config {
     Config {
@@ -83,6 +84,217 @@ async fn connect_ws(
         .expect("WS connect");
     assert_eq!(resp.status().as_u16(), 101);
     ws
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stall {
+    InitialRead,
+    TextWrite,
+    ImageUpload,
+    CaptureStartup,
+}
+
+struct PausedClipboard {
+    inner: InMemoryClipboard,
+    at: Stall,
+    entered: tokio::sync::Notify,
+    resume: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+impl PausedClipboard {
+    fn pause_once(&self, at: Stall) -> bool {
+        if self.at != at {
+            return false;
+        }
+        let receiver = self.resume.lock().unwrap().take();
+        let Some(receiver) = receiver else {
+            return false;
+        };
+        self.entered.notify_one();
+        let _ = receiver.blocking_recv();
+        true
+    }
+}
+
+impl ClipboardProvider for PausedClipboard {
+    fn change_count(&self) -> i64 {
+        self.inner.change_count()
+    }
+    fn read_text(&self) -> Option<String> {
+        self.pause_once(Stall::InitialRead);
+        self.inner.read_text()
+    }
+    fn write_text_with_count(&self, text: &str) -> Option<i64> {
+        self.pause_once(Stall::TextWrite);
+        self.inner.write_text_with_count(text)
+    }
+    fn write_image_png(&self, png: &[u8]) -> bool {
+        self.pause_once(Stall::ImageUpload);
+        self.inner.write_image_png(png)
+    }
+}
+
+struct PausedBackend {
+    synthetic: SyntheticSessionBackend,
+    clipboard: Arc<PausedClipboard>,
+}
+
+impl SessionBackend for PausedBackend {
+    fn create_capture(&self, config: &Config) -> Result<Box<dyn CaptureSource>, CaptureError> {
+        if self.clipboard.pause_once(Stall::CaptureStartup) {
+            return Err(CaptureError::StreamFailed("capture unavailable".into()));
+        }
+        self.synthetic.create_capture(config)
+    }
+
+    fn input_injector(&self) -> Arc<dyn InputInjector> {
+        self.synthetic.input_injector()
+    }
+
+    fn clipboard(&self) -> Arc<dyn ClipboardProvider> {
+        self.clipboard.clone()
+    }
+
+    fn allow_software_encoder_fallback(&self) -> bool {
+        true
+    }
+}
+
+async fn assert_takeover_during(stall: Stall) {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    let clipboard = Arc::new(PausedClipboard {
+        inner: InMemoryClipboard::new(),
+        at: stall,
+        entered: tokio::sync::Notify::new(),
+        resume: std::sync::Mutex::new(Some(wait)),
+    });
+    let backend = Arc::new(PausedBackend {
+        synthetic: SyntheticSessionBackend::new(320, 180),
+        clipboard: clipboard.clone(),
+    });
+    let mut config = test_config(addr);
+    config.fps = 1;
+    let app = build_router_with_backend(config, backend.clone());
+    let server = tokio::spawn(axum::serve(listener, app.clone()).into_future());
+    let cookie = login_and_get_cookie(addr, "integration-secret-password").await;
+    let mut displaced = connect_ws(addr, &cookie).await;
+    if stall != Stall::CaptureStartup {
+        loop {
+            let message = displaced.next().await.unwrap().unwrap();
+            if let WsMessage::Binary(data) = message
+                && matches!(WireMessage::decode(data), Ok(WireMessage::VideoFrame(_)))
+            {
+                break;
+            }
+        }
+    }
+    let upload = if stall == Stall::ImageUpload {
+        Some(tokio::spawn(
+            app.clone().oneshot(
+                Request::post("/api/clipboard/image")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(sample_png_bytes(1)))
+                    .unwrap(),
+            ),
+        ))
+    } else {
+        if stall == Stall::TextWrite {
+            displaced
+                .send(WsMessage::Binary(
+                    WireMessage::ClipboardText("text".into()).encode(),
+                ))
+                .await
+                .unwrap();
+        }
+        None
+    };
+    clipboard.entered.notified().await;
+
+    // Both the registry and image metadata must remain available while the provider waits.
+    for (path, expected) in [
+        ("/api/input-status", StatusCode::OK),
+        ("/api/clipboard/image?id=1", StatusCode::NOT_FOUND),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    let mut replacement = connect_ws(addr, &cookie).await;
+    let close = timeout(Duration::from_secs(2), displaced.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let WsMessage::Close(Some(frame)) = close else {
+        panic!("displaced viewer received another frame during {stall:?}");
+    };
+    assert_eq!(frame.code, CloseCode::Normal);
+    assert!(frame.reason.contains("took over"));
+    loop {
+        let message = replacement.next().await.unwrap().unwrap();
+        if let WsMessage::Binary(data) = message
+            && matches!(WireMessage::decode(data), Ok(WireMessage::VideoFrame(_)))
+        {
+            break;
+        }
+    }
+    assert!(displaced.next().await.is_none());
+    let starts = if stall == Stall::CaptureStartup { 1 } else { 2 };
+    assert_eq!(backend.synthetic.input_sink.session_starts(), starts);
+    resume.send(()).unwrap();
+    if let Some(upload) = upload {
+        assert_eq!(
+            upload.await.unwrap().unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        let response = app
+            .oneshot(
+                Request::get("/api/clipboard/image?id=1")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    let _ = replacement.close(None).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn takeover_stops_frames_while_clipboard_io_is_stalled() {
+    for stall in [Stall::InitialRead, Stall::TextWrite, Stall::ImageUpload] {
+        timeout(Duration::from_secs(8), assert_takeover_during(stall))
+            .await
+            .unwrap_or_else(|_| panic!("takeover stalled during {stall:?}"));
+    }
+}
+
+#[tokio::test]
+async fn takeover_closes_normally_during_failing_capture_startup() {
+    timeout(
+        Duration::from_secs(8),
+        assert_takeover_during(Stall::CaptureStartup),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

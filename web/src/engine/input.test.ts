@@ -103,6 +103,30 @@ describe("InputCaptureController Cmd+V async paste ordering", () => {
     controller.detach();
   });
 
+  it("cancels a failed paste and still forwards queued modifier releases", async () => {
+    const events: ClientInputEvent[] = [];
+    const controller = new InputCaptureController({
+      canvas: makeTarget() as unknown as HTMLCanvasElement,
+      onEvent: (event) => events.push(event),
+      isPaused: () => false,
+      onBeforePaste: async () => false,
+    });
+    controller.attach();
+    const key = (code: string, repeat = false) => ({ code, key: code, repeat, preventDefault: vi.fn() });
+    winTarget.dispatch("keydown", key("OSRight"));
+    winTarget.dispatch("keydown", key("KeyV"));
+    winTarget.dispatch("keydown", key("KeyV", true));
+    winTarget.dispatch("keyup", key("OSRight"));
+    await Promise.resolve();
+    await Promise.resolve();
+    winTarget.dispatch("keyup", key("KeyV"));
+    expect(events).toEqual([
+      { type: "key", code: "MetaRight", pressed: true },
+      { type: "key", code: "MetaRight", pressed: false },
+    ]);
+    controller.detach();
+  });
+
   it("cancels deferred KeyV keydown if releaseAll runs before sync resolves", async () => {
     const events: ClientInputEvent[] = [];
     let resolvePaste!: () => void;

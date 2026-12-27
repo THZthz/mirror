@@ -1,24 +1,26 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::audio::{AudioEncoder, create_platform_opus_encoder};
 use crate::capture::{CaptureReconfigure, CaptureSource, DisplayGeometry};
-use crate::clipboard::{ClipboardContent, ClipboardImageStore, ClipboardProvider};
+use crate::clipboard::{
+    ClipboardContent, ClipboardImageStore, ClipboardProvider, PreparedImage, read_snapshot,
+};
 use crate::config::{QualityPreset, ResolutionScale};
 use crate::encode::{
     EncoderConfig, VideoCodec, VideoEncoder, create_platform_encoder_with_fallback,
 };
-use crate::input::{InputEvent, InputInjector};
+use crate::input::SessionInput;
 use crate::protocol::{
     AudioFramePacket, ClientCapabilitiesPacket, DisplayListPacket, StreamInfoPacket,
     VideoFramePacket, WireMessage,
@@ -266,129 +268,311 @@ pub struct SessionParams {
 
 enum HostClipboardUpdate {
     Text(String),
-    ImageReady { image_id: u64, byte_len: u32 },
+    Image(PreparedImage),
+    Empty,
 }
 
 struct ClipboardPollOutcome {
     epoch: u64,
-    new_change_count: i64,
-    new_synced_text: Option<String>,
-    update: Option<HostClipboardUpdate>,
+    change_count: i64,
+    update: HostClipboardUpdate,
+}
+
+struct SyncedText {
+    text: String,
+    change_count: i64,
+    epoch: u64,
+}
+
+struct ClipboardNotification {
+    write_epoch: u64,
+    message: WireMessage,
+}
+
+/// Clipboard updates have a single replaceable slot independent of the FIFO for
+/// other controls. Wait for socket capacity before selecting the latest value.
+struct ClipboardControl {
+    pending: watch::Receiver<Option<ClipboardNotification>>,
+    images: Arc<ClipboardImageStore>,
+}
+
+impl ClipboardControl {
+    async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        if self.images.writing() {
+            self.images.wait_for_writes().await;
+        }
+        self.pending.changed().await
+    }
+
+    async fn send_pending<S: Sink<Message> + Unpin>(
+        &mut self,
+        sink: &mut S,
+    ) -> Result<(), S::Error> {
+        std::future::poll_fn(|cx| Pin::new(&mut *sink).poll_ready(cx)).await?;
+        {
+            let store = self.images.lock();
+            if self.images.writing() {
+                // A failed write leaves the host notification valid.
+                self.pending.mark_changed();
+                return Ok(());
+            }
+            let pending = self.pending.borrow_and_update();
+            let Some(notification) = pending.as_ref() else {
+                return Ok(());
+            };
+            if notification.write_epoch != store.write_epoch {
+                return Ok(());
+            }
+            if let WireMessage::ClipboardImageReady { image_id, .. } = notification.message
+                && store.image_id() != Some(image_id)
+            {
+                return Ok(());
+            }
+            // Validation and handoff to the ready sink are atomic with a client commit.
+            Pin::new(&mut *sink).start_send(Message::Binary(notification.message.encode()))?;
+        }
+        sink.flush().await
+    }
 }
 
 struct ClipboardSyncState {
     provider: Arc<dyn ClipboardProvider>,
     image_store: Arc<ClipboardImageStore>,
-    last_change_count: i64,
-    last_synced_text: Option<String>,
-    client_write_epoch: u64,
+    notifications: watch::Sender<Option<ClipboardNotification>>,
+    last_change_count: Option<i64>,
+    last_synced_text: Option<SyncedText>,
 }
 
 impl ClipboardSyncState {
-    fn new(provider: Arc<dyn ClipboardProvider>, image_store: Arc<ClipboardImageStore>) -> Self {
-        let initial_count = provider.change_count();
-        let initial_text = provider.read_text();
-        Self {
-            provider,
-            image_store,
-            last_change_count: initial_count,
-            last_synced_text: initial_text,
-            client_write_epoch: 0,
-        }
+    fn new(
+        provider: Arc<dyn ClipboardProvider>,
+        image_store: Arc<ClipboardImageStore>,
+    ) -> (Self, ClipboardControl) {
+        let (notifications, pending) = watch::channel(None);
+        let control = ClipboardControl {
+            pending,
+            images: Arc::clone(&image_store),
+        };
+        (
+            Self {
+                provider,
+                image_store,
+                notifications,
+                last_change_count: None,
+                last_synced_text: None,
+            },
+            control,
+        )
     }
 
     fn spawn_poll_host_change(&self) -> tokio::task::JoinHandle<Option<ClipboardPollOutcome>> {
         let provider = Arc::clone(&self.provider);
-        let image_store = Arc::clone(&self.image_store);
-        let last_change_count = self.last_change_count;
-        let last_synced_text = self.last_synced_text.clone();
-        let epoch = self.client_write_epoch;
-
+        let since = self.last_change_count;
+        let epoch = self.image_store.lock().write_epoch;
         tokio::task::spawn_blocking(move || {
-            let count = provider.change_count();
-            if count == last_change_count {
-                return None;
-            }
-            match provider.read_content() {
+            let (change_count, content) =
+                read_snapshot(provider.as_ref(), since, |cb| cb.read_content())?;
+            let update = match content.ok()? {
                 Some(ClipboardContent::ImagePng(png)) => {
-                    let update = image_store
-                        .store_host_image(png)
-                        .map(|(image_id, byte_len)| HostClipboardUpdate::ImageReady {
-                            image_id,
-                            byte_len,
-                        });
-                    Some(ClipboardPollOutcome {
-                        epoch,
-                        new_change_count: count,
-                        new_synced_text: None,
-                        update,
-                    })
+                    HostClipboardUpdate::Image(PreparedImage::new(png)?)
                 }
-                Some(ClipboardContent::Text(text)) => {
-                    image_store.clear_active_image();
-                    if last_synced_text.as_deref() == Some(text.as_str()) {
-                        return Some(ClipboardPollOutcome {
-                            epoch,
-                            new_change_count: count,
-                            new_synced_text: Some(text),
-                            update: None,
-                        });
-                    }
-                    Some(ClipboardPollOutcome {
-                        epoch,
-                        new_change_count: count,
-                        new_synced_text: Some(text.clone()),
-                        update: Some(HostClipboardUpdate::Text(text)),
-                    })
-                }
-                None => Some(ClipboardPollOutcome {
-                    epoch,
-                    new_change_count: count,
-                    new_synced_text: last_synced_text,
-                    update: None,
-                }),
-            }
+                Some(ClipboardContent::Text(text)) => HostClipboardUpdate::Text(text),
+                None => HostClipboardUpdate::Empty,
+            };
+            Some(ClipboardPollOutcome {
+                epoch,
+                change_count,
+                update,
+            })
         })
     }
 
-    fn apply_poll_outcome(&mut self, outcome: ClipboardPollOutcome) -> Option<HostClipboardUpdate> {
-        if outcome.epoch != self.client_write_epoch {
-            return None;
-        }
-        self.last_change_count = outcome.new_change_count;
-        self.last_synced_text = outcome.new_synced_text;
-        outcome.update
-    }
-
-    fn apply_from_client(&mut self, text: String) {
-        if self.last_synced_text.as_deref() == Some(text.as_str()) {
+    fn apply_poll_outcome(&mut self, outcome: ClipboardPollOutcome, initial: bool) {
+        let mut store = self.image_store.lock();
+        if outcome.epoch != store.write_epoch || self.image_store.writing() {
             return;
         }
-        if self.provider.write_text(&text) {
-            self.client_write_epoch += 1;
-            self.image_store.clear_active_image();
-            self.last_synced_text = Some(text);
-            self.last_change_count = self.provider.change_count();
+        self.last_change_count = Some(outcome.change_count);
+        let message = match outcome.update {
+            HostClipboardUpdate::Image(image) => {
+                self.last_synced_text = None;
+                // The cache may already identify an upload replaced during startup.
+                if initial && store.image_id().is_none() {
+                    return;
+                }
+                store.store_host_image(image).map(|(image_id, byte_len)| {
+                    WireMessage::ClipboardImageReady { image_id, byte_len }
+                })
+            }
+            HostClipboardUpdate::Text(text) => {
+                store.clear_active_image();
+                // An equal string in a new format advances only the polling cursor.
+                if self
+                    .last_synced_text
+                    .as_ref()
+                    .is_some_and(|synced| synced.epoch == outcome.epoch && synced.text == text)
+                {
+                    return;
+                }
+                self.last_synced_text = Some(SyncedText {
+                    text: text.clone(),
+                    change_count: outcome.change_count,
+                    epoch: outcome.epoch,
+                });
+                (!initial).then_some(WireMessage::ClipboardText(text))
+            }
+            HostClipboardUpdate::Empty => {
+                store.clear_active_image();
+                self.last_synced_text = None;
+                self.notifications.send_replace(None);
+                None
+            }
+        };
+        if let Some(message) = message {
+            self.notifications.send_replace(Some(ClipboardNotification {
+                write_epoch: outcome.epoch,
+                message,
+            }));
         }
     }
+
+    async fn apply_from_client(&mut self, text: String, input: &Arc<SessionInput>) {
+        let duplicate = self
+            .last_synced_text
+            .as_ref()
+            .filter(|synced| synced.text == text)
+            .map(|synced| (synced.epoch, synced.change_count));
+        let provider = Arc::clone(&self.provider);
+        let owner = Arc::clone(input);
+        let writer = Arc::clone(input);
+        let write = self.image_store.write_client(
+            move || !owner.is_cancelled(),
+            move |epoch| {
+                if let Some((previous, revision)) = duplicate
+                    && previous == epoch
+                    && revision == provider.change_count()
+                {
+                    return Some(None);
+                }
+                if writer.is_cancelled() {
+                    return None;
+                }
+                let count = provider.write_text_with_count(&text)?;
+                Some(Some((text, count)))
+            },
+            |store, written| {
+                let (text, change_count) = written?;
+                store.write_epoch += 1;
+                store.clear_active_image();
+                Some(SyncedText {
+                    text,
+                    change_count,
+                    epoch: store.write_epoch,
+                })
+            },
+        );
+        // Preserve the ordering of clipboard text and subsequent paste keystrokes.
+        tokio::select! {
+            biased;
+            _ = input.cancelled() => {}
+            result = write => if let Ok(Some(synced)) = result {
+                self.notifications.send_replace(None);
+                self.last_change_count = Some(synced.change_count);
+                self.last_synced_text = Some(synced);
+            }
+        }
+    }
+}
+
+struct SessionGuard {
+    input: Arc<SessionInput>,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.input.revoke();
+    }
+}
+
+/// A normal close tells the displaced viewer to stop reconnecting.
+fn preempted_close_frame() -> CloseFrame {
+    CloseFrame {
+        code: close_code::NORMAL,
+        reason: "Another connection took over this session".into(),
+    }
+}
+
+/// Run blocking capture or encoder startup without delaying a preemption close.
+pub(crate) async fn start_session_resource<T: Send + 'static>(
+    socket: WebSocket,
+    input: &Arc<SessionInput>,
+    create: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Option<(WebSocket, T)> {
+    let owner = Arc::clone(input);
+    let startup = async move {
+        tokio::task::spawn_blocking(move || {
+            if owner.is_cancelled() {
+                return None;
+            }
+            Some(create())
+        })
+        .await
+        .unwrap_or_else(|err| Some(Err(err.to_string())))
+    };
+    let result = tokio::select! {
+        biased;
+        _ = input.cancelled() => None,
+        result = startup => result,
+    };
+    let error = match result {
+        Some(Ok(resource)) if !input.is_cancelled() => return Some((socket, resource)),
+        Some(Err(reason)) => Some(reason),
+        _ => None,
+    };
+    close_startup(socket, input, error).await;
+    None
+}
+
+async fn close_startup(mut socket: WebSocket, input: &SessionInput, error: Option<String>) {
+    let frame = match error {
+        Some(reason) if !input.is_cancelled() => {
+            warn!(session_id = input.id, %reason, "streaming session startup failed");
+            CloseFrame {
+                code: close_code::ERROR,
+                reason: crate::protocol::truncate_utf8_at_char_boundary(
+                    &reason,
+                    MAX_WS_CLOSE_REASON_BYTES,
+                )
+                .to_owned()
+                .into(),
+            }
+        }
+        _ => preempted_close_frame(),
+    };
+    let _ = tokio::time::timeout(
+        WRITER_SHUTDOWN_TIMEOUT,
+        socket.send(Message::Close(Some(frame))),
+    )
+    .await;
 }
 
 /// Runs a complete live streaming session over an upgraded Axum WebSocket.
 ///
 /// Owns capture, encoding, adaptive bitrate control, drop-until-IDR backpressure, decode-ACK
 /// tracking, heartbeats, clipboard sync, optional Opus audio streaming, input injection, and
-/// guaranteed modifier release on exit or preemption.
-pub async fn run_wss_session(
+/// input release on exit or preemption.
+pub(crate) async fn run_wss_session(
     socket: WebSocket,
     capture: Box<dyn CaptureSource>,
-    input: Arc<dyn InputInjector>,
+    input: Arc<SessionInput>,
     clipboard: Arc<dyn ClipboardProvider>,
     clipboard_images: Arc<ClipboardImageStore>,
     params: SessionParams,
-    mut cancel_rx: watch::Receiver<bool>,
 ) {
+    if input.is_cancelled() {
+        return close_startup(socket, &input, None).await;
+    }
     let geometry = capture.geometry();
-    input.set_display(geometry.display_id);
 
     let encoder_config = EncoderConfig {
         width: geometry.pixel_width,
@@ -400,24 +584,19 @@ pub async fn run_wss_session(
         allow_software_fallback: params.allow_software_fallback,
     };
 
-    let encoder = match create_platform_encoder_with_fallback(encoder_config) {
-        Ok(enc) => enc,
-        Err(err) => {
-            warn!(error = %err, "failed to initialize video encoder for session");
-            let mut socket = socket;
-            let _ = socket.close().await;
-            return;
-        }
+    let Some((socket, encoder)) = start_session_resource(socket, &input, move || {
+        create_platform_encoder_with_fallback(encoder_config).map_err(|err| err.to_string())
+    })
+    .await
+    else {
+        return;
     };
-
-    struct SessionInputGuard(Arc<dyn InputInjector>);
-    impl Drop for SessionInputGuard {
-        fn drop(&mut self) {
-            self.0.on_session_end();
-        }
+    if !input.start(geometry.display_id) {
+        return close_startup(socket, &input, None).await;
     }
-    input.on_session_start();
-    let _input_session_guard = SessionInputGuard(Arc::clone(&input));
+    let session_guard = SessionGuard {
+        input: Arc::clone(&input),
+    };
 
     let initial_info = build_stream_info(
         encoder.codec(),
@@ -435,7 +614,6 @@ pub async fn run_wss_session(
     let (ws_pong_tx, ws_pong_rx) = mpsc::channel::<Bytes>(8);
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<PipelineCommand>();
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
     let stream_generation = Arc::new(AtomicU64::new(1));
     let ack_tracker = Arc::new(Mutex::new(RttAckTracker::new()));
 
@@ -451,11 +629,13 @@ pub async fn run_wss_session(
     );
 
     let (pipeline_failed_tx, mut pipeline_failed_rx) = oneshot::channel();
-    let pipeline_stop = Arc::clone(&stop_flag);
     let pipeline_generation = Arc::clone(&stream_generation);
     let pipeline_ack_tracker = Arc::clone(&ack_tracker);
     let pipeline_control_tx = control_tx.clone();
     let pipeline_input = Arc::clone(&input);
+    if input.is_cancelled() {
+        return close_startup(socket, &input, None).await;
+    }
     let pipeline_handle = std::thread::Builder::new()
         .name("mirror-pipeline".to_owned())
         .spawn(move || {
@@ -469,7 +649,6 @@ pub async fn run_wss_session(
                 audio_tx,
                 pipeline_control_tx,
                 cmd_rx,
-                pipeline_stop,
                 pipeline_failed_tx,
                 pipeline_generation,
                 pipeline_ack_tracker,
@@ -477,22 +656,41 @@ pub async fn run_wss_session(
         })
         .expect("failed to spawn capture/encode thread");
 
+    if input.is_cancelled() {
+        return close_startup(socket, &input, None).await;
+    }
+    let (mut clipboard_sync, clipboard_control) =
+        ClipboardSyncState::new(clipboard, clipboard_images);
+    let mut clipboard_poll_task = Some(clipboard_sync.spawn_poll_host_change());
+    let mut initial_poll = true;
     let (ws_sink, mut ws_stream) = socket.split();
     let (writer_cancel_tx, writer_cancel_rx) = oneshot::channel();
 
     let writer_generation = Arc::clone(&stream_generation);
-    let mut writer_handle = tokio::spawn(run_ws_writer(
-        ws_sink,
-        control_rx,
-        audio_rx,
-        video_rx,
-        ws_pong_rx,
-        writer_cancel_rx,
-        writer_generation,
-    ));
+    let writer_input = Arc::clone(&input);
+    let mut writer_handle = tokio::spawn(async move {
+        let mut sink = ws_sink;
+        // Cancellation also interrupts a send waiting for socket capacity.
+        let frame = tokio::select! {
+            biased;
+            shutdown = writer_cancel_rx => shutdown.unwrap_or(None),
+            _ = writer_input.cancelled() => Some(preempted_close_frame()),
+            result = run_ws_writer(
+                &mut sink,
+                control_rx,
+                clipboard_control,
+                audio_rx,
+                video_rx,
+                ws_pong_rx,
+                writer_generation,
+            ) => return result,
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(500), sink.send(Message::Close(frame)))
+            .await;
+        ("cancelled", None)
+    });
 
     let mut heartbeat = HeartbeatTracker::new(HEARTBEAT_TIMEOUT);
-    let mut clipboard_sync = ClipboardSyncState::new(clipboard, clipboard_images);
 
     let mut ping_interval = tokio::time::interval(HEARTBEAT_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -501,8 +699,6 @@ pub async fn run_wss_session(
     let mut clipboard_interval = tokio::time::interval(CLIPBOARD_POLL_INTERVAL);
     clipboard_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     clipboard_interval.tick().await;
-    let mut clipboard_poll_task: Option<tokio::task::JoinHandle<Option<ClipboardPollOutcome>>> =
-        None;
 
     info!(
         display_id = geometry.display_id,
@@ -518,18 +714,9 @@ pub async fn run_wss_session(
         tokio::select! {
             biased;
 
-            changed = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
-                    // A normal close tells the displaced viewer to stop reconnecting.
-                    close_frame = Some(CloseFrame {
-                        code: close_code::NORMAL,
-                        reason: "Another connection took over this session".into(),
-                    });
-                    break "preempted";
-                }
-                if changed.is_err() {
-                    break "cancelled";
-                }
+            _ = input.cancelled() => {
+                close_frame = Some(preempted_close_frame());
+                break "preempted";
             }
 
             result = &mut writer_handle => {
@@ -584,21 +771,10 @@ pub async fn run_wss_session(
                     .await
             }, if clipboard_poll_task.is_some() => {
                 clipboard_poll_task = None;
+                let initial = std::mem::take(&mut initial_poll);
                 match poll_res {
                     Ok(Some(outcome)) => {
-                        match clipboard_sync.apply_poll_outcome(outcome) {
-                            Some(HostClipboardUpdate::Text(text)) => {
-                                send_control(&control_tx, WireMessage::ClipboardText(text), "clipboard_text");
-                            }
-                            Some(HostClipboardUpdate::ImageReady { image_id, byte_len }) => {
-                                send_control(
-                                    &control_tx,
-                                    WireMessage::ClipboardImageReady { image_id, byte_len },
-                                    "clipboard_image_ready",
-                                );
-                            }
-                            None => {}
-                        }
+                        input.with_active(|_| clipboard_sync.apply_poll_outcome(outcome, initial));
                     }
                     Ok(None) => {}
                     Err(err) => {
@@ -618,7 +794,7 @@ pub async fn run_wss_session(
                             &cmd_tx,
                             &control_tx,
                             &ack_tracker,
-                        );
+                        ).await;
                     }
                     Some(Ok(Message::Pong(_))) => {
                         heartbeat.record_activity(Instant::now());
@@ -653,8 +829,7 @@ pub async fn run_wss_session(
     debug!(reason = reader_exit_reason, "WSS reader task exiting");
 
     let _ = writer_cancel_tx.send(close_frame);
-    stop_flag.store(true, Ordering::SeqCst);
-    let _ = input.inject(InputEvent::ReleaseAllModifiers);
+    drop(session_guard);
     // A completed writer may already have been joined in the reader loop.
     if !writer_handle.is_finished()
         && tokio::time::timeout(WRITER_SHUTDOWN_TIMEOUT, &mut writer_handle)
@@ -687,12 +862,12 @@ pub async fn run_wss_session(
 }
 
 async fn run_ws_writer(
-    mut ws_sink: futures_util::stream::SplitSink<WebSocket, Message>,
+    ws_sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     mut control_rx: mpsc::Receiver<WireMessage>,
+    mut clipboard: ClipboardControl,
     mut audio_rx: mpsc::Receiver<AudioFramePacket>,
     mut video_rx: mpsc::Receiver<QueuedVideoFrame>,
     mut ws_pong_rx: mpsc::Receiver<Bytes>,
-    mut cancel_rx: oneshot::Receiver<Option<CloseFrame>>,
     current_generation: Arc<AtomicU64>,
 ) -> (&'static str, Option<String>) {
     let mut slow_send_log = ThrottledCounter::new(LOG_THROTTLE_INTERVAL);
@@ -705,31 +880,26 @@ async fn run_ws_writer(
         tokio::select! {
             biased;
 
-            shutdown = &mut cancel_rx => {
-                if let Ok(frame) = shutdown {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(500),
-                        ws_sink.send(Message::Close(frame)),
-                    )
-                    .await;
-                }
-                break ("cancelled", None);
-            }
-
             Some(pong_data) = ws_pong_rx.recv() => {
-                if let Err(err) = send_ws_frame(&mut ws_sink, Message::Pong(pong_data), "ws_pong", &mut slow_send_log).await {
+                if let Err(err) = send_ws_frame(ws_sink, Message::Pong(pong_data), "ws_pong", &mut slow_send_log).await {
                     break ("send_error", Some(err));
                 }
             }
 
             Some(ctrl_msg) = control_rx.recv() => {
-                if let Err(err) = send_ws_frame(&mut ws_sink, Message::Binary(ctrl_msg.encode()), "control", &mut slow_send_log).await {
+                if let Err(err) = send_ws_frame(ws_sink, Message::Binary(ctrl_msg.encode()), "control", &mut slow_send_log).await {
                     break ("send_error", Some(err));
                 }
             }
 
+            Ok(()) = clipboard.changed() => {
+                if let Err(err) = clipboard.send_pending(ws_sink).await {
+                    break ("send_error", Some(err.to_string()));
+                }
+            }
+
             Some(audio_pkt) = audio_rx.recv() => {
-                if let Err(err) = send_ws_frame(&mut ws_sink, Message::Binary(audio_pkt.encode()), "audio", &mut slow_send_log).await {
+                if let Err(err) = send_ws_frame(ws_sink, Message::Binary(audio_pkt.encode()), "audio", &mut slow_send_log).await {
                     break ("send_error", Some(err));
                 }
             }
@@ -764,7 +934,7 @@ async fn run_ws_writer(
                 }
                 let bytes = queued.packet.encode();
                 budget.record(bytes.len(), Instant::now());
-                if let Err(err) = send_ws_frame(&mut ws_sink, Message::Binary(bytes), "video", &mut slow_send_log).await {
+                if let Err(err) = send_ws_frame(ws_sink, Message::Binary(bytes), "video", &mut slow_send_log).await {
                     break ("send_error", Some(err));
                 }
             }
@@ -809,9 +979,9 @@ async fn send_ws_frame(
     Ok(())
 }
 
-fn handle_client_binary(
+async fn handle_client_binary(
     payload: Bytes,
-    input: &Arc<dyn InputInjector>,
+    input: &Arc<SessionInput>,
     clipboard_sync: &mut ClipboardSyncState,
     cmd_tx: &std::sync::mpsc::Sender<PipelineCommand>,
     control_tx: &mpsc::Sender<WireMessage>,
@@ -827,7 +997,7 @@ fn handle_client_binary(
 
     match msg {
         WireMessage::InputEvent(event) => {
-            if let Err(err) = input.inject(event) {
+            if let Some(Err(err)) = input.with_active(|injector| injector.inject(event)) {
                 debug!(error = %err, "input injection failed");
             }
         }
@@ -851,8 +1021,10 @@ fn handle_client_binary(
             let _ = cmd_tx.send(PipelineCommand::SetResolutionScale(scale));
         }
         WireMessage::SelectDisplay { display_id } => {
-            info!(display_id, "switching active display");
-            let _ = cmd_tx.send(PipelineCommand::SelectDisplay(display_id));
+            input.with_active(|_| {
+                info!(display_id, "switching active display");
+                let _ = cmd_tx.send(PipelineCommand::SelectDisplay(display_id));
+            });
         }
         WireMessage::SetAudioEnabled(enabled) => {
             info!(enabled, "toggling system audio stream");
@@ -860,7 +1032,7 @@ fn handle_client_binary(
         }
         WireMessage::ClipboardText(text) => {
             debug!(bytes = text.len(), "applying clipboard text from client");
-            clipboard_sync.apply_from_client(text);
+            clipboard_sync.apply_from_client(text, input).await;
         }
         WireMessage::HeartbeatPing { timestamp_ms } => {
             send_control(
@@ -915,14 +1087,13 @@ fn build_display_list(capture: &dyn CaptureSource, active_display_id: u32) -> Di
 fn run_capture_encode_loop(
     mut capture: Box<dyn CaptureSource>,
     mut encoder: Box<dyn VideoEncoder>,
-    input: Arc<dyn InputInjector>,
+    input: Arc<SessionInput>,
     mut geometry: DisplayGeometry,
     params: SessionParams,
     video_tx: mpsc::Sender<QueuedVideoFrame>,
     audio_tx: mpsc::Sender<AudioFramePacket>,
     control_tx: mpsc::Sender<WireMessage>,
     cmd_rx: std::sync::mpsc::Receiver<PipelineCommand>,
-    stop_flag: Arc<AtomicBool>,
     pipeline_failed_tx: oneshot::Sender<String>,
     stream_generation: Arc<AtomicU64>,
     ack_tracker: Arc<Mutex<RttAckTracker>>,
@@ -947,7 +1118,7 @@ fn run_capture_encode_loop(
 
     let poll_timeout = Duration::from_millis(50);
 
-    while !stop_flag.load(Ordering::Relaxed) {
+    while !input.is_cancelled() {
         let prev_scale = resolution_scale;
         let prev_display_id = geometry.display_id;
         let prev_audio_enabled = audio_enabled;
@@ -1328,6 +1499,10 @@ fn run_capture_encode_loop(
             }
         };
 
+        if input.is_cancelled() {
+            break;
+        }
+
         // Avoid injecting an extra still-frame keyframe while the tunnel is already backed up.
         if captured.still_refresh && video_tx.capacity() == 0 {
             captured.still_refresh = false;
@@ -1514,6 +1689,364 @@ fn unix_now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clipboard::InMemoryClipboard;
+    use crate::input::{InputEvent, RecordingInputSink};
+
+    const HOST_PNG: &[u8] = b"\x89PNG\r\n\x1a\nhost";
+    const CLIENT_PNG: &[u8] = b"\x89PNG\r\n\x1a\nclient";
+
+    fn active_input() -> Arc<SessionInput> {
+        let input = Arc::new(SessionInput::new(
+            1,
+            Arc::new(RecordingInputSink::default()),
+        ));
+        assert!(input.start(1));
+        input
+    }
+
+    async fn next_notification(control: &mut ClipboardControl) -> Option<WireMessage> {
+        if !control.pending.has_changed().unwrap() {
+            return None;
+        }
+        let mut sent = Vec::new();
+        control.send_pending(&mut sent).await.unwrap();
+        sent.pop().map(|message| {
+            let Message::Binary(data) = message else {
+                panic!("expected binary clipboard control")
+            };
+            WireMessage::decode(data).unwrap()
+        })
+    }
+
+    #[tokio::test]
+    async fn superseded_polls_cannot_replace_or_clear_a_client_upload() {
+        let clipboard = Arc::new(InMemoryClipboard::new());
+        let images = Arc::new(ClipboardImageStore::new());
+        let (mut sync, mut control) = ClipboardSyncState::new(clipboard.clone(), images.clone());
+        for image in [true, false] {
+            if image {
+                clipboard.write_image_png(HOST_PNG);
+            } else {
+                clipboard.write_text("host");
+            }
+            let poll = sync.spawn_poll_host_change().await.unwrap().unwrap();
+            let epoch = poll.epoch;
+            let id = images
+                .write_client_image(
+                    clipboard.clone(),
+                    PreparedImage::new(CLIENT_PNG).unwrap(),
+                    || true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(images.lock().write_epoch, epoch + 1);
+            sync.apply_poll_outcome(poll, false);
+            assert_eq!(images.get(Some(id)).unwrap().png, CLIENT_PNG);
+            let echo = sync.spawn_poll_host_change().await.unwrap().unwrap();
+            sync.apply_poll_outcome(echo, false);
+            assert_eq!(next_notification(&mut control).await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn client_text_deduplication_requires_the_same_pasteboard_revision() {
+        let clipboard = Arc::new(InMemoryClipboard::new());
+        let images = Arc::new(ClipboardImageStore::new());
+        let (mut sync, mut control) = ClipboardSyncState::new(clipboard.clone(), images.clone());
+        let input = active_input();
+        sync.apply_from_client("copy".into(), &input).await;
+        sync.apply_from_client("copy".into(), &input).await;
+        assert_eq!(clipboard.change_count(), 1);
+        clipboard.write_image_png(HOST_PNG);
+        let poll = sync.spawn_poll_host_change().await.unwrap().unwrap();
+        assert!(images.get(None).is_none());
+        sync.apply_from_client("copy".into(), &input).await;
+        assert_eq!(clipboard.change_count(), 3);
+        assert_eq!(clipboard.read_text().as_deref(), Some("copy"));
+        sync.apply_poll_outcome(poll, false);
+        assert!(images.get(None).is_none());
+        assert_eq!(next_notification(&mut control).await, None);
+        assert!(sync.spawn_poll_host_change().await.unwrap().is_none());
+
+        // A host app can copy the same string with additional pasteboard formats.
+        clipboard.write_text("copy");
+        let poll = sync.spawn_poll_host_change().await.unwrap().unwrap();
+        sync.apply_poll_outcome(poll, false);
+        assert_eq!(next_notification(&mut control).await, None);
+        sync.apply_from_client("copy".into(), &input).await;
+        assert_eq!(clipboard.change_count(), 5);
+    }
+
+    #[tokio::test]
+    async fn host_copy_immediately_after_client_write_remains_visible_to_polling() {
+        struct ReplacingClipboard(InMemoryClipboard);
+        impl ClipboardProvider for ReplacingClipboard {
+            fn change_count(&self) -> i64 {
+                self.0.change_count()
+            }
+            fn read_text(&self) -> Option<String> {
+                self.0.read_text()
+            }
+            fn write_text_with_count(&self, text: &str) -> Option<i64> {
+                let count = self.0.write_text_with_count(text)?;
+                self.0.write_text("host");
+                Some(count)
+            }
+        }
+        let (mut sync, mut control) = ClipboardSyncState::new(
+            Arc::new(ReplacingClipboard(InMemoryClipboard::new())),
+            Arc::new(ClipboardImageStore::new()),
+        );
+        let input = active_input();
+        sync.apply_from_client("client".into(), &input).await;
+        let poll = sync.spawn_poll_host_change().await.unwrap().unwrap();
+        sync.apply_poll_outcome(poll, false);
+        assert_eq!(
+            next_notification(&mut control).await,
+            Some(WireMessage::ClipboardText("host".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn clipboard_coalesces_changes_and_commits_empty_and_duplicate_revisions() {
+        let clipboard = Arc::new(InMemoryClipboard::new());
+        let images = Arc::new(ClipboardImageStore::new());
+        let (mut sync, mut control) = ClipboardSyncState::new(clipboard.clone(), images.clone());
+        let mut poll = async || {
+            let outcome = sync.spawn_poll_host_change().await.unwrap().unwrap();
+            sync.apply_poll_outcome(outcome, false);
+            assert_eq!(sync.last_change_count, Some(clipboard.change_count()));
+            assert!(sync.spawn_poll_host_change().await.unwrap().is_none());
+        };
+        // No writer consumes notifications while the host changes formats.
+        clipboard.write_text("superseded");
+        poll().await;
+        clipboard.write_image_png(HOST_PNG);
+        poll().await;
+        let id = images.get(None).unwrap().id;
+        clipboard.write_image_png(HOST_PNG);
+        poll().await;
+        assert_eq!(images.get(None).unwrap().id, id);
+        clipboard.clear();
+        poll().await;
+        assert!(images.get(None).is_none());
+        assert_eq!(next_notification(&mut control).await, None);
+
+        clipboard.write_text("intermediate");
+        poll().await;
+        clipboard.write_image_png(HOST_PNG);
+        poll().await;
+        clipboard.write_image_png(HOST_PNG);
+        poll().await;
+        let Some(WireMessage::ClipboardImageReady { image_id, .. }) =
+            next_notification(&mut control).await
+        else {
+            panic!("expected a clipboard image announcement");
+        };
+        assert_ne!(image_id, id);
+        assert_eq!(images.get(Some(image_id)).unwrap().png, HOST_PNG);
+        assert_eq!(next_notification(&mut control).await, None);
+    }
+
+    #[tokio::test]
+    async fn pending_controls_are_revalidated_when_the_sink_becomes_ready() {
+        let clipboard = Arc::new(InMemoryClipboard::new());
+        let images = Arc::new(ClipboardImageStore::new());
+        let (mut sync, mut control) = ClipboardSyncState::new(clipboard.clone(), images.clone());
+        let input = active_input();
+        for text in [true, false] {
+            if text {
+                clipboard.write_text("host");
+            } else {
+                clipboard.write_image_png(HOST_PNG);
+            }
+            let poll = sync.spawn_poll_host_change().await.unwrap().unwrap();
+            sync.apply_poll_outcome(poll, false);
+            control.changed().await.unwrap();
+            assert!(control.pending.borrow().is_some());
+            // Hold the sink behind an outstanding ping while the client writes.
+            let (resume, wait) = oneshot::channel();
+            let mut sink = Box::pin(futures_util::sink::unfold(
+                Some(wait),
+                |gate, message| async move {
+                    assert!(
+                        matches!(message, Message::Ping(_)),
+                        "sent stale clipboard data"
+                    );
+                    gate.unwrap().await.unwrap();
+                    Ok::<_, ()>(None)
+                },
+            ));
+            sink.feed(Message::Ping(Bytes::new())).await.unwrap();
+            let mut send = std::pin::pin!(control.send_pending(&mut sink));
+            assert!(futures_util::poll!(&mut send).is_pending());
+            if text {
+                sync.apply_from_client("client".into(), &input).await;
+            } else {
+                images
+                    .write_client_image(
+                        clipboard.clone(),
+                        PreparedImage::new(CLIENT_PNG).unwrap(),
+                        || true,
+                    )
+                    .await
+                    .unwrap();
+            }
+            resume.send(()).unwrap();
+            send.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_client_write_preserves_a_pending_host_notification() {
+        let clipboard = Arc::new(InMemoryClipboard::new());
+        let images = Arc::new(ClipboardImageStore::new());
+        let (mut sync, mut control) = ClipboardSyncState::new(clipboard.clone(), images.clone());
+        clipboard.write_text("host");
+        let poll = sync.spawn_poll_host_change().await.unwrap().unwrap();
+        sync.apply_poll_outcome(poll, false);
+        control.changed().await.unwrap();
+        let (started, writing) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        let write = tokio::spawn(async move {
+            images
+                .write_client(
+                    || true,
+                    move |_| {
+                        started.send(()).unwrap();
+                        wait.blocking_recv().unwrap();
+                        None::<()>
+                    },
+                    |_, _| unreachable!(),
+                )
+                .await
+        });
+        writing.await.unwrap();
+        let mut sent = Vec::new();
+        control.send_pending(&mut sent).await.unwrap();
+        assert!(sent.is_empty());
+        assert!(futures_util::poll!(Box::pin(control.changed())).is_pending());
+        resume.send(()).unwrap();
+        assert_eq!(
+            write.await.unwrap(),
+            Err(crate::clipboard::ClipboardWriteError::Failed)
+        );
+        assert_eq!(
+            next_notification(&mut control).await,
+            Some(WireMessage::ClipboardText("host".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_content_retries_the_same_revision_without_clearing_the_image() {
+        use crate::clipboard::ClipboardUnavailable;
+        struct DelayedClipboard(std::sync::atomic::AtomicBool);
+        impl ClipboardProvider for DelayedClipboard {
+            fn change_count(&self) -> i64 {
+                42
+            }
+            fn read_text(&self) -> Option<String> {
+                Some("ready".into())
+            }
+            fn write_text_with_count(&self, _: &str) -> Option<i64> {
+                unreachable!()
+            }
+            fn read_content(&self) -> Result<Option<ClipboardContent>, ClipboardUnavailable> {
+                if self.0.swap(false, Ordering::Relaxed) {
+                    Err(ClipboardUnavailable)
+                } else {
+                    Ok(self.read_text().map(ClipboardContent::Text))
+                }
+            }
+        }
+        for initial in [true, false] {
+            let images = Arc::new(ClipboardImageStore::new());
+            images.store_host_image(HOST_PNG);
+            let clipboard = Arc::new(DelayedClipboard(std::sync::atomic::AtomicBool::new(true)));
+            let (mut sync, mut control) = ClipboardSyncState::new(clipboard, images.clone());
+            if !initial {
+                sync.last_change_count = Some(41);
+            }
+            let previous = sync.last_change_count;
+            assert!(sync.spawn_poll_host_change().await.unwrap().is_none());
+            assert_eq!(sync.last_change_count, previous);
+            assert!(images.get(None).is_some());
+            let poll = sync.spawn_poll_host_change().await.unwrap().unwrap();
+            sync.apply_poll_outcome(poll, false);
+            assert_eq!(sync.last_change_count, Some(42));
+            assert!(images.get(None).is_none());
+            assert_eq!(
+                next_notification(&mut control).await,
+                Some(WireMessage::ClipboardText("ready".into()))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_reader_and_late_guard_cannot_change_active_viewer_state() {
+        let sink = Arc::new(RecordingInputSink::default());
+        let clipboard = Arc::new(InMemoryClipboard::new());
+        let (mut sync, _control) =
+            ClipboardSyncState::new(clipboard.clone(), Arc::new(ClipboardImageStore::new()));
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (control_tx, _control_rx) = mpsc::channel(1);
+        let tracker = Mutex::new(RttAckTracker::new());
+        let mut deliver = async |session: &Arc<SessionInput>, msg: WireMessage| {
+            handle_client_binary(
+                msg.encode(),
+                session,
+                &mut sync,
+                &cmd_tx,
+                &control_tx,
+                &tracker,
+            )
+            .await;
+        };
+        let start = |id| {
+            let input = Arc::new(SessionInput::new(id, sink.clone()));
+            assert!(input.start(id as u32));
+            SessionGuard { input }
+        };
+        let first = start(1);
+        first.input.revoke();
+        let second = start(2);
+        let held = InputEvent::Key {
+            code: "MetaLeft".into(),
+            pressed: true,
+        };
+        deliver(&second.input, WireMessage::InputEvent(held.clone())).await;
+        deliver(&second.input, WireMessage::ClipboardText("active".into())).await;
+        deliver(
+            &first.input,
+            WireMessage::InputEvent(InputEvent::ReleaseAllModifiers),
+        )
+        .await;
+        deliver(&first.input, WireMessage::InputEvent(held.clone())).await;
+        deliver(&first.input, WireMessage::ClipboardText("displaced".into())).await;
+        deliver(&first.input, WireMessage::SelectDisplay { display_id: 42 }).await;
+        first.input.set_display(42);
+        drop(first);
+        assert!(cmd_rx.try_recv().is_err());
+        assert_eq!(sink.selected_display(), 2);
+        assert_eq!(clipboard.read_text().as_deref(), Some("active"));
+        assert_eq!(
+            sink.snapshot(),
+            [InputEvent::ReleaseAllModifiers, held.clone()]
+        );
+        assert_eq!(sink.session_ends(), 1);
+        let owner = second.input.clone();
+        drop(second);
+        assert!(owner.is_cancelled());
+        assert_eq!(
+            sink.snapshot(),
+            [
+                InputEvent::ReleaseAllModifiers,
+                held,
+                InputEvent::ReleaseAllModifiers
+            ]
+        );
+        assert_eq!(sink.session_ends(), 2);
+    }
 
     #[test]
     fn drops_all_p_frames_until_next_idr() {

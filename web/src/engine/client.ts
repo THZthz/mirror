@@ -74,6 +74,8 @@ export interface MirrorClientOptions {
   onRemoteClipboardImage?: (info: { imageId: string; byteLen: number }) => void;
 }
 
+type ClipboardSyncResult = "sent" | "skipped" | "failed";
+
 const STATS_INTERVAL_MS = 500;
 const HEARTBEAT_PING_INTERVAL_MS = 5_000;
 const PASTE_SYNC_TIMEOUT_MS = 1500;
@@ -125,6 +127,7 @@ export class MirrorClient {
   private ws: WebSocket | null = null;
   // Async clipboard and codec work belongs to a single WebSocket connection.
   private connection = new AbortController();
+  private viewerId = "";
   private statsTimer: number | null = null;
   private pingTimer: number | null = null;
   private reconnectTimer: number | null = null;
@@ -288,8 +291,20 @@ export class MirrorClient {
   }
 
   connect(): void {
+    this.connection.abort();
+    this.clearReconnectTimer();
+    if (this.ws) {
+      this.stopTimers();
+      this.inputCapture.detach();
+      const previous = this.ws;
+      this.ws = null;
+      previous.close(1000, "client reconnect");
+    }
+    this.connection = new AbortController();
+    this.viewerId = crypto.randomUUID();
+    this.lastSyncedClipboard = "";
+    this.lastSyncedImageFingerprint = "";
     this.closed = false;
-    if (this.connection.signal.aborted) this.connection = new AbortController();
     if (!this.rendererReady) {
       void this.ensureRendererInitialized();
     }
@@ -297,7 +312,9 @@ export class MirrorClient {
     this.syncCanvasLayout();
 
     const url = this.options.wsUrl ?? defaultWebSocketUrl();
-    const ws = new WebSocket(url);
+    const endpoint = new URL(url, globalThis.location?.href);
+    endpoint.searchParams.set("viewer", this.viewerId);
+    const ws = new WebSocket(endpoint.href);
     ws.binaryType = "arraybuffer";
     this.ws = ws;
 
@@ -486,39 +503,48 @@ export class MirrorClient {
   }
 
   async uploadClipboardImage(pngBytes: Uint8Array, fingerprint?: string): Promise<boolean> {
-    const { signal } = this.connection;
+    return (await this.syncImage(pngBytes, fingerprint)) === "sent";
+  }
+
+  private async syncImage(
+    pngBytes: Uint8Array,
+    fingerprint?: string,
+    signal = this.connection.signal,
+  ): Promise<ClipboardSyncResult> {
+    const endpoint = this.viewerId
+      ? `/api/clipboard/image?viewer=${this.viewerId}`
+      : "/api/clipboard/image";
     if (signal.aborted || pngBytes.byteLength === 0) {
-      return false;
+      return "failed";
     }
     if (pngBytes.byteLength > MAX_CLIPBOARD_IMAGE_BYTES) {
       console.warn(
         `[mirror-engine] skipped clipboard image upload: ${pngBytes.byteLength} bytes exceeds ${MAX_CLIPBOARD_IMAGE_BYTES}-byte limit`,
       );
-      return false;
+      return "failed";
     }
     const fp = fingerprint ?? (await fingerprintBytes(pngBytes));
-    if (signal.aborted || fp === this.lastSyncedImageFingerprint) {
-      return false;
-    }
+    if (signal.aborted) return "failed";
+    if (fp === this.lastSyncedImageFingerprint) return "skipped";
     try {
-      const resp = await fetch("/api/clipboard/image", {
+      const resp = await fetch(endpoint, {
         signal,
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "image/png" },
         body: toArrayBuffer(pngBytes),
       });
-      if (signal.aborted) return false;
+      if (signal.aborted) return "failed";
       if (!resp.ok) {
         console.warn(`[mirror-engine] clipboard image upload failed with HTTP ${resp.status}`);
-        return false;
+        return "failed";
       }
       this.lastSyncedImageFingerprint = fp;
       this.lastSyncedClipboard = "";
-      return true;
+      return "sent";
     } catch (err) {
       if (!signal.aborted) console.warn("[mirror-engine] clipboard image upload failed", err);
-      return false;
+      return "failed";
     }
   }
 
@@ -557,27 +583,32 @@ export class MirrorClient {
   }
 
   async syncClipboardFromBrowser(): Promise<boolean> {
-    const { signal } = this.connection;
-    if (signal.aborted || typeof navigator === "undefined" || !navigator.clipboard) {
-      return false;
+    return (await this.syncBrowserClipboard()) === "sent";
+  }
+
+  private async syncBrowserClipboard(signal = this.connection.signal): Promise<ClipboardSyncResult> {
+    if (signal.aborted) return "failed";
+    if (typeof navigator === "undefined" || !navigator.clipboard) {
+      return "skipped";
     }
 
     if (typeof navigator.clipboard.read === "function") {
       try {
         const items = await navigator.clipboard.read();
-        if (signal.aborted) return false;
+        if (signal.aborted) return "failed";
         for (const item of items) {
           const pngBlob = await extractPngFromClipboardItem(item);
+          if (signal.aborted) return "failed";
           if (pngBlob) {
             if (pngBlob.size > MAX_CLIPBOARD_IMAGE_BYTES) {
               console.warn(
                 `[mirror-engine] skipped browser clipboard image: ${pngBlob.size} bytes exceeds ${MAX_CLIPBOARD_IMAGE_BYTES}-byte limit`,
               );
-              return false;
+              return "failed";
             }
             const bytes = new Uint8Array(await pngBlob.arrayBuffer());
-            if (signal.aborted) return false;
-            return await this.uploadClipboardImage(bytes);
+            if (signal.aborted) return "failed";
+            return this.syncImage(bytes, undefined, signal);
           }
         }
         for (const item of items) {
@@ -585,30 +616,29 @@ export class MirrorClient {
             const text = await (await item.getType("text/plain")).text();
             if (!signal.aborted && text && text !== this.lastSyncedClipboard) {
               this.sendClipboardText(text);
-              return true;
+              return "sent";
             }
-            return false;
+            return "skipped";
           }
         }
-        return false;
+        return "skipped";
       } catch {
         // Fall through to readText if rich clipboard read is denied or unsupported.
       }
     }
 
-    if (signal.aborted || !navigator.clipboard.readText) {
-      return false;
-    }
+    if (signal.aborted) return "failed";
+    if (!navigator.clipboard.readText) return "skipped";
     try {
       const text = await navigator.clipboard.readText();
       if (!signal.aborted && text && text !== this.lastSyncedClipboard) {
         this.sendClipboardText(text);
-        return true;
+        return "sent";
       }
     } catch {
       // Clipboard read permission may not be granted yet.
     }
-    return false;
+    return "skipped";
   }
 
   releaseAllModifiers(): void {
@@ -951,13 +981,24 @@ export class MirrorClient {
     );
   }
 
-  private async syncClipboardFromBrowserWithTimeout(timeoutMs: number): Promise<void> {
-    await Promise.race([
-      this.syncClipboardFromBrowser(),
-      new Promise<void>((resolve) => {
-        window.setTimeout(resolve, timeoutMs);
-      }),
-    ]);
+  private async syncClipboardFromBrowserWithTimeout(timeoutMs: number): Promise<boolean> {
+    const timeout = new AbortController();
+    const signal = AbortSignal.any([this.connection.signal, timeout.signal]);
+    let timer: number | undefined;
+    try {
+      const result = await Promise.race([
+        this.syncBrowserClipboard(signal),
+        new Promise<ClipboardSyncResult>((resolve) => {
+          timer = window.setTimeout(() => {
+            timeout.abort();
+            resolve("failed");
+          }, timeoutMs);
+        }),
+      ]);
+      return !signal.aborted && result !== "failed";
+    } finally {
+      window.clearTimeout(timer);
+    }
   }
 
   private handleBinaryMessage(buffer: ArrayBuffer): void {

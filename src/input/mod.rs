@@ -1,5 +1,5 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -61,6 +61,7 @@ pub enum InputEvent {
     UnicodeText {
         text: String,
     },
+    /// Release all held keys and pointer buttons, including modifiers.
     ReleaseAllModifiers,
 }
 
@@ -74,6 +75,80 @@ pub trait InputInjector: Send + Sync {
     /// Whether the platform permits event posting; this is not delivery confirmation.
     fn post_event_access(&self) -> Option<bool> {
         None
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum SessionState {
+    Registered,
+    Active,
+    Revoked,
+}
+
+/// One registration's authority to change host state. The pipeline and async tasks
+/// observe cancellation independently of the lock that orders injector operations.
+pub(crate) struct SessionInput {
+    pub id: u64,
+    injector: Arc<dyn InputInjector>,
+    state: RwLock<SessionState>,
+    stop_flag: AtomicBool,
+    stopped: tokio::sync::Notify,
+}
+
+impl SessionInput {
+    pub fn new(id: u64, injector: Arc<dyn InputInjector>) -> Self {
+        Self {
+            id,
+            injector,
+            state: RwLock::new(SessionState::Registered),
+            stop_flag: AtomicBool::new(false),
+            stopped: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.stop_flag.load(Ordering::Acquire)
+    }
+
+    pub async fn cancelled(&self) {
+        let stopped = self.stopped.notified();
+        if !self.is_cancelled() {
+            stopped.await;
+        }
+    }
+
+    pub fn start(&self, display_id: u32) -> bool {
+        let mut state = self.state.write().expect("session input lock poisoned");
+        if self.is_cancelled() || *state != SessionState::Registered {
+            return false;
+        }
+        self.injector.set_display(display_id);
+        self.injector.on_session_start();
+        *state = SessionState::Active;
+        true
+    }
+
+    /// Serialize injector calls and short state transitions with revocation.
+    pub fn with_active<T>(&self, operation: impl FnOnce(&dyn InputInjector) -> T) -> Option<T> {
+        let state = self.state.read().expect("session input lock poisoned");
+        (!self.is_cancelled() && *state == SessionState::Active)
+            .then(|| operation(self.injector.as_ref()))
+    }
+
+    pub fn set_display(&self, display_id: u32) {
+        self.with_active(|input| input.set_display(display_id));
+    }
+
+    pub fn revoke(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+        self.stopped.notify_waiters();
+        let mut state = self.state.write().expect("session input lock poisoned");
+        if std::mem::replace(&mut *state, SessionState::Revoked) == SessionState::Active {
+            if let Err(err) = self.injector.inject(InputEvent::ReleaseAllModifiers) {
+                tracing::warn!(session_id = self.id, error = %err, "failed to release session input");
+            }
+            self.injector.on_session_end();
+        }
     }
 }
 

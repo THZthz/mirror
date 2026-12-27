@@ -31,8 +31,99 @@ function createTestClient(options: Partial<MirrorClientOptions> = {}) {
 
 describe("MirrorClient clipboard image sync", () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("uploads identical image bytes once per viewer across reconnects", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+    const sockets: URL[] = [];
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", class {
+      constructor(url: string) { sockets.push(new URL(url)); }
+      close() {}
+    });
+    const client = createTestClient({ wsUrl: "wss://localhost/ws?mode=test" });
+    for (const index of [0, 1]) {
+      client.connect();
+      const viewer = sockets[index].searchParams.get("viewer");
+      expect(viewer).toBeTruthy();
+      expect(sockets[index].searchParams.get("mode")).toBe("test");
+      expect(await client.uploadClipboardImage(new Uint8Array([42]))).toBe(true);
+      expect(await client.uploadClipboardImage(new Uint8Array([42]))).toBe(false);
+      const upload = new URL(fetchMock.mock.calls[index][0], "https://localhost");
+      expect(upload.searchParams.get("viewer")).toBe(viewer);
+      client.disconnect();
+    }
+    expect(sockets[0].search).not.toBe(sockets[1].search);
+  });
+
+  it("cancels pending clipboard reads and resets text deduplication on direct reconnect", async () => {
+    const send = vi.fn();
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", class {
+      static OPEN = 1;
+      readyState = 1;
+      send = send;
+      close() {}
+    });
+    let finishRead!: (items: unknown[]) => void;
+    const read = vi.fn().mockImplementationOnce(() => new Promise((resolve) => {
+      finishRead = resolve;
+    })).mockRejectedValue(new Error("use text"));
+    vi.stubGlobal("navigator", { clipboard: { read, readText: async () => "same text" } });
+    const client = createTestClient({ wsUrl: "wss://localhost/ws" });
+    client.connect();
+    client.sendClipboardText("same text");
+    const pending = client.syncClipboardFromBrowser();
+    const transfer = client.uploadClipboardImage(new Uint8Array([1]), "image");
+    const signal = fetchMock.mock.calls[0][1].signal;
+    client.connect();
+    expect(signal.aborted).toBe(true);
+    finishRead([{ types: ["image/png"], getType: async () => new Blob(["prior image"]) }]);
+    expect(await pending).toBe(false);
+    expect(await transfer).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(await client.syncClipboardFromBrowser()).toBe(true);
+    expect(await client.syncClipboardFromBrowser()).toBe(false);
+    expect(send).toHaveBeenCalledTimes(2);
+    client.disconnect();
+  });
+
+  it("permits a deduplicated paste but cancels a rejected image upload", async () => {
+    vi.stubGlobal("window", globalThis);
+    const fetchMock = vi.fn().mockResolvedValueOnce({ ok: false, status: 409 }).mockResolvedValue({ ok: true });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("navigator", { clipboard: { read: async () => [
+      { types: ["image/png"], getType: async () => new Blob(["png"]) },
+    ] } });
+    const client = createTestClient();
+    const paste = () => client["syncClipboardFromBrowserWithTimeout"](1500);
+    expect(await paste()).toBe(false);
+    expect(await paste()).toBe(true);
+    expect(await paste()).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("discards a clipboard read that resolves after the paste timeout", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("window", globalThis);
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    let finishRead!: (items: unknown[]) => void;
+    const read = () => new Promise((resolve) => { finishRead = resolve; });
+    vi.stubGlobal("navigator", { clipboard: { read } });
+    const client = createTestClient();
+    const paste = client["syncClipboardFromBrowserWithTimeout"](100);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await paste).toBe(false);
+    const getType = vi.fn(async () => new Blob(["image"]));
+    finishRead([{ types: ["image/png"], getType }]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getType).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("resets lastSyncedImageFingerprint on clipboard_image_ready so the same image can be re-uploaded", async () => {

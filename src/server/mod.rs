@@ -1,10 +1,14 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::{
     Extension, Json, Router,
     body::Bytes,
-    extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Query, Request, State, WebSocketUpgrade},
+    extract::{
+        ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, Query, Request, State,
+        WebSocketUpgrade,
+    },
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -18,10 +22,13 @@ use crate::capture::{
     CaptureError, CaptureObservation, CaptureSource, CaptureStatus, ObservedCapture,
     SyntheticFrameSource,
 };
-use crate::clipboard::{ClipboardImageStore, ClipboardProvider, InMemoryClipboard, MAX_CLIPBOARD_IMAGE_BYTES, is_valid_png};
+use crate::clipboard::{
+    ClipboardImageStore, ClipboardProvider, ClipboardWriteError, InMemoryClipboard,
+    MAX_CLIPBOARD_IMAGE_BYTES, PreparedImage,
+};
 use crate::config::Config;
-use crate::input::{InputInjector, ObservedInputInjector, RecordingInputSink};
-use crate::transport::{SessionParams, run_wss_session};
+use crate::input::{InputInjector, ObservedInputInjector, RecordingInputSink, SessionInput};
+use crate::transport::{SessionParams, run_wss_session, start_session_resource};
 
 pub mod auth;
 pub mod login_log;
@@ -171,9 +178,14 @@ impl SessionBackend for SyntheticSessionBackend {
     }
 }
 
+#[derive(Deserialize)]
+struct ViewerQuery {
+    viewer: Option<String>,
+}
+
 struct ActiveSession {
-    id: u64,
-    cancel_tx: watch::Sender<bool>,
+    input: Arc<SessionInput>,
+    viewer: Option<String>,
     done_rx: watch::Receiver<bool>,
     capture_observation: Arc<CaptureObservation>,
 }
@@ -187,7 +199,7 @@ pub struct AppState {
     clipboard_images: Arc<ClipboardImageStore>,
     login_semaphore: Arc<Semaphore>,
     active_session: Mutex<Option<ActiveSession>>,
-    next_session_id: std::sync::atomic::AtomicU64,
+    registration: Arc<AtomicU64>,
 }
 
 impl AppState {
@@ -214,28 +226,43 @@ impl AppState {
             clipboard_images: Arc::new(ClipboardImageStore::new()),
             login_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_LOGINS)),
             active_session: Mutex::new(None),
-            next_session_id: std::sync::atomic::AtomicU64::new(1),
+            registration: Arc::new(AtomicU64::new(0)),
         })
     }
 
-    /// Preempts any currently active streaming session, holding the session lock across the
-    /// entire preempt-wait-register sequence so concurrent connectors cannot overlap.
+    /// Revoke the previous owner and publish the new registration atomically.
+    /// Uploads can proceed while capture resources are being handed over.
     async fn register_session(
         &self,
+        viewer: Option<String>,
     ) -> (
-        u64,
-        watch::Receiver<bool>,
+        Arc<SessionInput>,
         watch::Sender<bool>,
         Arc<CaptureObservation>,
     ) {
         let mut guard = self.active_session.lock().await;
 
-        if let Some(mut prev) = guard.take() {
+        let previous = guard.take();
+        if let Some(prev) = &previous {
+            prev.input.revoke();
+        }
+        let session_id = self.registration.fetch_add(1, Ordering::Release) + 1;
+        let (done_tx, done_rx) = watch::channel(false);
+        let capture_observation = Arc::new(CaptureObservation::default());
+        let input = Arc::new(SessionInput::new(session_id, self.observed_input.clone()));
+        *guard = Some(ActiveSession {
+            input: Arc::clone(&input),
+            viewer,
+            done_rx,
+            capture_observation: capture_observation.clone(),
+        });
+        drop(guard);
+
+        if let Some(mut prev) = previous {
             let wait_start = std::time::Instant::now();
-            let cancel_sent = prev.cancel_tx.send(true).is_ok();
             info!(
-                prev_session_id = prev.id,
-                cancel_sent, "preempting existing active streaming session"
+                prev_session_id = prev.input.id,
+                "preempting existing active streaming session"
             );
             if self.config.notify_on_login && !self.config.synthetic {
                 notify::notify_security_event(
@@ -243,53 +270,41 @@ impl AppState {
                     "A new remote connection replaced the active desktop session.",
                 );
             }
-            let wait_result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                while !*prev.done_rx.borrow() {
-                    if prev.done_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            })
+            let wait_result = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                prev.done_rx.wait_for(|done| *done),
+            )
             .await;
             let waited_ms = wait_start.elapsed().as_millis() as u64;
             match wait_result {
-                Ok(()) => info!(
-                    prev_session_id = prev.id,
+                Ok(_) => info!(
+                    prev_session_id = prev.input.id,
                     waited_ms, "previous streaming session stopped before replacement"
                 ),
                 Err(_) => warn!(
-                    prev_session_id = prev.id,
+                    prev_session_id = prev.input.id,
                     waited_ms,
                     "timed out waiting for previous streaming session to stop; proceeding with replacement"
                 ),
             }
         }
 
-        let session_id = self
-            .next_session_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let (done_tx, done_rx) = watch::channel(false);
-        let capture_observation = Arc::new(CaptureObservation::default());
-        *guard = Some(ActiveSession {
-            id: session_id,
-            cancel_tx,
-            done_rx,
-            capture_observation: capture_observation.clone(),
-        });
         info!(session_id, "registered active streaming session");
-        if self.config.notify_on_login && !self.config.synthetic {
+        if !input.is_cancelled() && self.config.notify_on_login && !self.config.synthetic {
             notify::notify_security_event(
                 "Mirror Session Connected",
                 &format!("Remote desktop session #{session_id} is now active."),
             );
         }
-        (session_id, cancel_rx, done_tx, capture_observation)
+        (input, done_tx, capture_observation)
     }
 
     async fn clear_session(&self, session_id: u64) {
         let mut guard = self.active_session.lock().await;
-        if guard.as_ref().is_some_and(|session| session.id == session_id) {
+        if let Some(session) = guard.as_ref()
+            && session.input.id == session_id
+        {
+            session.input.revoke();
             *guard = None;
         }
     }
@@ -433,20 +448,12 @@ async fn get_clipboard_image_handler(
         Some((cached.id, cached.png))
     } else if query.id.is_none() {
         let clipboard = state.backend.clipboard();
-        let host_png = tokio::task::spawn_blocking(move || clipboard.read_image_png())
+        let images = Arc::clone(&state.clipboard_images);
+        tokio::task::spawn_blocking(move || images.read_host_image(clipboard.as_ref()))
             .await
             .ok()
-            .flatten();
-        host_png.map(|png| {
-            let bytes = Bytes::from(png);
-            let id = state
-                .clipboard_images
-                .store_host_image(bytes.clone())
-                .map(|(id, _)| id)
-                .or_else(|| state.clipboard_images.get(None).map(|c| c.id))
-                .unwrap_or(0);
-            (id, bytes)
-        })
+            .flatten()
+            .map(|cached| (cached.id, cached.png))
     } else {
         None
     };
@@ -468,45 +475,64 @@ async fn get_clipboard_image_handler(
     response
 }
 
+fn upload_error(status: StatusCode) -> Response {
+    let error = match status {
+        StatusCode::BAD_REQUEST => "invalid or oversized PNG clipboard image",
+        StatusCode::CONFLICT => "clipboard upload does not belong to the active viewer",
+        _ => "failed to write image to host clipboard",
+    };
+    (
+        status,
+        Json(ErrorResponse {
+            error: error.into(),
+        }),
+    )
+        .into_response()
+}
+
 async fn post_clipboard_image_handler(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
+    Query(query): Query<ViewerQuery>,
+    request: Request,
 ) -> Response {
-    if !state.auth.is_authenticated(&headers) {
+    if !state.auth.is_authenticated(request.headers()) {
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     }
-    if body.is_empty() || body.len() > MAX_CLIPBOARD_IMAGE_BYTES || !is_valid_png(&body) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "invalid or oversized PNG clipboard image".to_owned(),
-            }),
+    // Bind even a slow request body to the registration that received its headers.
+    let registration = Arc::clone(&state.registration);
+    let (owner, generation) = {
+        let active = state.active_session.lock().await;
+        if active.as_ref().and_then(|s| s.viewer.as_ref()) != query.viewer.as_ref() {
+            return upload_error(StatusCode::CONFLICT);
+        }
+        (
+            active.as_ref().map(|s| Arc::clone(&s.input)),
+            registration.load(Ordering::Acquire),
         )
-            .into_response();
-    }
-
-    let pending_digest = state.clipboard_images.mark_client_upload_digest(&body);
-    let clipboard = state.backend.clipboard();
-    let payload_for_write = body.clone();
-    let wrote = tokio::task::spawn_blocking(move || clipboard.write_image_png(&payload_for_write))
-        .await
-        .unwrap_or(false);
-    if !wrote {
-        state
-            .clipboard_images
-            .clear_client_upload_digest(pending_digest);
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: "failed to write image to host clipboard".to_owned(),
-            }),
-        )
-            .into_response();
-    }
-
+    };
+    let body = match Bytes::from_request(request, &state).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
     let byte_len = body.len();
-    let image_id = state.clipboard_images.record_client_upload(body);
+    let image = match tokio::task::spawn_blocking(move || PreparedImage::new(body)).await {
+        Ok(Some(image)) => image,
+        Ok(None) => return upload_error(StatusCode::BAD_REQUEST),
+        Err(_) => return upload_error(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    let current = move || {
+        owner.as_ref().is_none_or(|input| !input.is_cancelled())
+            && registration.load(Ordering::Acquire) == generation
+    };
+    let result = state
+        .clipboard_images
+        .write_client_image(state.backend.clipboard(), image, current)
+        .await;
+    let image_id = match result {
+        Ok(id) => id,
+        Err(ClipboardWriteError::Superseded) => return upload_error(StatusCode::CONFLICT),
+        Err(ClipboardWriteError::Failed) => return upload_error(StatusCode::INTERNAL_SERVER_ERROR),
+    };
     let mut response = (
         StatusCode::OK,
         Json(ClipboardImageUploadResponse { image_id, byte_len }),
@@ -743,7 +769,11 @@ fn format_capture_close_reason(err: &CaptureError) -> String {
     crate::protocol::truncate_utf8_at_char_boundary(&raw, 123).to_owned()
 }
 
-async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
+async fn ws_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ViewerQuery>,
+    req: Request,
+) -> Response {
     let (mut parts, _body) = req.into_parts();
 
     if !validate_websocket_origin(&parts.headers) {
@@ -762,55 +792,32 @@ async fn ws_handler(State(state): State<Arc<AppState>>, req: Request) -> Respons
         Err(rejection) => return rejection.into_response(),
     };
 
-    let state_for_session = Arc::clone(&state);
     ws.on_upgrade(move |socket| async move {
-        let (session_id, cancel_rx, done_tx, capture_observation) =
-            state_for_session.register_session().await;
-
-        let capture = match state_for_session
-            .backend
-            .create_capture(&state_for_session.config)
-        {
-            Ok(cap) => cap,
-            Err(err) => {
-                let reason = format_capture_close_reason(&err);
-                warn!(
-                    session_id,
-                    error = %err,
-                    close_reason = %reason,
-                    "failed to start capture source; closing WebSocket with error reason"
-                );
-                let mut socket = socket;
-                let frame = axum::extract::ws::CloseFrame {
-                    code: axum::extract::ws::close_code::ERROR,
-                    reason: reason.into(),
-                };
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    socket.send(axum::extract::ws::Message::Close(Some(frame))),
-                )
-                .await;
-                let _ = done_tx.send(true);
-                state_for_session.clear_session(session_id).await;
-                return;
-            }
-        };
-
-        let input: Arc<dyn InputInjector> = state_for_session.observed_input.clone();
-        let clipboard = state_for_session.backend.clipboard();
-        let params = SessionParams {
-            fps: state_for_session.config.fps,
-            bitrate_kbps: state_for_session.config.bitrate_kbps,
-            max_bitrate_kbps: state_for_session.config.max_bitrate_kbps,
-            allow_software_fallback: state_for_session.backend.allow_software_encoder_fallback(),
-        };
-
-        let capture = Box::new(ObservedCapture::new(capture, capture_observation));
-        let clipboard_images = Arc::clone(&state_for_session.clipboard_images);
-        run_wss_session(socket, capture, input, clipboard, clipboard_images, params, cancel_rx).await;
+        let (input, done_tx, capture_observation) = state.register_session(query.viewer).await;
+        let session_id = input.id;
+        let capture_state = Arc::clone(&state);
+        let capture = start_session_resource(socket, &input, move || {
+            capture_state
+                .backend
+                .create_capture(&capture_state.config)
+                .map_err(|err| format_capture_close_reason(&err))
+        })
+        .await;
+        if let Some((socket, capture)) = capture {
+            let clipboard = state.backend.clipboard();
+            let params = SessionParams {
+                fps: state.config.fps,
+                bitrate_kbps: state.config.bitrate_kbps,
+                max_bitrate_kbps: state.config.max_bitrate_kbps,
+                allow_software_fallback: state.backend.allow_software_encoder_fallback(),
+            };
+            let capture = Box::new(ObservedCapture::new(capture, capture_observation));
+            let clipboard_images = Arc::clone(&state.clipboard_images);
+            run_wss_session(socket, capture, input, clipboard, clipboard_images, params).await;
+        }
         info!(session_id, "streaming session disconnected");
         let _ = done_tx.send(true);
-        state_for_session.clear_session(session_id).await;
+        state.clear_session(session_id).await;
     })
 }
 
@@ -1176,39 +1183,193 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clipboard_uploads_follow_registered_viewer_even_during_startup() {
+        let backend = Arc::new(SyntheticSessionBackend::new(640, 360));
+        let state = AppState::new(test_config(), backend.clone());
+        let cookie = state.auth.issue_session_cookie();
+        let cookie = cookie.split(';').next().unwrap();
+        let app = Router::new()
+            .route("/api/clipboard/image", post(post_clipboard_image_handler))
+            .with_state(state.clone());
+        let upload = async |query: &str| {
+            app.clone()
+                .oneshot(
+                    Request::post(format!("/api/clipboard/image{query}"))
+                        .header(header::COOKIE, cookie)
+                        .body(Body::from(&b"\x89PNG\r\n\x1a\nimage"[..]))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        };
+        assert_eq!(upload("").await, StatusCode::OK);
+        assert_eq!(upload("?viewer=missing").await, StatusCode::CONFLICT);
+        let (legacy, _done, _) = state.register_session(None).await;
+        assert_eq!(upload("").await, StatusCode::OK);
+        assert!(legacy.start(1));
+        assert_eq!(upload("").await, StatusCode::OK);
+        assert_eq!(upload("?viewer=missing").await, StatusCode::CONFLICT);
+        state.clear_session(legacy.id).await;
+
+        let (viewer, _done, _) = state.register_session(Some("current".into())).await;
+        assert_eq!(upload("").await, StatusCode::CONFLICT);
+        assert_eq!(upload("?viewer=other").await, StatusCode::CONFLICT);
+        assert_eq!(upload("?viewer=current").await, StatusCode::OK);
+        assert_eq!(backend.input_sink.session_starts(), 1);
+        assert!(viewer.start(1));
+        assert_eq!(upload("").await, StatusCode::CONFLICT);
+        assert_eq!(upload("?viewer=current").await, StatusCode::OK);
+        assert_eq!(state.clipboard_images.lock().write_epoch, 5);
+    }
+
+    #[tokio::test]
+    async fn slow_upload_body_cannot_cross_registrations_with_the_same_viewer_id() {
+        let backend = Arc::new(SyntheticSessionBackend::new(640, 360));
+        let state = AppState::new(test_config(), backend.clone());
+        let app = Router::new()
+            .route("/api/clipboard/image", post(post_clipboard_image_handler))
+            .with_state(state.clone());
+        let (_, done, _) = state.register_session(Some("tab".into())).await;
+        let (started, reading) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        let body = Body::from_stream(futures_util::stream::once(async move {
+            started.send(()).unwrap();
+            wait.await.unwrap();
+            Ok::<_, std::io::Error>(Bytes::from_static(b"\x89PNG\r\n\x1a\nslow"))
+        }));
+        let upload = tokio::spawn(
+            app.oneshot(
+                Request::post("/api/clipboard/image?viewer=tab")
+                    .header(
+                        header::COOKIE,
+                        state.auth.issue_session_cookie().split(';').next().unwrap(),
+                    )
+                    .body(body)
+                    .unwrap(),
+            ),
+        );
+        reading.await.unwrap();
+        done.send(true).unwrap();
+        let (_current, _done, _) = state.register_session(Some("tab".into())).await;
+        resume.send(()).unwrap();
+        assert_eq!(
+            upload.await.unwrap().unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(backend.clipboard.change_count(), 0);
+        assert!(state.clipboard_images.get(None).is_none());
+    }
+
+    #[tokio::test]
+    async fn timed_out_viewer_cannot_release_input_or_upload_to_the_replacement_session() {
+        use crate::input::InputEvent;
+
+        let backend = Arc::new(SyntheticSessionBackend::new(640, 360));
+        let state = AppState::new(test_config(), backend.clone());
+        let cookie = state.auth.issue_session_cookie();
+        let cookie = cookie.split(';').next().unwrap();
+        let app = Router::new()
+            .route("/api/clipboard/image", post(post_clipboard_image_handler))
+            .with_state(state.clone());
+        let upload = |viewer: &str, png: &'static [u8]| {
+            app.clone().oneshot(
+                Request::post(format!("/api/clipboard/image?viewer={viewer}"))
+                    .header(header::COOKIE, cookie)
+                    .body(Body::from(png))
+                    .unwrap(),
+            )
+        };
+        let (first, _stalled, _) = state.register_session(Some("first".into())).await;
+        assert!(first.start(1));
+        let press = |session: &SessionInput, code: &str| {
+            session
+                .with_active(|injector| {
+                    injector
+                        .inject(InputEvent::Key {
+                            code: code.into(),
+                            pressed: true,
+                        })
+                        .unwrap();
+                })
+                .unwrap();
+        };
+        press(&first, "ShiftLeft");
+        let (second, _done, _) = state.register_session(Some("second".into())).await;
+        assert!(first.is_cancelled());
+        assert!(second.id > first.id);
+        assert!(second.start(2));
+        press(&second, "KeyA");
+        assert!(!first.start(1));
+        first.revoke();
+        assert!(
+            first
+                .with_active(|input| input.inject(InputEvent::ReleaseAllModifiers))
+                .is_none()
+        );
+        assert_eq!(
+            backend.input_sink.snapshot(),
+            [
+                InputEvent::Key {
+                    code: "ShiftLeft".into(),
+                    pressed: true
+                },
+                InputEvent::ReleaseAllModifiers,
+                InputEvent::Key {
+                    code: "KeyA".into(),
+                    pressed: true
+                },
+            ]
+        );
+        assert_eq!(backend.input_sink.session_ends(), 1);
+
+        let active_png = b"\x89PNG\r\n\x1a\nactive";
+        assert_eq!(
+            upload("second", active_png).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            upload("first", b"\x89PNG\r\n\x1a\nstale")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(backend.clipboard.read_image_png().unwrap(), active_png);
+        assert_eq!(state.clipboard_images.lock().write_epoch, 1);
+        assert_eq!(
+            state.clipboard_images.get(None).unwrap().png.as_ref(),
+            active_png
+        );
+        state.clear_session(second.id).await;
+    }
+
+    #[tokio::test]
     async fn register_session_serializes_concurrent_preemption() {
         let backend = Arc::new(SyntheticSessionBackend::new(640, 360));
         let state = AppState::new(test_config(), backend);
 
-        let (id1, mut cancel1, done1, _) = state.register_session().await;
-        assert_eq!(id1, 1);
+        let (input1, done1, _) = state.register_session(None).await;
+        assert_eq!(input1.id, 1);
 
-        let s2 = Arc::clone(&state);
-        let s3 = Arc::clone(&state);
-        let h2 = tokio::spawn(async move { s2.register_session().await });
-        let h3 = tokio::spawn(async move { s3.register_session().await });
+        let mut connectors = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            let state = Arc::clone(&state);
+            connectors.spawn(async move { state.register_session(None).await });
+        }
 
         // First session receives cancel before either waiter can replace it.
-        cancel1.changed().await.unwrap();
-        assert!(*cancel1.borrow());
+        input1.cancelled().await;
+        assert!(input1.is_cancelled());
         let _ = done1.send(true);
 
-        let (id2, mut cancel2, done2, _) = h2.await.unwrap();
-        // Release the second session promptly if the third task is preempting it.
-        let (id3, cancel3, done3, _) = tokio::join!(async {
-            if !*cancel2.borrow() {
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_millis(200), cancel2.changed())
-                        .await;
-            }
-            let _ = done2.send(true);
-            h3.await.unwrap()
-        })
-        .0;
-
-        assert_ne!(id2, id3);
-        assert!(id2 >= 2 && id3 >= 2);
-        drop(cancel3);
+        let (input2, done2, _) = connectors.join_next().await.unwrap().unwrap();
+        input2.cancelled().await;
+        let _ = done2.send(true);
+        let (input3, done3, _) = connectors.join_next().await.unwrap().unwrap();
+        assert!(input2.id > input1.id);
+        assert!(input3.id > input2.id);
+        assert!(!input3.is_cancelled());
         let _ = done3.send(true);
     }
 
@@ -1282,20 +1443,28 @@ mod tests {
 
     #[tokio::test]
     async fn clear_session_only_removes_matching_session_id() {
-        let state = AppState::new(test_config(), Arc::new(SyntheticSessionBackend::new(640, 360)));
-        let (first_id, _first_cancel, first_done, _) = state.register_session().await;
+        let state = AppState::new(
+            test_config(),
+            Arc::new(SyntheticSessionBackend::new(640, 360)),
+        );
+        let (first, first_done, _) = state.register_session(None).await;
         let _ = first_done.send(true);
-        state.clear_session(first_id).await;
+        state.clear_session(first.id).await;
         assert!(state.active_session.lock().await.is_none());
 
-        let (second_id, _second_cancel, _second_done, _) = state.register_session().await;
+        let (second, _second_done, _) = state.register_session(None).await;
         // Clearing an older id must not disturb the newer active session.
-        state.clear_session(first_id).await;
+        state.clear_session(first.id).await;
         assert_eq!(
-            state.active_session.lock().await.as_ref().map(|s| s.id),
-            Some(second_id)
+            state
+                .active_session
+                .lock()
+                .await
+                .as_ref()
+                .map(|s| s.input.id),
+            Some(second.id)
         );
-        state.clear_session(second_id).await;
+        state.clear_session(second.id).await;
         assert!(state.active_session.lock().await.is_none());
     }
 

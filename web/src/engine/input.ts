@@ -51,7 +51,8 @@ export interface InputCaptureOptions {
   onEvent: (event: ClientInputEvent) => void;
   isPaused: () => boolean;
   getModifierMode?: () => EffectiveModifierMode;
-  onBeforePaste?: () => Promise<void>;
+  /** Return false to cancel the shortcut when clipboard transfer fails. */
+  onBeforePaste?: () => Promise<boolean | void>;
   onFocusSyncClipboard?: () => void;
 }
 
@@ -66,7 +67,7 @@ export class InputCaptureController {
   private readonly onEvent: (event: ClientInputEvent) => void;
   private readonly isPaused: () => boolean;
   private readonly getModifierMode: () => EffectiveModifierMode;
-  private readonly onBeforePaste?: () => Promise<void>;
+  private readonly onBeforePaste?: () => Promise<boolean | void>;
   private readonly onFocusSyncClipboard?: () => void;
   private readonly activeRemappedKeys = new Map<string, string>();
   private readonly pendingPasteKeys = new Map<
@@ -296,6 +297,10 @@ export class InputCaptureController {
     const mapped = remapKeyboardCode(e.code, mode);
     e.preventDefault();
 
+    if (e.repeat && (this.pendingPasteKeys.has(e.code) || this.suppressedKeyUps.has(e.code))) {
+      return;
+    }
+
     // Sync browser clipboard to macOS immediately before forwarding Cmd+V, while keeping
     // KeyV keydown/keyup strictly ordered even if the user releases V during the async sync.
     if (!e.repeat && mapped === "KeyV" && this.isRemoteCommandHeld() && this.onBeforePaste) {
@@ -308,17 +313,21 @@ export class InputCaptureController {
         queuedModifierKeyUps: [],
       });
       console.debug("[mirror-input] deferring Cmd+V keydown until clipboard sync completes");
-      void this.onBeforePaste().finally(() => {
+      void this.onBeforePaste().catch(() => false).then((ready) => {
         const pending = this.pendingPasteKeys.get(e.code);
         if (!pending || pending.token !== token) {
           console.debug("[mirror-input] skipping stale or cleared deferred Cmd+V keydown");
           return;
         }
         this.pendingPasteKeys.delete(e.code);
-        this.onEvent({ type: "key", code: pending.mapped, pressed: true });
-        if (pending.releaseQueued) {
-          console.debug("[mirror-input] flushing queued Cmd+V keyup after delayed keydown");
-          this.onEvent({ type: "key", code: pending.mapped, pressed: false });
+        if (ready === false) {
+          this.activeRemappedKeys.delete(e.code);
+          if (!pending.releaseQueued) this.suppressedKeyUps.add(e.code);
+        } else {
+          this.onEvent({ type: "key", code: pending.mapped, pressed: true });
+          if (pending.releaseQueued) {
+            this.onEvent({ type: "key", code: pending.mapped, pressed: false });
+          }
         }
         for (const mod of pending.queuedModifierKeyUps) {
           console.debug("[mirror-input] flushing queued modifier keyup after delayed Cmd+V");

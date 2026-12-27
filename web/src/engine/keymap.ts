@@ -28,6 +28,12 @@ export function resolveModifierMode(
   return setting;
 }
 
+function normalizeMetaCode(code: string): string {
+  if (code === "OSLeft") return "MetaLeft";
+  if (code === "OSRight") return "MetaRight";
+  return code;
+}
+
 /**
  * Remaps browser `KeyboardEvent.code` modifier keys for Windows/Linux clients controlling macOS.
  *
@@ -35,7 +41,8 @@ export function resolveModifierMode(
  * - `win_alt_to_cmd`: Alt -> Cmd (Meta), Win/Super (Meta) -> Option (Alt), Ctrl -> Control
  * - `passthrough`: 1:1 macOS mapping
  */
-export function remapKeyboardCode(code: string, mode: EffectiveModifierMode): string {
+export function remapKeyboardCode(rawCode: string, mode: EffectiveModifierMode): string {
+  const code = normalizeMetaCode(rawCode);
   if (mode === "passthrough") {
     return code;
   }
@@ -69,5 +76,6 @@ export function remapKeyboardCode(code: string, mode: EffectiveModifierMode): st
 }
 
 export function isRemoteCommandCode(remappedCode: string): boolean {
-  return remappedCode === "MetaLeft" || remappedCode === "MetaRight";
+  const code = normalizeMetaCode(remappedCode);
+  return code === "MetaLeft" || code === "MetaRight";
 }
