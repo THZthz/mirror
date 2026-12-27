@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RenderDiagnostics } from "../engine";
+import { MODIFIER_MAP_SETTINGS, type RenderDiagnostics } from "../engine";
 import {
+  CONFIRM_BEFORE_UNLOAD_STORAGE_KEY,
   IMAGE_ENHANCEMENT_STORAGE_KEY,
   MAX_TRAFFIC_SAMPLES,
+  MODIFIER_MODE_STORAGE_KEY,
+  loadConfirmBeforeUnload,
   loadImageEnhancementPreferences,
+  loadModifierMode,
   normalizeCasSharpness,
   saveImageEnhancementPreferences,
   useMirrorStore,
@@ -32,6 +36,88 @@ function createMemoryStorage(): Storage {
     },
   };
 }
+
+describe("useMirrorStore keyboard preferences", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    useMirrorStore.setState(useMirrorStore.getInitialState());
+  });
+
+  it("defaults to Auto and enables the close guard when storage is missing or malformed", () => {
+    expect(useMirrorStore.getInitialState()).toMatchObject({ modifierMode: "auto", confirmBeforeUnload: true });
+    const storage = createMemoryStorage();
+    vi.stubGlobal("localStorage", storage);
+    for (const invalid of ["", "unknown", "null", "0", "{", '"false"']) {
+      storage.setItem(MODIFIER_MODE_STORAGE_KEY, invalid);
+      storage.setItem(CONFIRM_BEFORE_UNLOAD_STORAGE_KEY, invalid);
+      expect(loadModifierMode()).toBe("auto");
+      expect(loadConfirmBeforeUnload()).toBe(true);
+    }
+  });
+
+  it("persists each preset and the close guard independently of session state", () => {
+    const storage = createMemoryStorage();
+    vi.stubGlobal("localStorage", storage);
+    const store = useMirrorStore.getState();
+    store.setConfirmBeforeUnload(false);
+    expect(storage.getItem(CONFIRM_BEFORE_UNLOAD_STORAGE_KEY)).toBe("false");
+    for (const mode of MODIFIER_MAP_SETTINGS) {
+      store.setModifierMode(mode);
+      expect(storage.getItem(MODIFIER_MODE_STORAGE_KEY)).toBe(mode);
+      expect(loadModifierMode()).toBe(mode);
+      expect(loadConfirmBeforeUnload()).toBe(false);
+    }
+    store.setModifierMode("win_left_ctrl_to_cmd");
+    store.setKeyboardMenuOpen(true);
+    store.setFullscreen(true);
+    store.setKeyboardLockState("locked");
+    store.endSession();
+    expect(storage.length).toBe(2);
+    expect(useMirrorStore.getState()).toMatchObject({
+      modifierMode: "win_left_ctrl_to_cmd", confirmBeforeUnload: false, keyboardMenuOpen: false,
+      fullscreen: false, keyboardLockState: "inactive", keyboardLocked: false,
+    });
+    store.setConfirmBeforeUnload(true);
+    expect(loadConfirmBeforeUnload()).toBe(true);
+    expect(loadModifierMode()).toBe("win_left_ctrl_to_cmd");
+  });
+
+  it("applies changes in memory when storage denies reads and writes", () => {
+    vi.stubGlobal("localStorage", {
+      getItem() { throw new Error("SecurityError"); },
+      setItem() { throw new Error("QuotaExceededError"); },
+    });
+    expect(loadModifierMode()).toBe("auto");
+    expect(loadConfirmBeforeUnload()).toBe(true);
+    const store = useMirrorStore.getState();
+    store.setModifierMode("win_left_ctrl_to_cmd");
+    store.setConfirmBeforeUnload(false);
+    expect(useMirrorStore.getState()).toMatchObject({
+      modifierMode: "win_left_ctrl_to_cmd", confirmBeforeUnload: false,
+    });
+  });
+
+  it("initializes and updates preferences when accessing localStorage itself throws", async () => {
+    vi.stubGlobal("localStorage", undefined);
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      get() { throw new DOMException("Storage denied", "SecurityError"); },
+    });
+    vi.resetModules();
+    const { useMirrorStore: isolated } = await import("./useMirrorStore");
+    expect(isolated.getState()).toMatchObject({
+      scalingMode: "auto", casSharpness: 0.25, modifierMode: "auto", confirmBeforeUnload: true,
+    });
+    const store = isolated.getState();
+    store.setScalingMode("lanczos2");
+    store.setCasSharpness(0.5);
+    store.setModifierMode("win_left_ctrl_to_cmd");
+    store.setConfirmBeforeUnload(false);
+    expect(isolated.getState()).toMatchObject({
+      scalingMode: "lanczos2", casSharpness: 0.5, modifierMode: "win_left_ctrl_to_cmd", confirmBeforeUnload: false,
+    });
+  });
+});
 
 describe("useMirrorStore image enhancement persistence & diagnostics", () => {
   afterEach(() => {
@@ -203,6 +289,37 @@ describe("useMirrorStore image enhancement persistence & diagnostics", () => {
 describe("useMirrorStore session lifecycle", () => {
   afterEach(() => {
     useMirrorStore.setState(useMirrorStore.getInitialState());
+  });
+
+  it("switches between Settings and the keyboard menu in a single update in either direction", () => {
+    const store = useMirrorStore.getState();
+    const transitions: boolean[][] = [];
+    const unsubscribe = useMirrorStore.subscribe(({ settingsOpen, keyboardMenuOpen }) => {
+      transitions.push([settingsOpen, keyboardMenuOpen]);
+    });
+    store.setSettingsOpen(true);
+    store.setKeyboardMenuOpen(true);
+    store.setSettingsOpen(true);
+    unsubscribe();
+    expect(transitions).toEqual([[true, false], [false, true], [true, false]]);
+  });
+
+  it("keeps keyboard lock state and its compatibility flag in sync", () => {
+    const store = useMirrorStore.getState();
+    store.setFullscreen(true);
+    for (const state of ["locked", "failed", "unsupported", "inactive"] as const) {
+      store.setKeyboardLockState(state);
+      expect(useMirrorStore.getState()).toMatchObject({
+        keyboardLockState: state, keyboardLocked: state === "locked",
+      });
+    }
+    store.setKeyboardLocked(true);
+    expect(useMirrorStore.getState().keyboardLockState).toBe("locked");
+    store.setKeyboardLocked(false);
+    expect(useMirrorStore.getState().keyboardLockState).toBe("inactive");
+    store.setKeyboardLocked(true);
+    store.setFullscreen(false);
+    expect(useMirrorStore.getState()).toMatchObject({ keyboardLockState: "inactive", keyboardLocked: false });
   });
 
   it("clears session data on takeover and preserves the viewer's stream preferences", () => {

@@ -30,6 +30,9 @@ function isDirectUnicodeKey(key: string): boolean {
 // Indexed by PointerEvent.button. The buttons mask puts right before middle.
 const BUTTON_MASKS = [1, 4, 2, 8, 16, 32];
 
+// Windows may identify a synthetic Left Ctrl only on the following AltGraph event.
+const ALTGR_PREFIX_WAIT_MS = 30;
+
 const META_CODES = ["MetaLeft", "MetaRight", "OSLeft", "OSRight"];
 const MODIFIERS = [
   { flag: "ctrlKey", codes: ["ControlLeft", "ControlRight"] },
@@ -81,6 +84,8 @@ export interface InputCaptureOptions {
   onEvent: (event: ClientInputEvent) => void;
   isPaused: () => boolean;
   getModifierMode?: () => EffectiveModifierMode;
+  /** Reserve Ctrl+Alt+Shift+K for the local keyboard menu. */
+  onToggleKeyboardMenu?: () => void;
   /** Return false to cancel the shortcut when clipboard transfer fails. */
   onBeforePaste?: () => Promise<boolean | void>;
   onFocusSyncClipboard?: () => void;
@@ -97,11 +102,16 @@ export class InputCaptureController {
   private readonly onEvent: (event: ClientInputEvent) => void;
   private readonly isPaused: () => boolean;
   private readonly getModifierMode: () => EffectiveModifierMode;
+  private readonly onToggleKeyboardMenu?: () => void;
   private readonly onBeforePaste?: () => Promise<boolean | void>;
   private readonly onFocusSyncClipboard?: () => void;
-  // Physical state advances at capture time, even while delivery is waiting for a paste.
+  // Local dialogs release remote keys but do not interrupt observation of physical sides.
+  private readonly observedPhysicalModifiers = new Set<string>();
+  // Remote key ownership advances at capture time, even while delivery is waiting for a paste.
   private readonly activeKeys = new Map<string, HeldKey>();
-  private readonly transmittedKeys = new Set<string>();
+  private pendingControl: { key: HeldKey; timer: ReturnType<typeof setTimeout> } | null = null;
+  // Several physical keys can hold the same remote key, including Right Ctrl and Right Win.
+  private readonly transmittedKeys = new Map<string, Set<string>>();
   private readonly commandChordKeys = new Set<HeldKey>();
   private readonly suppressedKeyUps = new Set<string>();
   private readonly activePointers = new Map<number, { buttons: number; point: NormalizedPoint }>();
@@ -117,6 +127,7 @@ export class InputCaptureController {
     this.onEvent = options.onEvent;
     this.isPaused = options.isPaused;
     this.getModifierMode = options.getModifierMode ?? (() => "passthrough");
+    this.onToggleKeyboardMenu = options.onToggleKeyboardMenu;
     this.onBeforePaste = options.onBeforePaste;
     this.onFocusSyncClipboard = options.onFocusSyncClipboard;
   }
@@ -131,7 +142,7 @@ export class InputCaptureController {
     window.addEventListener("keyup", this.handleKeyUp, true);
     window.addEventListener("compositionstart", this.handleCompositionStart);
     window.addEventListener("compositionend", this.handleCompositionEnd);
-    window.addEventListener("blur", this.handleBlur);
+    window.addEventListener("blur", this.loseKeyboardOwnership);
     window.addEventListener("focus", this.handleFocus);
     document.addEventListener("visibilitychange", this.handleVisibilityChange);
     this.focusInputTarget();
@@ -141,14 +152,14 @@ export class InputCaptureController {
     if (!this.attached) return;
     this.attached = false;
 
-    this.releaseAll();
+    this.loseKeyboardOwnership();
     this.detachCanvas();
     this.imeInput?.removeEventListener("input", this.handleImeInput);
     window.removeEventListener("keydown", this.handleKeyDown, true);
     window.removeEventListener("keyup", this.handleKeyUp, true);
     window.removeEventListener("compositionstart", this.handleCompositionStart);
     window.removeEventListener("compositionend", this.handleCompositionEnd);
-    window.removeEventListener("blur", this.handleBlur);
+    window.removeEventListener("blur", this.loseKeyboardOwnership);
     window.removeEventListener("focus", this.handleFocus);
     document.removeEventListener("visibilitychange", this.handleVisibilityChange);
   }
@@ -189,6 +200,7 @@ export class InputCaptureController {
   releaseAll(): void {
     this.queueGeneration++;
     this.queue.length = 0;
+    this.cancelControlPrefix();
     this.activeKeys.clear();
     this.transmittedKeys.clear();
     this.commandChordKeys.clear();
@@ -202,11 +214,15 @@ export class InputCaptureController {
     this.onEvent({ type: "release_all_modifiers" });
   }
 
-  private paused(): boolean {
-    if (!this.isPaused()) return false;
+  releaseIfActive(): void {
     if (this.queue.length || this.activeKeys.size || this.activePointers.size || this.composing) {
       this.releaseAll();
     }
+  }
+
+  private paused(): boolean {
+    if (!this.isPaused()) return false;
+    this.releaseIfActive();
     return true;
   }
 
@@ -239,7 +255,26 @@ export class InputCaptureController {
     return normalizeClientPoint(e.clientX, e.clientY, this.canvas.getBoundingClientRect());
   }
 
+  private cancelControlPrefix(): void {
+    if (!this.pendingControl) return;
+    clearTimeout(this.pendingControl.timer);
+    this.pendingControl = null;
+  }
+
+  private flushControlPrefix(): void {
+    if (!this.pendingControl) return;
+    const { key } = this.pendingControl;
+    this.cancelControlPrefix();
+    this.queueOrTransmit({ type: "key", key, action: "press" });
+  }
+
   private enqueue(op: InputOperation): void {
+    // A real chord or a quick Ctrl tap must retain its order without waiting for the timer.
+    this.flushControlPrefix();
+    this.queueOrTransmit(op);
+  }
+
+  private queueOrTransmit(op: InputOperation): void {
     if (this.queue.length) {
       this.queue.push(op);
     } else if (op.type === "key" && op.action === "paste") {
@@ -283,11 +318,17 @@ export class InputCaptureController {
     }
     const pressed = op.action !== "release" && op.action !== "recover";
     // A rejected paste owns its physical press but has no remote repeats or release.
+    const owners = this.transmittedKeys.get(mapped);
     if (!pressed) {
-      if (!this.transmittedKeys.delete(physical)) return;
+      if (!owners?.delete(physical) || owners.size) return;
+      this.transmittedKeys.delete(mapped);
+    } else if (op.action === "repeat") {
+      if (!owners?.has(physical)) return;
+    } else if (owners) {
+      owners.add(physical);
+      return;
     } else {
-      if (op.action === "repeat" && !this.transmittedKeys.has(physical)) return;
-      this.transmittedKeys.add(physical);
+      this.transmittedKeys.set(mapped, new Set([physical]));
     }
     this.onEvent({ type: "key", code: mapped, pressed });
   }
@@ -309,6 +350,13 @@ export class InputCaptureController {
     const key = { physical, mapped, inferred };
     this.suppressedKeyUps.delete(physical);
     this.activeKeys.set(physical, key);
+    if (!inferred && physical === "ControlLeft" && mapped === "MetaLeft") {
+      const timer = setTimeout(() => {
+        if (!this.paused()) this.flushControlPrefix();
+      }, ALTGR_PREFIX_WAIT_MS);
+      this.pendingControl = { key, timer };
+      return;
+    }
     if (!modifierGroup(physical) && this.isCommandChordHeld()) {
       this.commandChordKeys.add(key);
     }
@@ -321,7 +369,13 @@ export class InputCaptureController {
     if (!key) return;
     this.activeKeys.delete(physical);
     this.commandChordKeys.delete(key);
-    if (synthetic) this.suppressedKeyUps.add(physical);
+    if (synthetic) {
+      this.suppressedKeyUps.add(physical);
+      if (this.pendingControl?.key === key) {
+        this.cancelControlPrefix();
+        return;
+      }
+    }
     if (this.commandChordKeys.size && !this.isCommandChordHeld()) {
       for (const ordinary of this.commandChordKeys) {
         this.enqueue({ type: "key", key: ordinary, action: "recover" });
@@ -336,18 +390,21 @@ export class InputCaptureController {
     options: { altGraph?: boolean; inferCtrl?: boolean } = {},
   ): void {
     const { altGraph = e.getModifierState?.("AltGraph"), inferCtrl = true } = options;
-    // AltGr can start with a separate synthetic Ctrl down on Windows. Undo it as soon
-    // as the browser identifies AltGraph, and never infer Cmd or Option from its flags.
+    // Never infer Cmd or Option from AltGraph's synthetic Ctrl and Alt flags.
     for (const { flag, codes } of MODIFIERS) {
       if (e[flag] === false || (altGraph && (flag === "ctrlKey" || flag === "altKey"))) {
-        for (const code of codes) this.releaseKey(code, true);
+        for (const code of codes) {
+          if (e[flag] === false) this.observedPhysicalModifiers.delete(code);
+          this.releaseKey(code, true);
+        }
       }
     }
     for (const { flag, codes } of MODIFIERS) {
       if (!inferCtrl && flag === "ctrlKey") continue;
       if (altGraph && (flag === "ctrlKey" || flag === "altKey")) continue;
       if (e[flag] && !codes.some((code) => this.activeKeys.has(code))) {
-        this.pressKey(codes[0], true);
+        const observed = codes.find((code) => this.observedPhysicalModifiers.has(code));
+        this.pressKey(observed ?? codes[0], !observed);
       }
     }
   }
@@ -439,6 +496,11 @@ export class InputCaptureController {
   }
 
   private handleKeyDown = (e: KeyboardEvent): void => {
+    const modifier = modifierGroup(e.code);
+    const altGraph = e.key === "AltGraph" || !!e.getModifierState?.("AltGraph");
+    if (modifier) this.observedPhysicalModifiers.add(e.code);
+    // The synthetic Left Ctrl prefix may have no matching physical keyup.
+    if (altGraph) this.observedPhysicalModifiers.delete("ControlLeft");
     if (this.paused()) return;
     if (e.defaultPrevented || this.isLocalTarget(e.target)) {
       if (!e.repeat) this.suppressedKeyUps.delete(e.code);
@@ -461,8 +523,15 @@ export class InputCaptureController {
     this.trailingCommit = null;
     this.suppressedKeyUps.delete(e.code);
 
-    const modifier = modifierGroup(e.code);
-    const altGraph = e.key === "AltGraph" || !!e.getModifierState?.("AltGraph");
+    if (
+      this.onToggleKeyboardMenu && !e.repeat && e.code === "KeyK" &&
+      e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && !altGraph
+    ) {
+      this.onToggleKeyboardMenu();
+      // Opening the menu may already have synchronously released the remote input.
+      this.releaseIfActive();
+      return;
+    }
     const altGraphModifier = altGraph && (modifier?.flag === "ctrlKey" || modifier?.flag === "altKey");
     if (!modifier || altGraphModifier) this.reconcileModifiers(e, { altGraph });
     if (altGraphModifier) {
@@ -497,6 +566,7 @@ export class InputCaptureController {
   };
 
   private handleKeyUp = (e: KeyboardEvent): void => {
+    this.observedPhysicalModifiers.delete(e.code);
     if (this.paused()) return;
     const modifier = modifierGroup(e.code);
     // Only the inferred side is ambiguous. Observed sides own their individual keyups.
@@ -555,7 +625,8 @@ export class InputCaptureController {
     this.enqueue({ type: "unicode_text", text });
   };
 
-  private handleBlur = (): void => {
+  private loseKeyboardOwnership = (): void => {
+    this.observedPhysicalModifiers.clear();
     this.releaseAll();
   };
 
@@ -567,8 +638,6 @@ export class InputCaptureController {
   };
 
   private handleVisibilityChange = (): void => {
-    if (document.hidden) {
-      this.releaseAll();
-    }
+    if (document.hidden) this.loseKeyboardOwnership();
   };
 }

@@ -1,9 +1,10 @@
-import { type FocusEvent, type MouseEvent, useCallback, useEffect, useRef, useState } from "react";
+import { type FocusEvent, type MouseEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
   ClipboardCopy,
   Lock,
+  LockOpen,
   Maximize2,
   Minimize2,
   MousePointerClick,
@@ -15,6 +16,8 @@ import {
   VolumeX,
 } from "lucide-react";
 import { useMirrorStore } from "../store/useMirrorStore";
+import { observeFullscreen } from "./fullscreen";
+import { KeyboardMenu } from "./KeyboardMenu";
 
 export interface HostInputStatus {
   post_event_access: boolean | null;
@@ -29,17 +32,12 @@ interface HudOverlayProps {
   onDisconnect: () => void;
   onToggleAudio: () => void;
   onCopyRemoteClipboard: () => void;
+  onReleaseAllKeys: () => void;
+  onSendShortcut: (modifiers: readonly string[], key: string) => void;
+  onCloseAutoFocus: () => void;
 }
 
-interface KeyboardLockNavigator extends Navigator {
-  keyboard?: {
-    lock?: (keyCodes?: string[]) => Promise<void>;
-    unlock?: () => void;
-  };
-}
-
-function releaseFullscreen() {
-  (navigator as KeyboardLockNavigator).keyboard?.unlock?.();
+function exitFullscreen() {
   if (document.fullscreenElement === document.documentElement) {
     // The browser may already be exiting fullscreen on a tab switch.
     void document.exitFullscreen().catch(() => {});
@@ -68,25 +66,31 @@ export function HudOverlay({
   onDisconnect,
   onToggleAudio,
   onCopyRemoteClipboard,
+  onReleaseAllKeys,
+  onSendShortcut,
+  onCloseAutoFocus,
 }: HudOverlayProps) {
   const status = useMirrorStore((s) => s.status);
   const stats = useMirrorStore((s) => s.stats);
   const renderDiagnostics = useMirrorStore((s) => s.renderDiagnostics);
   const fullscreen = useMirrorStore((s) => s.fullscreen);
+  const [pageFullscreen, setPageFullscreen] = useState(false);
   const keyboardLocked = useMirrorStore((s) => s.keyboardLocked);
+  const keyboardMenuOpen = useMirrorStore((s) => s.keyboardMenuOpen);
   const audioEnabled = useMirrorStore((s) => s.audioEnabled);
   const opusSupported = useMirrorStore((s) => s.capabilities.opusAudio);
   const remoteClipboard = useMirrorStore((s) => s.remoteClipboard);
   const settingsOpen = useMirrorStore((s) => s.settingsOpen);
   const setFullscreen = useMirrorStore((s) => s.setFullscreen);
-  const setKeyboardLocked = useMirrorStore((s) => s.setKeyboardLocked);
+  const setKeyboardLockState = useMirrorStore((s) => s.setKeyboardLockState);
   const setSettingsOpen = useMirrorStore((s) => s.setSettingsOpen);
 
   const [expanded, setExpanded] = useState(true);
   const [pinned, setPinned] = useState(false);
   const hudRef = useRef<HTMLDivElement>(null);
-  const hoveredRef = useRef(false);
-  const focusedRef = useRef(false);
+  const keyboardButtonRef = useRef<HTMLButtonElement>(null);
+  const focusKeyboardOnExpand = useRef(false);
+  const fullscreenObserver = useRef<ReturnType<typeof observeFullscreen> | null>(null);
   const collapseTimerRef = useRef<number | null>(null);
 
   const clearCollapseTimer = useCallback(() => {
@@ -101,7 +105,8 @@ export function HudOverlay({
       clearCollapseTimer();
       collapseTimerRef.current = window.setTimeout(() => {
         collapseTimerRef.current = null;
-        if (!hoveredRef.current && !focusedRef.current) {
+        // A dismissed popover can disappear under the pointer without a mouseleave.
+        if (!hudRef.current?.matches(":hover, :focus-within")) {
           setExpanded(false);
         }
       }, delayMs);
@@ -109,115 +114,84 @@ export function HudOverlay({
     [clearCollapseTimer],
   );
 
-  // Briefly reveal the bar on connect, after closing Settings, or on stream format changes, then auto-collapse.
+  // Briefly reveal the bar on connect, after local controls close, or on stream format changes.
   useEffect(() => {
-    if (status === "connected" && !settingsOpen) {
+    if (status === "connected" && !settingsOpen && !keyboardMenuOpen) {
       setExpanded(true);
       scheduleCollapse(INITIAL_COLLAPSE_DELAY_MS);
     }
     return clearCollapseTimer;
-  }, [status, settingsOpen, stats.width, stats.height, stats.videoCodec, scheduleCollapse, clearCollapseTimer]);
+  }, [
+    status, settingsOpen, keyboardMenuOpen, stats.width, stats.height, stats.videoCodec,
+    scheduleCollapse, clearCollapseTimer,
+  ]);
 
   useEffect(() => {
-    function onFullscreenChange() {
-      const active = Boolean(document.fullscreenElement);
-      setFullscreen(active);
-      const nav = navigator as KeyboardLockNavigator;
-      if (!active) {
-        nav.keyboard?.unlock?.();
-        setKeyboardLocked(false);
-      }
-    }
-    document.addEventListener("fullscreenchange", onFullscreenChange);
+    const observer = observeFullscreen({
+      onChange: (active, page) => {
+        setPageFullscreen(page);
+        setFullscreen(active);
+      },
+      onLockChange: setKeyboardLockState,
+      onExit: onReleaseAllKeys,
+    });
+    fullscreenObserver.current = observer;
     return () => {
-      document.removeEventListener("fullscreenchange", onFullscreenChange);
-      releaseFullscreen();
+      fullscreenObserver.current = null;
+      observer.dispose();
+      setFullscreen(false);
+      exitFullscreen();
     };
-  }, [setFullscreen, setKeyboardLocked]);
+  }, [onReleaseAllKeys, setFullscreen, setKeyboardLockState]);
 
-  async function toggleFullscreen() {
-    const nav = navigator as KeyboardLockNavigator;
-    if (document.fullscreenElement) {
-      releaseFullscreen();
-      return;
-    }
+  async function enterFullscreen() {
     try {
       await document.documentElement.requestFullscreen();
-      if (!hudRef.current) {
-        releaseFullscreen();
-        return;
-      }
-      if (nav.keyboard?.lock) {
-        await nav.keyboard.lock();
-        if (hudRef.current && document.fullscreenElement) {
-          setKeyboardLocked(true);
-        } else {
-          nav.keyboard.unlock?.();
-        }
-      }
+      if (!hudRef.current) exitFullscreen();
     } catch {
-      if (hudRef.current) setKeyboardLocked(false);
+      // A denied fullscreen request leaves the current capture mode unchanged.
     }
   }
 
-  function handleMouseEnter() {
-    hoveredRef.current = true;
+  function revealHud() {
     clearCollapseTimer();
     setExpanded(true);
   }
 
-  function handleExpandClick() {
-    focusedRef.current = false;
+  function handleExpandClick(event: MouseEvent<HTMLButtonElement>) {
+    focusKeyboardOnExpand.current = event.detail === 0;
     setExpanded(true);
-    if (hoveredRef.current) {
-      clearCollapseTimer();
-    } else {
-      scheduleCollapse(INITIAL_COLLAPSE_DELAY_MS);
-    }
-  }
-
-  function handleMouseLeave() {
-    hoveredRef.current = false;
-    if (!focusedRef.current) {
-      scheduleCollapse(LEAVE_COLLAPSE_DELAY_MS);
-    }
-  }
-
-  function handleFocusCapture() {
-    focusedRef.current = true;
-    clearCollapseTimer();
-    setExpanded(true);
+    scheduleCollapse(INITIAL_COLLAPSE_DELAY_MS);
   }
 
   function handleBlurCapture(e: FocusEvent<HTMLDivElement>) {
     if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-      focusedRef.current = false;
-      if (!hoveredRef.current) {
-        scheduleCollapse(LEAVE_COLLAPSE_DELAY_MS);
-      }
+      scheduleCollapse(LEAVE_COLLAPSE_DELAY_MS);
     }
   }
 
   function togglePinned() {
     const next = !pinned;
     setPinned(next);
-    if (next) {
-      clearCollapseTimer();
-      setExpanded(true);
-    } else if (!hoveredRef.current && !focusedRef.current) {
-      scheduleCollapse(LEAVE_COLLAPSE_DELAY_MS);
-    }
+    revealHud();
+    if (!next) scheduleCollapse(LEAVE_COLLAPSE_DELAY_MS);
   }
 
-  // Keep pointer clicks on HUD controls from stealing focus from the hidden IME textarea
-  // (and from holding focusedRef=true), while still allowing keyboard Tab navigation.
+  // Keep pointer clicks from stealing IME focus while allowing keyboard Tab navigation.
   function preventPointerFocus(e: MouseEvent<HTMLButtonElement>) {
     e.preventDefault();
   }
 
   const forceExpanded =
-    pinned || status !== "connected" || hostInputStatus?.post_event_access === false;
+    pinned || keyboardMenuOpen || status !== "connected" || hostInputStatus?.post_event_access === false;
   const isExpanded = expanded || forceExpanded;
+
+  useLayoutEffect(() => {
+    if (isExpanded && focusKeyboardOnExpand.current) {
+      focusKeyboardOnExpand.current = false;
+      keyboardButtonRef.current?.focus({ preventScroll: true });
+    }
+  }, [isExpanded]);
 
   const isWebGpu = renderDiagnostics?.backend === "webgpu";
   const resolution =
@@ -234,10 +208,13 @@ export function HudOverlay({
   return (
     <div
       ref={hudRef}
-      className="fixed top-0 left-1/2 z-20 flex -translate-x-1/2 justify-center pt-2"
-      onMouseEnter={handleMouseEnter}
-      onMouseLeave={handleMouseLeave}
-      onFocusCapture={handleFocusCapture}
+      className="fixed top-0 left-1/2 z-20 flex max-w-[calc(100vw-1rem)] -translate-x-1/2 justify-center pt-2"
+      onMouseEnter={revealHud}
+      onMouseLeave={() => scheduleCollapse(LEAVE_COLLAPSE_DELAY_MS)}
+      onFocusCapture={() => {
+        if (!isExpanded) focusKeyboardOnExpand.current = true;
+        revealHud();
+      }}
       onBlurCapture={handleBlurCapture}
     >
       {!isExpanded ? (
@@ -262,10 +239,13 @@ export function HudOverlay({
           {keyboardLocked && (
             <Lock className="h-3 w-3 text-[#81C995]" strokeWidth={2} aria-hidden="true" />
           )}
+          {fullscreen && !keyboardLocked && (
+            <LockOpen className="h-3 w-3 text-[#FDD663]" strokeWidth={2} aria-hidden="true" />
+          )}
           <ChevronDown className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
         </button>
       ) : (
-        <div className="flex items-center gap-1.5 rounded-full border border-[#444746] bg-[#1E1F20] px-3 py-1 text-[12px] text-[#E3E3E3] shadow-[0_2px_6px_rgba(0,0,0,0.45)]">
+        <div className="flex min-w-0 max-w-[calc(100vw-1rem)] items-center gap-1.5 rounded-full border border-[#444746] bg-[#1E1F20] px-2 py-1 text-[12px] text-[#E3E3E3] shadow-[0_2px_6px_rgba(0,0,0,0.45)] sm:px-3">
           <span
             aria-hidden="true"
             className={`h-2 w-2 shrink-0 rounded-full ${
@@ -273,26 +253,28 @@ export function HudOverlay({
             }`}
           />
           <span
-            className="font-mono text-[11.5px] tracking-tight whitespace-nowrap text-[#E3E3E3] tabular-nums"
+            className="hidden min-w-0 truncate font-mono text-[11.5px] tracking-tight text-[#E3E3E3] tabular-nums min-[400px]:inline"
             title={`Bitrate: ${mbps} / ${targetMbps} Mbps`}
           >
-            {resolution} · {codecLabel(stats.videoCodec)}
-            {isWebGpu && (
-              <>
-                {" "}
-                ·{" "}
-                <span className="rounded-full bg-[#004A77] px-1.5 py-0.5 text-[10px] font-medium text-[#C2E7FF]">
-                  GPU
-                </span>
-              </>
-            )}{" "}
-            · {stats.fps}fps · {mbps}M · {stats.rttMs}ms
+            {resolution}
+            <span className="hidden sm:inline">
+              {" "}· {codecLabel(stats.videoCodec)}
+              {isWebGpu && (
+                <>
+                  {" "}·{" "}
+                  <span className="rounded-full bg-[#004A77] px-1.5 py-0.5 text-[10px] font-medium text-[#C2E7FF]">
+                    GPU
+                  </span>
+                </>
+              )}
+              {" "}· {stats.fps}fps · {mbps}M · {stats.rttMs}ms
+            </span>
           </span>
 
           {hostInputStatus && (
             <span
               data-testid="host-input-status"
-              className={`ml-0.5 inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[11px] whitespace-nowrap tabular-nums ${
+              className={`inline-flex min-w-0 items-center gap-1 rounded-full px-1 py-0.5 font-mono text-[11px] whitespace-nowrap tabular-nums sm:ml-0.5 sm:px-2 ${
                 hostInputStatus.post_event_access === false
                   ? "bg-[#8C1D18]/45 text-[#F9DEDC]"
                   : "bg-[#282A2C] text-[#C4C7C5]"
@@ -308,7 +290,7 @@ export function HudOverlay({
               {hostInputStatus.post_event_access === false ? (
                 <>
                   <AlertTriangle className="h-3 w-3 shrink-0" strokeWidth={2} aria-hidden="true" />
-                  <span>Input denied</span>
+                  <span className="sr-only sm:not-sr-only">Input denied</span>
                 </>
               ) : (
                 <>
@@ -317,31 +299,21 @@ export function HudOverlay({
                     strokeWidth={1.75}
                     aria-hidden="true"
                   />
-                  <span>
+                  <span className="sr-only sm:not-sr-only sm:truncate">
                     <span className="sr-only">Input </span>
                     {hostInputStatus.injector_ok}/{hostInputStatus.attempted}
                   </span>
                 </>
               )}
               {staleFrameSec !== null && (
-                <span className="text-[#FDD663]">· {staleFrameSec}s</span>
+                <span className="hidden truncate text-[#FDD663] sm:inline">· {staleFrameSec}s</span>
               )}
             </span>
           )}
 
-          {keyboardLocked && (
-            <span
-              title="Keyboard Lock active — hold Escape to exit fullscreen"
-              aria-label="Keys Locked"
-              className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-[#0F5223] text-[#81C995]"
-            >
-              <Lock className="h-3 w-3" strokeWidth={2} aria-hidden="true" />
-            </span>
-          )}
+          <span className="mx-0.5 hidden h-4 w-px bg-[#444746] sm:inline" aria-hidden="true" />
 
-          <span className="mx-0.5 h-4 w-px bg-[#444746]" aria-hidden="true" />
-
-          <div className="flex items-center gap-0.5">
+          <div className="flex shrink-0 items-center gap-0.5">
             {opusSupported && (
               <button
                 type="button"
@@ -384,15 +356,25 @@ export function HudOverlay({
               </button>
             )}
 
+            <KeyboardMenu
+              triggerRef={keyboardButtonRef}
+              triggerClassName={iconButtonBase}
+              pageFullscreen={pageFullscreen}
+              onCaptureKeyboard={pageFullscreen ? () => fullscreenObserver.current?.tryLockKeyboard() : enterFullscreen}
+              onSendShortcut={onSendShortcut}
+              onReleaseAllKeys={onReleaseAllKeys}
+              onCloseAutoFocus={onCloseAutoFocus}
+            />
+
             <button
               type="button"
               onMouseDown={preventPointerFocus}
-              onClick={() => void toggleFullscreen()}
-              aria-label={fullscreen ? "Exit Fullscreen" : "Fullscreen"}
-              title={fullscreen ? "Exit Fullscreen" : "Fullscreen"}
+              onClick={pageFullscreen ? exitFullscreen : enterFullscreen}
+              aria-label={pageFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+              title={pageFullscreen ? "Exit Fullscreen" : "Fullscreen"}
               className={iconButtonBase}
             >
-              {fullscreen ? (
+              {pageFullscreen ? (
                 <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
               ) : (
                 <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />

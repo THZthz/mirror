@@ -218,12 +218,31 @@ describe("mirror engine protocol", () => {
     expect(remapKeyboardCode("KeyC", "win_ctrl_to_cmd")).toBe("KeyC");
   });
 
+  it("maps only left Ctrl to Command in the terminal preset", () => {
+    const mode = resolveModifierMode("win_left_ctrl_to_cmd", "MacIntel");
+    expect(mode).toBe("win_left_ctrl_to_cmd");
+    for (const [physical, remote] of Object.entries({
+      ControlLeft: "MetaLeft",
+      ControlRight: "ControlRight",
+      MetaLeft: "ControlLeft",
+      MetaRight: "ControlRight",
+      AltLeft: "AltLeft",
+      AltRight: "AltRight",
+      KeyC: "KeyC",
+    })) {
+      const mapped = remapKeyboardCode(physical, mode);
+      expect(mapped).toBe(remote);
+      expect(isRemoteCommandCode(mapped)).toBe(physical === "ControlLeft");
+    }
+  });
+
   it.each(["Left", "Right"])("normalizes OS%s before remapping and Command detection", (side) => {
     const alias = `OS${side}`;
     expect(isRemoteCommandCode(alias)).toBe(true);
     expect(remapKeyboardCode(alias, "passthrough")).toBe(`Meta${side}`);
     expect(isRemoteCommandCode(remapKeyboardCode(alias, "passthrough"))).toBe(true);
     expect(remapKeyboardCode(alias, "win_ctrl_to_cmd")).toBe(`Control${side}`);
+    expect(remapKeyboardCode(alias, "win_left_ctrl_to_cmd")).toBe(`Control${side}`);
     expect(remapKeyboardCode(alias, "win_alt_to_cmd")).toBe(`Alt${side}`);
   });
 

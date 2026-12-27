@@ -12,14 +12,15 @@ import {
   X,
 } from "lucide-react";
 import {
+  MODIFIER_MAP_SETTINGS,
   resolveModifierMode,
   type CodecPreferenceWire,
-  type ModifierMapSetting,
   type ResolutionScaleWire,
   type ScalingMode,
 } from "../engine";
 import { type QualityPreset, useMirrorStore } from "../store/useMirrorStore";
 import { LoginAttemptsCard } from "./LoginAttemptsCard";
+import { MODIFIER_PRESETS } from "./modifierPresets";
 import { buildPipelineStatus, type ColorRangeTone } from "./pipelineStatus";
 import { TrafficStatsCard } from "./TrafficStatsCard";
 
@@ -56,13 +57,6 @@ const SCALING_MODES: { value: ScalingMode; label: string }[] = [
   { value: "bilinear", label: "Bilinear" },
 ];
 
-const MODIFIER_MODES: { value: ModifierMapSetting; label: string; detail: string }[] = [
-  { value: "auto", label: "Auto (OS-detected)", detail: "Remaps Ctrl->Cmd on Win/Linux" },
-  { value: "passthrough", label: "macOS Pass-through", detail: "1:1 physical modifier keys" },
-  { value: "win_ctrl_to_cmd", label: "Win/Linux: Ctrl -> Cmd", detail: "Ctrl=Cmd, Win=Ctrl, Alt=Opt" },
-  { value: "win_alt_to_cmd", label: "Win/Linux: Alt -> Cmd", detail: "Alt=Cmd, Win=Opt, Ctrl=Ctrl" },
-];
-
 function colorRangeBadgeClass(tone: ColorRangeTone): string {
   switch (tone) {
     case "full":
@@ -82,7 +76,6 @@ interface SettingsDialogProps {
   onScalingModeChange: (mode: ScalingMode) => void;
   onCasSharpnessChange: (sharpness: number) => void;
   onDisplaySelect: (displayId: number) => void;
-  onModifierModeChange: (mode: ModifierMapSetting) => void;
   onToggleAudio: () => void;
   onSyncClipboardToHost: () => void;
   onCopyRemoteClipboard: () => void;
@@ -96,7 +89,6 @@ export function SettingsDialog({
   onScalingModeChange,
   onCasSharpnessChange,
   onDisplaySelect,
-  onModifierModeChange,
   onToggleAudio,
   onSyncClipboardToHost,
   onCopyRemoteClipboard,
@@ -117,6 +109,8 @@ export function SettingsDialog({
   const stats = useMirrorStore((s) => s.stats);
   const modifierMode = useMirrorStore((s) => s.modifierMode);
   const setModifierMode = useMirrorStore((s) => s.setModifierMode);
+  const confirmBeforeUnload = useMirrorStore((s) => s.confirmBeforeUnload);
+  const setConfirmBeforeUnload = useMirrorStore((s) => s.setConfirmBeforeUnload);
   const displays = useMirrorStore((s) => s.displays);
   const activeDisplayIndex = useMirrorStore((s) => s.activeDisplayIndex);
   const audioEnabled = useMirrorStore((s) => s.audioEnabled);
@@ -151,11 +145,6 @@ export function SettingsDialog({
   function handleCasSharpness(next: number) {
     setCasSharpness(next);
     onCasSharpnessChange(next);
-  }
-
-  function handleModifier(next: ModifierMapSetting) {
-    setModifierMode(next);
-    onModifierModeChange(next);
   }
 
   return (
@@ -524,45 +513,68 @@ export function SettingsDialog({
                   </h3>
                 </div>
                 <span className="rounded-full bg-[#1E1F20] px-2.5 py-0.5 text-[11px] text-[#C4C7C5]">
-                  Active: {effectiveMod.replaceAll("_", " ")}
+                  Active · {MODIFIER_PRESETS[effectiveMod].activeLabel}
                 </span>
               </div>
               <div className="space-y-1.5">
-                {MODIFIER_MODES.map((item) => {
-                  const active = modifierMode === item.value;
+                {MODIFIER_MAP_SETTINGS.map((mode) => {
+                  const item = MODIFIER_PRESETS[mode];
+                  const active = modifierMode === mode;
                   return (
                     <button
-                      key={item.value}
+                      key={mode}
                       type="button"
-                      onClick={() => handleModifier(item.value)}
-                      className={`flex w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA] ${
+                      aria-pressed={active}
+                      onClick={() => setModifierMode(mode)}
+                      className={`flex w-full items-center gap-2.5 rounded-xl border px-3.5 py-2 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA] ${
                         active
                           ? "border-[#A8C7FA] bg-[#004A77] text-[#C2E7FF]"
                           : "border-[#444746] bg-[#1E1F20] text-[#E3E3E3] hover:bg-[#333537]"
                       }`}
                     >
-                      <span className="flex items-center gap-2.5 font-medium">
-                        <span
-                          aria-hidden="true"
-                          className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
-                            active ? "border-[#A8C7FA]" : "border-[#8E918F]"
-                          }`}
-                        >
-                          {active && <span className="h-2 w-2 rounded-full bg-[#A8C7FA]" />}
-                        </span>
-                        {item.label}
-                      </span>
                       <span
-                        className={`text-right text-[11px] ${
-                          active ? "text-[#C2E7FF]/80" : "text-[#C4C7C5]"
+                        aria-hidden="true"
+                        className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
+                          active ? "border-[#A8C7FA]" : "border-[#8E918F]"
                         }`}
                       >
-                        {item.detail}
+                        {active && <span className="h-2 w-2 rounded-full bg-[#A8C7FA]" />}
+                      </span>
+                      <span className="flex flex-col gap-0.5">
+                        <span className="font-medium">{item.label}</span>
+                        <span className={`text-[11px] ${active ? "text-[#C2E7FF]/80" : "text-[#C4C7C5]"}`}>
+                          {item.detail}
+                        </span>
                       </span>
                     </button>
                   );
                 })}
               </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={confirmBeforeUnload}
+                onClick={() => setConfirmBeforeUnload(!confirmBeforeUnload)}
+                className="flex w-full items-center justify-between gap-3 rounded-lg px-1 py-1.5 text-left text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA]"
+              >
+                Warn before closing tab (Ctrl+W guard)
+                <span
+                  aria-hidden="true"
+                  className={`flex h-5 w-9 shrink-0 items-center rounded-full px-0.5 transition-colors ${
+                    confirmBeforeUnload ? "bg-[#A8C7FA]" : "bg-[#444746]"
+                  }`}
+                >
+                  <span className={`h-4 w-4 rounded-full transition-transform ${
+                    confirmBeforeUnload ? "translate-x-4 bg-[#062E6F]" : "bg-[#C4C7C5]"
+                  }`} />
+                </span>
+              </button>
+              <p className="border-t border-[#444746] pt-2.5 text-[11px] leading-4 text-[#C4C7C5]">
+                In Chrome on Windows, use Fullscreen for Keyboard Lock. Hold Esc to exit.
+                <br />
+                While controlling the Mac, press <kbd>Ctrl+Alt+Shift+K</kbd> to open Keyboard
+                and send reserved shortcuts or release stuck keys.
+              </p>
             </section>
 
             {/* Audio & Clipboard */}

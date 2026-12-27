@@ -62,6 +62,7 @@ export interface MirrorClientOptions {
   initialRendererOptions?: Partial<RendererOptions>;
   isInputPaused: () => boolean;
   getModifierMode?: () => EffectiveModifierMode;
+  onToggleKeyboardMenu?: () => void;
   onConnected?: () => void;
   onReconnecting?: (attempt: number, delayMs: number, reason: string) => void;
   onDisconnected?: (reason: string) => void;
@@ -285,6 +286,7 @@ export class MirrorClient {
       imeInput: options.imeInput,
       isPaused: options.isInputPaused,
       getModifierMode: options.getModifierMode,
+      onToggleKeyboardMenu: options.onToggleKeyboardMenu,
       onEvent: (event) => {
         if (event.type === "release_all_modifiers") this.cancelClipboardSync();
         this.sendBinary(encodeInputEvent(event));
@@ -803,6 +805,22 @@ export class MirrorClient {
 
   releaseAllModifiers(): void {
     this.inputCapture.releaseAll();
+  }
+
+  /** Send macOS codes directly, independent of the viewer's physical keyboard layout. */
+  sendRemoteShortcut(modifiers: readonly string[], key: string): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.inputCapture.releaseIfActive();
+    const chord = [...modifiers, key];
+    for (const pressed of [true, false]) {
+      if (!pressed) chord.reverse();
+      for (const code of chord) {
+        if (!this.sendBinary(encodeInputEvent({ type: "key", code, pressed }))) {
+          this.releaseAllModifiers();
+          return;
+        }
+      }
+    }
   }
 
   focusInput(): void {

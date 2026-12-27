@@ -1,4 +1,5 @@
 import { chromium, expect, test, type Page } from "@playwright/test";
+import { encodeClipboardText } from "../src/engine/protocol";
 
 const E2E_PASSWORD = process.env.MIRROR_E2E_PASSWORD ?? "mirror-e2e-secret";
 
@@ -179,6 +180,10 @@ async function fetchSyntheticTelemetry(page: Page): Promise<SyntheticTelemetry> 
   return (await resp.json()) as SyntheticTelemetry;
 }
 
+async function closeGuardActive(page: Page): Promise<boolean> {
+  return page.evaluate(() => !window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
+}
+
 test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
   test("logs in, decodes non-blank frames without VideoFrame leaks, and round-trips input", async ({
     page,
@@ -329,6 +334,286 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
       { type: "key", code: "KeyJ", pressed: true },
       { type: "key", code: "KeyJ", pressed: false },
     ]);
+  });
+
+  test("opens the collapsed HUD from the remote IME and dismisses Keyboard using only keys", async ({ page }) => {
+    await prepareSyntheticViewer(page);
+    await login(page);
+    const ime = page.getByLabel("Remote IME input");
+    const menu = page.getByRole("dialog", { name: "Keyboard", exact: true });
+    await expect(page.getByRole("button", { name: "Expand status bar" })).toBeVisible();
+    await expect(ime).toBeFocused();
+    const start = (await fetchSyntheticTelemetry(page)).input_events.length;
+
+    await page.keyboard.press("Control+Alt+Shift+KeyK");
+    await expect(menu.getByRole("button", { name: "Close keyboard menu" })).toBeFocused();
+    await expect(menu.getByText("Ctrl+Alt+Shift+K")).toBeVisible();
+    await page.keyboard.press("Tab");
+    await expect(menu.getByRole("button", { name: "Fullscreen + Lock" })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+    await expect(ime).toBeFocused();
+    await page.keyboard.press("KeyJ");
+    await expect.poll(async () => (await fetchSyntheticTelemetry(page)).input_events
+      .slice(start).filter((event) => event.type !== "mouse_move")).toEqual([
+      { type: "key", code: expect.stringMatching(/^(Control|Meta)Left$/), pressed: true },
+      { type: "key", code: "AltLeft", pressed: true },
+      { type: "key", code: "ShiftLeft", pressed: true },
+      { type: "release_all_modifiers" },
+      { type: "key", code: "KeyJ", pressed: true },
+      { type: "key", code: "KeyJ", pressed: false },
+    ]);
+  });
+
+  test("keeps focus and all HUD buttons in view on narrow screens with long input counts", async ({ page }) => {
+    await prepareSyntheticViewer(page);
+    await page.route("**/api/input-status", (route) => route.fulfill({ json: {
+      post_event_access: true, attempted: 123456789012, injector_ok: 123456789012, injector_errors: 0,
+      capture: { fresh_frames: 10, last_fresh_age_ms: 123456789 },
+    } }));
+    await page.addInitScript((packet) => {
+      const OriginalWebSocket = window.WebSocket;
+      window.WebSocket = class extends OriginalWebSocket {
+        constructor(url: string | URL, protocols?: string | string[]) {
+          super(url, protocols);
+          this.addEventListener("open", () => {
+            this.dispatchEvent(new MessageEvent("message", { data: new Uint8Array(packet).buffer }));
+          });
+        }
+      };
+    }, Array.from(new Uint8Array(encodeClipboardText("synthetic text"))));
+    await login(page);
+    const keyboard = page.getByRole("button", { name: "Keyboard", exact: true });
+    await page.getByRole("button", { name: "Expand status bar" }).focus();
+    await expect(keyboard).toBeFocused();
+    await expect(page.getByTestId("host-input-status")).toContainText("123456789012/123456789012");
+    for (const width of [320, 360]) {
+      await page.setViewportSize({ width, height: 640 });
+      for (const name of ["Audio Off", "Copy Mac Clipboard", "Keyboard", "Fullscreen", "Settings", "Pin status bar", "Disconnect"]) {
+        await expect(page.getByRole("button", { name, exact: true })).toBeInViewport({ ratio: 1 });
+      }
+    }
+  });
+
+  test("keeps HUD keyboard input local, sends Mac shortcuts and restores remote focus", async ({ page }) => {
+    await prepareSyntheticViewer(page);
+    await login(page);
+    const ime = page.getByLabel("Remote IME input");
+    const keyboard = page.getByRole("button", { name: "Keyboard", exact: true });
+    const menu = page.getByRole("dialog", { name: "Keyboard" });
+    await expect(ime).toBeFocused();
+    await ensureHudExpanded(page);
+    expect(await closeGuardActive(page)).toBe(false); // WebDriver must be able to reload.
+    const start = (await fetchSyntheticTelemetry(page)).input_events.length;
+    const inputs = async () => (await fetchSyntheticTelemetry(page)).input_events
+      .slice(start).filter((event) => event.type !== "mouse_move");
+    const release = { type: "release_all_modifiers" };
+
+    await page.keyboard.down("ShiftLeft");
+    await keyboard.click();
+    await expect(menu.getByText("Windowed (Partial Capture)")).toBeVisible();
+    await page.keyboard.up("ShiftLeft");
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("KeyH");
+    await page.keyboard.down("Escape");
+    await expect(menu).toBeHidden();
+    await expect(ime).toBeFocused();
+    await page.keyboard.down("Escape");
+    await page.keyboard.up("Escape");
+    await expect.poll(inputs).toEqual([{ type: "key", code: "ShiftLeft", pressed: true }, release]);
+
+    await keyboard.press("Enter");
+    await menu.getByLabel("Quick Modifier Preset").selectOption("win_left_ctrl_to_cmd");
+    await menu.getByRole("button", { name: "⌘ Space" }).click();
+    await expect(menu).toBeHidden();
+    await expect(ime).toBeFocused();
+
+    await keyboard.click();
+    await menu.getByRole("button", { name: "Release All Stuck Keys" }).click();
+    await expect(menu).toBeHidden();
+    await expect(ime).toBeFocused();
+
+    await keyboard.click();
+    await expect(menu).toBeVisible();
+    await page.mouse.click(80, 600);
+    await expect(menu).toBeHidden();
+    await expect(ime).toBeFocused();
+    await page.keyboard.press("KeyJ");
+    await expect.poll(inputs).toEqual([
+      { type: "key", code: "ShiftLeft", pressed: true }, release,
+      release, release, // Open the menu and switch presets.
+      { type: "key", code: "MetaLeft", pressed: true },
+      { type: "key", code: "Space", pressed: true },
+      { type: "key", code: "Space", pressed: false },
+      { type: "key", code: "MetaLeft", pressed: false },
+      release, release, // Open the menu and explicitly clear stuck keys.
+      release, // The outside click dismisses the menu without a remote mouse press.
+      { type: "key", code: "KeyJ", pressed: true },
+      { type: "key", code: "KeyJ", pressed: false },
+    ]);
+  });
+
+  test("preserves Right Ctrl through local dialogs and fullscreen exit without reading the clipboard", async ({ page }) => {
+    await prepareSyntheticViewer(page);
+    await page.addInitScript(() => localStorage.setItem("mirror.modifierMode.v1", "win_left_ctrl_to_cmd"));
+    await login(page);
+    const ime = page.getByLabel("Remote IME input");
+    await expect(ime).toBeFocused();
+    const clipboard = await page.evaluateHandle(() => {
+      const metrics = { reads: 0 };
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          async read() { metrics.reads++; return []; },
+          async readText() { metrics.reads++; return "synthetic text"; },
+        },
+      });
+      return metrics;
+    });
+
+    for (const action of ["Keyboard", "Settings", "Exit Fullscreen"]) {
+      if (action === "Exit Fullscreen") {
+        await page.getByRole("button", { name: "Fullscreen", exact: true }).click();
+        await expect(page.getByRole("button", { name: action })).toBeVisible();
+      }
+      const start = (await fetchSyntheticTelemetry(page)).input_events.length;
+      await page.keyboard.down("ControlRight");
+      if (action === "Exit Fullscreen") {
+        await page.evaluate(() => document.exitFullscreen());
+        await expect(page.getByRole("button", { name: "Fullscreen", exact: true })).toBeVisible();
+      } else {
+        // macOS treats a pointer click with Ctrl held as a context click.
+        await page.getByRole("button", { name: action, exact: true }).dispatchEvent("click");
+        await expect(page.getByRole("dialog")).toBeVisible();
+        await page.keyboard.press("Escape");
+        await expect(page.getByRole("dialog")).toBeHidden();
+      }
+      await expect(ime).toBeFocused();
+      await page.keyboard.press("KeyV");
+      await page.keyboard.up("ControlRight");
+      await expect.poll(async () => (await fetchSyntheticTelemetry(page)).input_events
+        .slice(start).filter((event) => event.type !== "mouse_move")).toEqual([
+        { type: "key", code: "ControlRight", pressed: true },
+        { type: "release_all_modifiers" },
+        { type: "key", code: "ControlRight", pressed: true },
+        { type: "key", code: "KeyV", pressed: true },
+        { type: "key", code: "KeyV", pressed: false },
+        { type: "key", code: "ControlRight", pressed: false },
+      ]);
+      expect(await clipboard.jsonValue()).toEqual({ reads: 0 });
+    }
+  });
+
+  test("restores the terminal preset and close preference after reload", async ({ page }) => {
+    await prepareSyntheticViewer(page);
+    await login(page);
+    const ime = page.getByLabel("Remote IME input");
+    const settings = page.getByRole("button", { name: "Settings", exact: true });
+    const terminal = page.getByRole("button", { name: /^Left Ctrl → ⌘, Right Ctrl → ⌃/ });
+    const guardSwitch = page.getByRole("switch", { name: /Warn before closing tab/ });
+    await expect(ime).toBeFocused();
+    await ensureHudExpanded(page);
+    await settings.click();
+    await terminal.click();
+    await expect(guardSwitch).toBeChecked();
+    await guardSwitch.click();
+    await page.reload();
+    await expect(ime).toBeFocused();
+    await ensureHudExpanded(page);
+    await settings.click();
+    await expect(terminal).toHaveAttribute("aria-pressed", "true");
+    await expect(guardSwitch).not.toBeChecked();
+    await page.getByRole("button", { name: "Done" }).click();
+    await expect(ime).toBeFocused();
+
+    const start = (await fetchSyntheticTelemetry(page)).input_events.length;
+    await page.keyboard.press("ControlRight+KeyC");
+    await page.keyboard.press("ControlLeft+KeyC");
+    await expect.poll(async () => (await fetchSyntheticTelemetry(page)).input_events
+      .slice(start).filter((event) => event.type === "key")).toEqual([
+      { type: "key", code: "ControlRight", pressed: true },
+      { type: "key", code: "KeyC", pressed: true },
+      { type: "key", code: "KeyC", pressed: false },
+      { type: "key", code: "ControlRight", pressed: false },
+      { type: "key", code: "MetaLeft", pressed: true },
+      { type: "key", code: "KeyC", pressed: true },
+      { type: "key", code: "KeyC", pressed: false },
+      { type: "key", code: "MetaLeft", pressed: false },
+    ]);
+  });
+
+  test("retries Keyboard Lock, clears held keys on fullscreen exit and guards unlocked sessions", async ({ page }) => {
+    await prepareSyntheticViewer(page);
+    await page.addInitScript(() => {
+      // Exercise the interactive guard using cancelable events without navigating away.
+      Object.defineProperty(navigator, "webdriver", { value: false });
+      let attempts = 0;
+      Object.defineProperty(navigator, "keyboard", {
+        configurable: true,
+        value: {
+          async lock() {
+            if (++attempts === 1) throw new DOMException("Denied", "NotAllowedError");
+          },
+          unlock() {},
+        },
+      });
+    });
+    await login(page);
+    const ime = page.getByLabel("Remote IME input");
+    const keyboard = page.getByRole("button", { name: "Keyboard", exact: true });
+    const menu = page.getByRole("dialog", { name: "Keyboard" });
+    const guarded = () => closeGuardActive(page);
+    await expect(ime).toBeFocused();
+    await expect.poll(guarded).toBe(true);
+    await ensureHudExpanded(page);
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const guardSwitch = page.getByRole("switch", { name: /Warn before closing tab/ });
+    await guardSwitch.click();
+    await expect.poll(guarded).toBe(false);
+    await guardSwitch.click();
+    await page.getByRole("button", { name: "Done" }).click();
+    await expect(ime).toBeFocused();
+
+    await keyboard.click();
+    const close = menu.getByRole("button", { name: "Close keyboard menu" });
+    await expect(close).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(menu.getByRole("button", { name: "Fullscreen + Lock" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(menu.getByText("Keyboard Lock failed")).toBeVisible();
+    await expect(close).toBeFocused();
+    await expect.poll(guarded).toBe(true);
+    await page.keyboard.press("Tab");
+    await expect(menu.getByRole("button", { name: "Retry Lock" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(menu.getByText("Keyboard Locked (Fullscreen)")).toBeVisible();
+    await expect(close).toBeFocused();
+    await expect.poll(guarded).toBe(false);
+    await close.click();
+    await expect(ime).toBeFocused();
+
+    const start = (await fetchSyntheticTelemetry(page)).input_events.length;
+    await page.keyboard.down("ShiftLeft");
+    await page.evaluate(() => document.exitFullscreen());
+    await expect.poll(guarded).toBe(true);
+    await page.keyboard.up("ShiftLeft");
+    await expect.poll(async () => (await fetchSyntheticTelemetry(page)).input_events
+      .slice(start).filter((event) => event.type !== "mouse_move")).toEqual([
+      { type: "key", code: "ShiftLeft", pressed: true },
+      { type: "release_all_modifiers" },
+    ]);
+
+    // Fullscreen initiated outside the HUD still checks for the Keyboard Lock API.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "keyboard", { value: undefined });
+      return document.documentElement.requestFullscreen();
+    });
+    await keyboard.click();
+    await expect(menu.getByText("Keyboard Lock unavailable")).toBeVisible();
+    await expect.poll(guarded).toBe(true);
+    await page.getByRole("button", { name: "Disconnect" }).click();
+    await expect(menu).toBeHidden();
+    await expect.poll(guarded).toBe(false);
   });
 
   test("keeps the stream in the newest tab until the user reconnects", async ({
@@ -617,9 +902,10 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     const triggered = await page.evaluate(() => window.__triggerWebGpuDeviceLost?.() ?? false);
     expect(triggered).toBe(true);
 
+    // The replacement canvas reports its backend before it receives a decoded frame.
     await expect
-      .poll(async () => (await readRenderDiagnostics(page))?.backend)
-      .toBe("canvas2d");
+      .poll(() => readRenderDiagnostics(page))
+      .toMatchObject({ backend: "canvas2d", sourceSize: { width: 1280, height: 720 } });
 
     const wsAfterLoss = await page.evaluate(() => ({ ...window.__mirrorWsMetrics! }));
     expect(wsAfterLoss.created).toBe(wsBeforeLoss.created);

@@ -37,7 +37,10 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function clipboardSession(clipboard: Partial<Clipboard>, focused = true) {
+function clipboardSession(
+  clipboard: Partial<Clipboard>,
+  { focused = true, ...options }: Partial<MirrorClientOptions> & { focused?: boolean } = {},
+) {
   const win = Object.assign(new EventTarget(), {
     setTimeout: globalThis.setTimeout,
     clearTimeout: globalThis.clearTimeout,
@@ -57,6 +60,7 @@ function clipboardSession(clipboard: Partial<Clipboard>, focused = true) {
   const client = createTestClient({
     wsUrl: "wss://localhost/ws",
     getModifierMode: () => "win_ctrl_to_cmd",
+    ...options,
   });
   client.connect();
   const announce = (text: string) => client["handleBinaryMessage"](encodeClipboardText(text));
@@ -73,6 +77,55 @@ function clipboardItem(type: string, contents: string): ClipboardItem {
   };
 }
 
+describe("MirrorClient remote shortcuts", () => {
+  const down = (code: string) => encodeInputEvent({ type: "key", code, pressed: true });
+  const up = (code: string) => encodeInputEvent({ type: "key", code, pressed: false });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("sends canonical Mac codes synchronously and releases modifiers in reverse order", () => {
+    const { client, packets } = clipboardSession({});
+    const modifiers = Object.freeze(["MetaLeft", "ShiftLeft"]);
+    client.sendRemoteShortcut(modifiers, "Tab");
+    client.sendRemoteShortcut(["ControlLeft"], "ArrowLeft");
+    client.sendRemoteShortcut([], "Escape");
+    expect(packets).toEqual([
+      down("MetaLeft"), down("ShiftLeft"), down("Tab"), up("Tab"), up("ShiftLeft"), up("MetaLeft"),
+      down("ControlLeft"), down("ArrowLeft"), up("ArrowLeft"), up("ControlLeft"),
+      down("Escape"), up("Escape"),
+    ]);
+  });
+
+  it("resets held input before a shortcut and ignores the late physical release", () => {
+    vi.useFakeTimers();
+    const { client, win, packets } = clipboardSession({});
+    client["inputCapture"].attach();
+    win.dispatchEvent(Object.assign(new Event("keydown"), { code: "ControlLeft", ctrlKey: true }));
+    vi.advanceTimersByTime(100);
+    client.sendRemoteShortcut(["ControlLeft"], "KeyC");
+    win.dispatchEvent(Object.assign(new Event("keyup"), { code: "ControlLeft", ctrlKey: false }));
+    expect(packets).toEqual([
+      down("MetaLeft"), encodeInputEvent({ type: "release_all_modifiers" }),
+      down("ControlLeft"), down("KeyC"), up("KeyC"), up("ControlLeft"),
+    ]);
+    client.disconnect();
+  });
+
+  it("does nothing without an open socket", () => {
+    const { client, socket, packets } = clipboardSession({});
+    for (const state of [0, 2, 3]) {
+      socket.readyState = state;
+      client.sendRemoteShortcut(["MetaLeft"], "KeyW");
+    }
+    client.disconnect();
+    client.sendRemoteShortcut([], "Escape");
+    expect(packets).toEqual([]);
+  });
+});
+
 describe("MirrorClient clipboard ownership", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -86,7 +139,7 @@ describe("MirrorClient clipboard ownership", () => {
     const { client, packets, announce, paste } = clipboardSession({
       readText: async () => local,
       writeText: reason === "unsupported" ? undefined : writeText,
-    }, reason !== "unfocused");
+    }, { focused: reason !== "unfocused" });
     expect(await client.syncClipboardFromBrowser()).toBe(true);
     announce("fresh Mac copy");
     await Promise.resolve();
@@ -334,6 +387,37 @@ describe("MirrorClient clipboard operations", () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("never reads the clipboard or sends Command for Right Ctrl+V across a menu pause", () => {
+    let paused = false;
+    const read = vi.fn(async () => []);
+    const readText = vi.fn(async () => "private");
+    const { client, win, packets } = clipboardSession({ read, readText }, {
+      getModifierMode: () => "win_left_ctrl_to_cmd",
+      isInputPaused: () => paused,
+    });
+    client["inputCapture"].attach();
+    const key = (type: string, code: string, ctrlKey = true) =>
+      win.dispatchEvent(Object.assign(new Event(type), { code, key: code, ctrlKey }));
+    key("keydown", "ControlRight");
+    paused = true;
+    client.releaseAllModifiers();
+    key("keydown", "Escape");
+    paused = false;
+    client.focusInput();
+    key("keyup", "Escape");
+    key("keydown", "KeyV");
+    key("keyup", "KeyV");
+    key("keyup", "ControlRight", false);
+    expect(read).not.toHaveBeenCalled();
+    expect(readText).not.toHaveBeenCalled();
+    const packet = (code: string, pressed: boolean) => encodeInputEvent({ type: "key", code, pressed });
+    expect(packets).toEqual([
+      packet("ControlRight", true), encodeInputEvent({ type: "release_all_modifiers" }),
+      packet("ControlRight", true), packet("KeyV", true), packet("KeyV", false), packet("ControlRight", false),
+    ]);
+    client.disconnect();
   });
 
   it.each(["ready", "timeout"])("delivers Ctrl+V then plain W with clipboard status %s", async (status) => {

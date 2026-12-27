@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import {
   DEFAULT_RENDERER_OPTIONS,
+  MODIFIER_MAP_SETTINGS,
   renderDiagnosticsEqual,
   type CodecPreferenceWire,
   type DisplayInfo,
@@ -13,8 +14,40 @@ import {
 
 export type ConnectionStatus = "disconnected" | "authenticating" | "connecting" | "connected";
 export type QualityPreset = "low" | "medium" | "high";
+export type KeyboardLockState = "inactive" | "locked" | "unsupported" | "failed";
 
 export const IMAGE_ENHANCEMENT_STORAGE_KEY = "mirror.imageEnhancement.v1";
+export const MODIFIER_MODE_STORAGE_KEY = "mirror.modifierMode.v1";
+export const CONFIRM_BEFORE_UNLOAD_STORAGE_KEY = "mirror.confirmBeforeUnload.v1";
+
+function readKeyboardPreference(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function saveKeyboardPreference(key: string, value: ModifierMapSetting | boolean): void {
+  try {
+    localStorage.setItem(key, String(value));
+  } catch {
+    // Preferences still apply to this session when storage is unavailable.
+  }
+}
+
+export function loadModifierMode(): ModifierMapSetting {
+  const value = readKeyboardPreference(MODIFIER_MODE_STORAGE_KEY);
+  return MODIFIER_MAP_SETTINGS.find((mode) => mode === value) ?? "auto";
+}
+
+export function loadConfirmBeforeUnload(): boolean {
+  return readKeyboardPreference(CONFIRM_BEFORE_UNLOAD_STORAGE_KEY) !== "false";
+}
+
+function keyboardLockStatus(keyboardLockState: KeyboardLockState) {
+  return { keyboardLockState, keyboardLocked: keyboardLockState === "locked" };
+}
 
 const VALID_SCALING_MODES: ReadonlySet<ScalingMode> = new Set([
   "auto",
@@ -45,10 +78,8 @@ export function loadImageEnhancementPreferences(): ImageEnhancementPreferences {
     scalingMode: DEFAULT_RENDERER_OPTIONS.scalingMode,
     casSharpness: DEFAULT_RENDERER_OPTIONS.casSharpness,
   };
-  if (typeof localStorage === "undefined") {
-    return defaults;
-  }
   try {
+    if (typeof localStorage === "undefined") return defaults;
     const raw = localStorage.getItem(IMAGE_ENHANCEMENT_STORAGE_KEY);
     if (!raw) {
       return defaults;
@@ -70,10 +101,8 @@ export function loadImageEnhancementPreferences(): ImageEnhancementPreferences {
 }
 
 export function saveImageEnhancementPreferences(prefs: ImageEnhancementPreferences): void {
-  if (typeof localStorage === "undefined") {
-    return;
-  }
   try {
+    if (typeof localStorage === "undefined") return;
     localStorage.setItem(
       IMAGE_ENHANCEMENT_STORAGE_KEY,
       JSON.stringify({
@@ -134,11 +163,14 @@ interface MirrorState {
   resolutionScale: ResolutionScaleWire;
   codecPreference: CodecPreferenceWire;
   modifierMode: ModifierMapSetting;
+  confirmBeforeUnload: boolean;
   scalingMode: ScalingMode;
   casSharpness: number;
   renderDiagnostics: RenderDiagnostics | null;
   settingsOpen: boolean;
+  keyboardMenuOpen: boolean;
   fullscreen: boolean;
+  keyboardLockState: KeyboardLockState;
   keyboardLocked: boolean;
   audioEnabled: boolean;
   displays: DisplayInfo[];
@@ -155,11 +187,14 @@ interface MirrorState {
   setResolutionScale: (scale: ResolutionScaleWire) => void;
   setCodecPreference: (pref: CodecPreferenceWire) => void;
   setModifierMode: (mode: ModifierMapSetting) => void;
+  setConfirmBeforeUnload: (enabled: boolean) => void;
   setScalingMode: (mode: ScalingMode) => void;
   setCasSharpness: (sharpness: number) => void;
   setRenderDiagnostics: (diagnostics: RenderDiagnostics | null) => void;
   setSettingsOpen: (open: boolean) => void;
+  setKeyboardMenuOpen: (open: boolean) => void;
   setFullscreen: (fullscreen: boolean) => void;
+  setKeyboardLockState: (state: KeyboardLockState) => void;
   setKeyboardLocked: (locked: boolean) => void;
   setAudioEnabled: (enabled: boolean) => void;
   setDisplayList: (displays: DisplayInfo[], activeIndex: number) => void;
@@ -178,8 +213,9 @@ const initialSessionState = {
   lastError: null,
   renderDiagnostics: null,
   settingsOpen: false,
+  keyboardMenuOpen: false,
   fullscreen: false,
-  keyboardLocked: false,
+  ...keyboardLockStatus("inactive"),
   audioEnabled: false,
   displays: [],
   activeDisplayIndex: 0,
@@ -215,16 +251,26 @@ export const useMirrorStore = create<MirrorState>((set) => ({
   qualityPresetOverridden: false,
   resolutionScale: 100,
   codecPreference: "auto",
-  modifierMode: "auto",
+  modifierMode: loadModifierMode(),
+  confirmBeforeUnload: loadConfirmBeforeUnload(),
   scalingMode: initialImagePrefs.scalingMode,
   casSharpness: initialImagePrefs.casSharpness,
-  setStatus: (status) => set({ status }),
+  setStatus: (status) => set(status === "connected" ? { status } : { status, keyboardMenuOpen: false }),
   endSession: (lastError = null) => set({ ...initialSessionState, lastError }),
   setLastError: (lastError) => set({ lastError }),
   setQualityPreset: (qualityPreset) => set({ qualityPreset, qualityPresetOverridden: true }),
   setResolutionScale: (resolutionScale) => set({ resolutionScale }),
   setCodecPreference: (codecPreference) => set({ codecPreference }),
-  setModifierMode: (modifierMode) => set({ modifierMode }),
+  setModifierMode: (modifierMode) => {
+    if (!MODIFIER_MAP_SETTINGS.includes(modifierMode)) return;
+    saveKeyboardPreference(MODIFIER_MODE_STORAGE_KEY, modifierMode);
+    set({ modifierMode });
+  },
+  setConfirmBeforeUnload: (confirmBeforeUnload) => {
+    if (typeof confirmBeforeUnload !== "boolean") return;
+    saveKeyboardPreference(CONFIRM_BEFORE_UNLOAD_STORAGE_KEY, confirmBeforeUnload);
+    set({ confirmBeforeUnload });
+  },
   setScalingMode: (mode) =>
     set((state) => {
       if (!isValidScalingMode(mode)) {
@@ -255,9 +301,14 @@ export const useMirrorStore = create<MirrorState>((set) => ({
       }
       return { renderDiagnostics };
     }),
-  setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
-  setFullscreen: (fullscreen) => set({ fullscreen }),
-  setKeyboardLocked: (keyboardLocked) => set({ keyboardLocked }),
+  setSettingsOpen: (settingsOpen) =>
+    set(settingsOpen ? { settingsOpen, keyboardMenuOpen: false } : { settingsOpen }),
+  setKeyboardMenuOpen: (keyboardMenuOpen) =>
+    set(keyboardMenuOpen ? { keyboardMenuOpen, settingsOpen: false } : { keyboardMenuOpen }),
+  setFullscreen: (fullscreen) =>
+    set(fullscreen ? { fullscreen } : { fullscreen, ...keyboardLockStatus("inactive") }),
+  setKeyboardLockState: (state) => set(keyboardLockStatus(state)),
+  setKeyboardLocked: (locked) => set(keyboardLockStatus(locked ? "locked" : "inactive")),
   setAudioEnabled: (audioEnabled) => set({ audioEnabled }),
   setDisplayList: (displays, activeDisplayIndex) => set({ displays, activeDisplayIndex }),
   setRemoteClipboard: (remoteClipboard) => set({ remoteClipboard }),

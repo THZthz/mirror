@@ -1,5 +1,12 @@
-export type ModifierMapSetting = "auto" | "passthrough" | "win_ctrl_to_cmd" | "win_alt_to_cmd";
-export type EffectiveModifierMode = "passthrough" | "win_ctrl_to_cmd" | "win_alt_to_cmd";
+export const MODIFIER_MAP_SETTINGS = [
+  "auto",
+  "win_ctrl_to_cmd",
+  "win_left_ctrl_to_cmd",
+  "win_alt_to_cmd",
+  "passthrough",
+] as const;
+export type ModifierMapSetting = (typeof MODIFIER_MAP_SETTINGS)[number];
+export type EffectiveModifierMode = Exclude<ModifierMapSetting, "auto">;
 
 interface NavigatorUAData {
   platform?: string;
@@ -38,6 +45,7 @@ function normalizeMetaCode(code: string): string {
  * Remaps browser `KeyboardEvent.code` modifier keys for Windows/Linux clients controlling macOS.
  *
  * - `win_ctrl_to_cmd`: Ctrl -> Cmd (Meta), Win/Super (Meta) -> Control, Alt -> Option
+ * - `win_left_ctrl_to_cmd`: Only left Ctrl becomes Cmd, preserving right Ctrl for the terminal
  * - `win_alt_to_cmd`: Alt -> Cmd (Meta), Win/Super (Meta) -> Option (Alt), Ctrl -> Control
  * - `passthrough`: 1:1 macOS mapping
  */
@@ -46,12 +54,12 @@ export function remapKeyboardCode(rawCode: string, mode: EffectiveModifierMode):
   if (mode === "passthrough") {
     return code;
   }
-  if (mode === "win_ctrl_to_cmd") {
+  if (mode === "win_ctrl_to_cmd" || mode === "win_left_ctrl_to_cmd") {
     switch (code) {
       case "ControlLeft":
         return "MetaLeft";
       case "ControlRight":
-        return "MetaRight";
+        return mode === "win_left_ctrl_to_cmd" ? "ControlRight" : "MetaRight";
       case "MetaLeft":
         return "ControlLeft";
       case "MetaRight":

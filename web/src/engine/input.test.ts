@@ -88,6 +88,40 @@ afterEach(() => {
 });
 
 describe("InputCaptureController keyboard ownership", () => {
+  it("reserves Ctrl+Alt+Shift+K for the local keyboard menu during remote input", () => {
+    let paused = false;
+    const onToggleKeyboardMenu = vi.fn(() => { paused = true; });
+    const { down, up, events } = capture({ isPaused: () => paused, onToggleKeyboardMenu });
+    const flags = { ...ctrl, altKey: true, shiftKey: true };
+    down("ControlRight", ctrl);
+    down("AltLeft", { ...ctrl, altKey: true });
+    down("ShiftLeft", flags);
+    expectOwnership(down("KeyK", { ...flags, repeat: true }), true);
+    expect(onToggleKeyboardMenu).not.toHaveBeenCalled();
+    expectOwnership(down("KeyK", flags), true);
+    expect(events).toEqual([press("ControlRight"), press("AltLeft"), press("ShiftLeft"), reset]);
+    expectOwnership(down("KeyK", flags), false);
+    up("KeyK", flags);
+    up("ShiftLeft");
+    up("AltLeft");
+    up("ControlRight");
+    paused = false;
+    expect(onToggleKeyboardMenu).toHaveBeenCalledTimes(1);
+    down("KeyK");
+    up("KeyK");
+    expect(events.slice(4)).toEqual([press("KeyK"), release("KeyK")]);
+  });
+
+  it("forwards Ctrl+Alt+Shift+K when no menu shortcut is configured", () => {
+    const { down, up, events } = capture();
+    const flags = { ...ctrl, altKey: true, shiftKey: true };
+    down("KeyK", flags);
+    up("KeyK", flags);
+    expect(events).toEqual([
+      press("ControlLeft"), press("AltLeft"), press("ShiftLeft"), press("KeyK"), release("KeyK"),
+    ]);
+  });
+
   it("consumes both phases of a remote keystroke at window capture and removes both listeners", () => {
     const { win, doc, ime, canvas, controller, down, up, events } = capture();
     controller.attach();
@@ -447,7 +481,131 @@ describe("InputCaptureController FIFO paste ordering", () => {
 });
 
 describe("InputCaptureController modifier recovery", () => {
-  it.each(["win_ctrl_to_cmd", "passthrough"] as const)("never infers Ctrl from a trackpad pinch in %s", (mode) => {
+  it.each(["pause", "fullscreen exit"])("preserves Right Ctrl+V without clipboard sync across %s", (reason) => {
+    let paused = false;
+    const onBeforePaste = vi.fn();
+    const { down, up, controller, events } = capture({
+      isPaused: () => paused, getModifierMode: () => "win_left_ctrl_to_cmd", onBeforePaste,
+    });
+    down("ControlRight", ctrl);
+    paused = reason === "pause";
+    controller.releaseAll();
+    if (paused) {
+      expectOwnership(down("Escape", ctrl), false);
+      expectOwnership(up("Escape", ctrl), false);
+    }
+    paused = false;
+    down("KeyV", ctrl);
+    up("KeyV", ctrl);
+    up("ControlRight");
+    expect(onBeforePaste).not.toHaveBeenCalled();
+    expect(events).toEqual([
+      press("ControlRight"), reset, press("ControlRight"), press("KeyV"), release("KeyV"), release("ControlRight"),
+    ]);
+  });
+
+  it("tracks modifier presses and releases on local controls while paused", () => {
+    let paused = false;
+    const { down, up, controller, events } = capture({ isPaused: () => paused });
+    down("ControlLeft", ctrl);
+    paused = true;
+    controller.releaseAll();
+    const target = { tagName: "BUTTON" };
+    const flags = { ...ctrl, ...meta, shiftKey: true, altKey: true };
+    const codes = ["ControlRight", "AltRight", "MetaRight", "ShiftRight"];
+    for (const code of codes) expectOwnership(down(code, { target, ...flags }), false);
+    expectOwnership(up("ControlLeft", { target, ...flags }), false);
+    paused = false;
+    down("KeyX", flags);
+    up("KeyX", flags);
+    for (const code of codes) up(code);
+    expect(events).toEqual([
+      press("ControlLeft"), reset, ...codes.map(press), press("KeyX"), release("KeyX"), ...codes.map(release),
+    ]);
+  });
+
+  it.each(["blur", "hidden", "detach"])("forgets modifier sides on %s", (reason) => {
+    const { down, up, win, doc, controller, events } = capture();
+    down("ControlRight", ctrl);
+    if (reason === "blur") win.dispatch("blur");
+    if (reason === "hidden") {
+      doc.hidden = true;
+      doc.dispatch("visibilitychange");
+      doc.hidden = false;
+    }
+    if (reason === "detach") {
+      controller.detach();
+      controller.attach();
+    }
+    down("KeyC", ctrl);
+    up("KeyC", ctrl);
+    up("ControlRight");
+    expect(events).toEqual([
+      press("ControlRight"), reset, press("ControlLeft"), press("KeyC"), release("KeyC"), release("ControlLeft"),
+    ]);
+  });
+
+  it("recovers a missing Command keyup while right Ctrl keeps its terminal mapping", () => {
+    const onBeforePaste = vi.fn();
+    const { down, up, events } = capture({
+      getModifierMode: () => "win_left_ctrl_to_cmd", onBeforePaste,
+    });
+    down("ControlRight", ctrl);
+    down("ControlLeft", ctrl);
+    down("Space", ctrl);
+    up("ControlLeft", ctrl);
+    expectOwnership(up("Space", ctrl), true);
+    down("KeyV", ctrl);
+    up("KeyV", ctrl);
+    down("KeyC", ctrl);
+    up("KeyC", ctrl);
+    down("KeyX"); // ctrlKey cleared without a ControlRight keyup.
+    up("KeyX");
+    expectOwnership(up("ControlRight"), true);
+    expect(onBeforePaste).not.toHaveBeenCalled();
+    expect(events).toEqual([
+      press("ControlRight"), press("MetaLeft"), press("Space"), release("Space"), release("MetaLeft"),
+      press("KeyV"), release("KeyV"), press("KeyC"), release("KeyC"), release("ControlRight"),
+      press("KeyX"), release("KeyX"),
+    ]);
+  });
+
+  it("balances an inferred left Command and a missing V up across the paste queue", async () => {
+    const paste = deferredPaste();
+    const { down, up, events } = capture({
+      getModifierMode: () => "win_left_ctrl_to_cmd", onBeforePaste: () => paste.promise,
+    });
+    down("KeyV", ctrl);
+    up("ControlRight");
+    down("ControlRight", ctrl);
+    down("KeyD", ctrl);
+    up("KeyD", ctrl);
+    up("ControlRight");
+    expect(events).toEqual([press("MetaLeft")]);
+    paste.resolve(true);
+    await paste.promise;
+    expect(events).toEqual([
+      press("MetaLeft"), press("KeyV"), release("KeyV"), release("MetaLeft"),
+      press("ControlRight"), press("KeyD"), release("KeyD"), release("ControlRight"),
+    ]);
+  });
+
+  it.each(["ControlRight", "OSRight"])("keeps shared Control down when %s is released first", (first) => {
+    const { down, up, events } = capture({ getModifierMode: () => "win_left_ctrl_to_cmd" });
+    const remaining = first === "ControlRight" ? "OSRight" : "ControlRight";
+    const flags = remaining === "ControlRight" ? ctrl : meta;
+    down(first);
+    down(remaining, { ...ctrl, ...meta });
+    up(first, flags);
+    down("ArrowLeft", flags);
+    up("ArrowLeft", flags);
+    up(remaining);
+    expect(events).toEqual([
+      press("ControlRight"), press("ArrowLeft"), release("ArrowLeft"), release("ControlRight"),
+    ]);
+  });
+
+  it.each(["win_ctrl_to_cmd", "win_left_ctrl_to_cmd", "passthrough"] as const)("never infers Ctrl from a trackpad pinch in %s", (mode) => {
     const { canvas, down, up, events } = capture({ getModifierMode: () => mode });
     canvas.dispatch("wheel", { ...wheel, ...ctrl });
     canvas.dispatch("pointermove", { ...pointer, buttons: 0 });
@@ -578,7 +736,7 @@ describe("InputCaptureController modifier recovery", () => {
     ]);
   });
 
-  it.each(["win_ctrl_to_cmd", "win_alt_to_cmd"] as const)("protects AltGr text and pointer input under %s", (mode) => {
+  it.each(["win_ctrl_to_cmd", "win_left_ctrl_to_cmd", "win_alt_to_cmd"] as const)("protects AltGr text and pointer input under %s", (mode) => {
     const onBeforePaste = vi.fn();
     const { down, up, canvas, events } = capture({ getModifierMode: () => mode, onBeforePaste });
     const altGraph = { ...ctrl, altKey: true, getModifierState: (name: string) => name === "AltGraph" };
@@ -607,19 +765,61 @@ describe("InputCaptureController modifier recovery", () => {
     ]);
   });
 
-  it("balances a Windows synthetic Ctrl prefix as soon as AltGraph becomes identifiable", () => {
-    const { down, up, events } = capture({ getModifierMode: () => "win_ctrl_to_cmd" });
+  it.each(["win_ctrl_to_cmd", "win_left_ctrl_to_cmd"] as const)("suppresses a delayed AltGr Ctrl prefix without tapping Command in %s", (mode) => {
+    vi.useFakeTimers();
+    const { down, up, events } = capture({ getModifierMode: () => mode });
     const altGraph = { ...ctrl, altKey: true, getModifierState: () => true };
     down("ControlLeft", ctrl);
+    vi.advanceTimersByTime(5);
     down("AltRight", altGraph);
+    vi.runAllTimers();
     down("KeyE", { ...altGraph, key: "€" });
     up("KeyE", altGraph);
     up("ControlLeft");
     up("AltRight");
     down("KeyW");
     up("KeyW");
+    expect(events).toEqual([text("€"), press("KeyW"), release("KeyW")]);
+  });
+
+  it("does not mistake a synthetic AltGr prefix for Left Ctrl when Right Ctrl stays held", () => {
+    const onBeforePaste = vi.fn();
+    const { down, up, controller, events } = capture({
+      getModifierMode: () => "win_left_ctrl_to_cmd", onBeforePaste,
+    });
+    down("ControlRight", ctrl);
+    down("ControlLeft", ctrl);
+    down("AltRight", { ...ctrl, altKey: true, key: "AltGraph" });
+    up("AltRight", ctrl);
+    controller.releaseAll();
+    down("KeyV", ctrl);
+    up("KeyV", ctrl);
+    up("ControlRight");
+    expect(onBeforePaste).not.toHaveBeenCalled();
     expect(events).toEqual([
-      press("MetaLeft"), release("MetaLeft"), text("€"), press("KeyW"), release("KeyW"),
+      press("ControlRight"), release("ControlRight"), reset, press("ControlRight"),
+      press("KeyV"), release("KeyV"), release("ControlRight"),
+    ]);
+  });
+
+  it("sends real Left Ctrl taps, holds and pointer chords in order and cancels on reset", () => {
+    vi.useFakeTimers();
+    const { down, up, canvas, controller, events } = capture({ getModifierMode: () => "win_left_ctrl_to_cmd" });
+    down("ControlLeft", ctrl);
+    up("ControlLeft");
+    down("ControlLeft", ctrl);
+    vi.advanceTimersByTime(100);
+    expect(events).toEqual([press("MetaLeft"), release("MetaLeft"), press("MetaLeft")]);
+    up("ControlLeft");
+    down("ControlLeft", ctrl);
+    canvas.dispatch("pointerdown", { ...pointer, ...ctrl });
+    canvas.dispatch("pointerup", { ...pointer, ...ctrl });
+    up("ControlLeft");
+    down("ControlLeft", ctrl);
+    controller.releaseAll();
+    vi.runAllTimers();
+    expect(events.slice(3)).toEqual([
+      release("MetaLeft"), press("MetaLeft"), click(true), click(false), release("MetaLeft"), reset,
     ]);
   });
 

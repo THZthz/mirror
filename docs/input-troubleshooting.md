@@ -1,5 +1,7 @@
 # Input troubleshooting
 
+While the remote desktop has focus, press **Ctrl+Alt+Shift+K** to open the local Keyboard menu. Mirror releases held remote keys when the menu opens. Use Tab to reach **Release All Stuck Keys** or a Mac shortcut. Press Escape to close the menu and return input to the remote desktop.
+
 Mirror's authenticated HUD and `GET /api/input-status` report the host input injector's aggregate counters and whether CoreGraphics permits event posting. A successful injector return is not proof that macOS delivered the event to its foreground application. Screen capture is independent: the fresh-frame count excludes deliberate still-frame refreshes, and the age of the last fresh frame can legitimately grow on a still desktop. The endpoint does not expose keystrokes, pointer coordinates, or clipboard contents.
 
 If input permission is denied, verify that the installed `/Applications/Mirror.app` is signed with the intended stable application identity and grant that app the required accessibility/event-posting permission in System Settings > Privacy & Security. On macOS 27.3, Apple calls the relevant permission for non-assistive apps System & App Protection Override ([Apple guidance](https://support.apple.com/en-us/149699)). The system may require an interactive administrator confirmation. Do not grant unrelated permissions or disable the OS screen lock or security protections to work around missing consent. Reconnect after granting the permission; Mirror rechecks permission as it processes input.

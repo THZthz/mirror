@@ -3,7 +3,6 @@ import {
   MirrorClient,
   resolveModifierMode,
   type CodecPreferenceWire,
-  type ModifierMapSetting,
   type RenderDiagnostics,
   type ResolutionScaleWire,
   type ScalingMode,
@@ -22,8 +21,14 @@ declare global {
   }
 }
 
+function isInputPaused(state: ReturnType<typeof useMirrorStore.getState>) {
+  return state.settingsOpen || state.keyboardMenuOpen;
+}
+
 export function App() {
   const status = useMirrorStore((s) => s.status);
+  const confirmBeforeUnload = useMirrorStore((s) => s.confirmBeforeUnload);
+  const keyboardLocked = useMirrorStore((s) => s.keyboardLocked);
   const setStatus = useMirrorStore((s) => s.setStatus);
   const endSession = useMirrorStore((s) => s.endSession);
   const setLastError = useMirrorStore((s) => s.setLastError);
@@ -72,6 +77,18 @@ export function App() {
   const sessionActive = status === "connecting" || status === "connected";
 
   useEffect(() => {
+    if (status !== "connected" || !confirmBeforeUnload || keyboardLocked || navigator.webdriver === true) {
+      return;
+    }
+    function warnBeforeUnload(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+    window.addEventListener("beforeunload", warnBeforeUnload);
+    return () => window.removeEventListener("beforeunload", warnBeforeUnload);
+  }, [status, confirmBeforeUnload, keyboardLocked]);
+
+  useEffect(() => {
     if (status !== "connected") { setHostInputStatus(null); return; }
     let cancelled = false;
     const controller = new AbortController();
@@ -106,8 +123,9 @@ export function App() {
         scalingMode: initialState.scalingMode,
         casSharpness: initialState.casSharpness,
       },
-      isInputPaused: () => useMirrorStore.getState().settingsOpen,
+      isInputPaused: () => isInputPaused(useMirrorStore.getState()),
       getModifierMode: () => resolveModifierMode(useMirrorStore.getState().modifierMode),
+      onToggleKeyboardMenu: () => useMirrorStore.getState().setKeyboardMenuOpen(true),
       onConnected: () => {
         setLastError(null);
         setStatus("connected");
@@ -162,10 +180,10 @@ export function App() {
       },
     });
     clientRef.current = client;
-    // Release synchronously on the store transition, before the dialog takes focus.
+    // Release remote input before local controls take focus or the mapping changes.
     const unsubscribe = useMirrorStore.subscribe((state, previous) => {
-      if (state.settingsOpen && !previous.settingsOpen) {
-        clientRef.current?.releaseAllModifiers();
+      if ((isInputPaused(state) && !isInputPaused(previous)) || state.modifierMode !== previous.modifierMode) {
+        client.releaseAllModifiers();
       }
     });
     window.__mirrorDebug = {
@@ -232,8 +250,12 @@ export function App() {
     clientRef.current?.selectDisplay(displayId);
   }, []);
 
-  const handleModifierModeChange = useCallback((_mode: ModifierMapSetting) => {
+  const handleReleaseAllKeys = useCallback(() => {
     clientRef.current?.releaseAllModifiers();
+  }, []);
+
+  const handleRemoteShortcut = useCallback((modifiers: readonly string[], key: string) => {
+    clientRef.current?.sendRemoteShortcut(modifiers, key);
   }, []);
 
   const handleScalingModeChange = useCallback((scalingMode: ScalingMode) => {
@@ -245,7 +267,7 @@ export function App() {
   }, []);
 
   const focusInput = useCallback((client = clientRef.current) => {
-    if (client && clientRef.current === client && !useMirrorStore.getState().settingsOpen) {
+    if (client && clientRef.current === client && !isInputPaused(useMirrorStore.getState())) {
       client.focusInput();
     }
   }, []);
@@ -300,6 +322,9 @@ export function App() {
         onDisconnect={handleDisconnect}
         onToggleAudio={() => void handleToggleAudio()}
         onCopyRemoteClipboard={() => void handleCopyRemoteClipboard()}
+        onReleaseAllKeys={handleReleaseAllKeys}
+        onSendShortcut={handleRemoteShortcut}
+        onCloseAutoFocus={focusInput}
       />
       <SettingsDialog
         onCloseAutoFocus={focusInput}
@@ -309,7 +334,6 @@ export function App() {
         onScalingModeChange={handleScalingModeChange}
         onCasSharpnessChange={handleCasSharpnessChange}
         onDisplaySelect={handleDisplaySelect}
-        onModifierModeChange={handleModifierModeChange}
         onToggleAudio={() => void handleToggleAudio()}
         onSyncClipboardToHost={() => void handleSyncClipboardToHost()}
         onCopyRemoteClipboard={() => void handleCopyRemoteClipboard()}
