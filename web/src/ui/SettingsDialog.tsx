@@ -10,7 +10,9 @@ import {
   X,
 } from "lucide-react";
 import {
+  CONNECTION_PROFILES,
   MODIFIER_MAP_SETTINGS,
+  TARGET_FPS_OPTIONS,
   resolveModifierMode,
   type CodecPreferenceWire,
   type ResolutionScaleWire,
@@ -19,14 +21,18 @@ import {
 import { type QualityPreset, useMirrorStore } from "../store/useMirrorStore";
 import { LoginAttemptsCard } from "./LoginAttemptsCard";
 import { MODIFIER_PRESETS } from "./modifierPresets";
-import { buildPipelineStatus, type ColorRangeTone } from "./pipelineStatus";
+import {
+  PROFILE_LABELS, bitratePair, buildPipelineStatus, presetBitrates, stageLatencies, type ColorRangeTone,
+} from "./pipelineStatus";
 import { TrafficStatsCard } from "./TrafficStatsCard";
 
-const PRESETS: { value: QualityPreset; label: string; detail: string }[] = [
-  { value: "low", label: "Low", detail: "4 / 8 Mbps" },
-  { value: "medium", label: "Medium", detail: "9 / 17 Mbps" },
-  { value: "high", label: "High", detail: "14 / 20 Mbps" },
+const PRESETS: { value: QualityPreset; label: string }[] = [
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
 ];
+
+const selectClass = "mt-2 block w-full rounded-xl border border-[#444746] bg-[#1E1F20] px-3 py-2.5 text-xs text-[#E3E3E3] hover:border-[#8E918F] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA]";
 
 const SCALES: { value: ResolutionScaleWire; label: string }[] = [
   { value: 100, label: "100% Native" },
@@ -91,7 +97,11 @@ export function SettingsDialog({
 }: SettingsDialogProps) {
   const open = useMirrorStore((s) => s.settingsOpen);
   const setOpen = useMirrorStore((s) => s.setSettingsOpen);
-  const preset = useMirrorStore((s) => s.qualityPreset);
+  const profileOverride = useMirrorStore((s) => s.connectionProfileOverride);
+  const fpsOverride = useMirrorStore((s) => s.targetFpsOverride);
+  const setConnectionProfile = useMirrorStore((s) => s.setConnectionProfile);
+  const setTargetFps = useMirrorStore((s) => s.setTargetFps);
+  const preset = useMirrorStore((s) => s.qualityPresetOverridden ? s.qualityPreset : null);
   const setPreset = useMirrorStore((s) => s.setQualityPreset);
   const resolutionScale = useMirrorStore((s) => s.resolutionScale);
   const setResolutionScale = useMirrorStore((s) => s.setResolutionScale);
@@ -185,14 +195,18 @@ export function SettingsDialog({
               <div>
                 <h3 className="text-xs font-medium tracking-[0.01em] text-[#E3E3E3]">
                   Bitrate Target (Adaptive)
+                  <span className="ml-2 text-[11px] font-normal text-[#C4C7C5]">Average / peak</span>
                 </h3>
                 <div className="mt-2 grid grid-cols-3 gap-2">
                   {PRESETS.map((item) => {
-                    const active = preset === item.value;
+                    const [avg, peak] = presetBitrates(stats.connectionProfile, stats.videoCodec, item.value);
+                    const active = preset ? preset === item.value
+                      : stats.activeBitrateKbps === avg && stats.activeMaxBitrateKbps === peak;
                     return (
                       <button
                         key={item.value}
                         type="button"
+                        aria-pressed={active}
                         onClick={() => handlePreset(item.value)}
                         className={`flex flex-col items-start rounded-xl border px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA] ${
                           active
@@ -211,12 +225,48 @@ export function SettingsDialog({
                             active ? "text-[#C2E7FF]/80" : "text-[#C4C7C5]"
                           }`}
                         >
-                          {item.detail}
+                          {bitratePair(avg, peak)}
                         </div>
                       </button>
                     );
                   })}
                 </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 text-xs font-medium">
+                <label>
+                  Connection Profile
+                  <select
+                    className={selectClass}
+                    value={profileOverride ?? stats.connectionProfile}
+                    onChange={(event) => {
+                      const profile = CONNECTION_PROFILES.find((p) => p === event.target.value);
+                      if (profile) setConnectionProfile(profile);
+                    }}
+                  >
+                    {CONNECTION_PROFILES.map((p) => (
+                      <option key={p} value={p}>{PROFILE_LABELS[p]}</option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Target FPS
+                  <select
+                    className={selectClass}
+                    value={fpsOverride ?? stats.targetFps}
+                    onChange={(event) => {
+                      const fps = TARGET_FPS_OPTIONS.find((rate) => rate === Number(event.target.value));
+                      if (fps) setTargetFps(fps);
+                    }}
+                  >
+                    {fpsOverride === null && !TARGET_FPS_OPTIONS.some((fps) => fps === stats.targetFps) && (
+                      <option value={stats.targetFps}>{stats.targetFps} Hz (host)</option>
+                    )}
+                    {TARGET_FPS_OPTIONS.map((fps) => (
+                      <option key={fps} value={fps}>{fps} Hz</option>
+                    ))}
+                  </select>
+                </label>
               </div>
 
               {/* Resolution Scale (Material 3 Segmented Button) */}
@@ -404,9 +454,9 @@ export function SettingsDialog({
                   </div>
 
                   <div className="bg-[#131314] px-3 py-2">
-                    <dt className="text-[10px] text-[#8E918F]">Codec</dt>
+                    <dt className="text-[10px] text-[#8E918F]">Codec · Capture format</dt>
                     <dd className="mt-1 font-mono text-xs font-medium text-[#E3E3E3]">
-                      {pipeline.codecLabel}
+                      {pipeline.codecLabel} · {pipeline.capturePixelFormat}
                     </dd>
                   </div>
 
@@ -446,6 +496,27 @@ export function SettingsDialog({
                           {pipeline.colorRangeLabel}
                         </span>
                       )}
+                    </dd>
+                  </div>
+                  <div className="bg-[#131314] px-3 py-2">
+                    <dt className="text-[10px] text-[#8E918F]">Connection · Target FPS</dt>
+                    <dd className="mt-1 font-mono text-xs">{pipeline.connection}</dd>
+                  </div>
+                  <div className="bg-[#131314] px-3 py-2">
+                    <dt className="text-[10px] text-[#8E918F]">Active average / peak</dt>
+                    <dd className="mt-1 font-mono text-xs tabular-nums">{pipeline.activeBitrate}</dd>
+                  </div>
+                  <div className="bg-[#131314] px-3 py-2 sm:col-span-2">
+                    <dt className="text-[10px] text-[#8E918F]">Stage latency (ms)</dt>
+                    <dd title="RTT measures a round trip. Render measures submission to the renderer.">
+                      <dl className="mt-1 grid grid-cols-5 gap-1">
+                        {stageLatencies(stats).map(({ label, value }) => (
+                          <div key={label}>
+                            <dt className="text-[11px] text-[#C4C7C5]">{label}</dt>
+                            <dd className="mt-0.5 font-mono text-xs text-[#A8C7FA] tabular-nums">{value}</dd>
+                          </div>
+                        ))}
+                      </dl>
                     </dd>
                   </div>
                 </dl>

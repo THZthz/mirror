@@ -12,9 +12,13 @@ import {
   encodeInputEvent,
   encodeKeyFrameRequest,
   encodeSelectDisplay,
+  encodeSetConnectionProfile,
+  encodeSetTargetFps,
   encodeSetQualityPreset,
   encodeSetResolutionScale,
   type CodecPreferenceWire,
+  type ConnectionProfile,
+  type TargetFps,
   type DisplayListPacket,
   type QualityPresetWire,
   type ResolutionScaleWire,
@@ -31,7 +35,31 @@ import {
   type VideoRenderer,
 } from "./renderer";
 
-export interface ClientStatsSnapshot {
+export interface PipelineStats {
+  connectionProfile: ConnectionProfile;
+  targetFps: number;
+  capturePixelFormat: string;
+  activeBitrateKbps: number;
+  activeMaxBitrateKbps: number;
+  encodeMs: number;
+  queueMs: number;
+  decodeMs: number;
+  renderMs: number;
+}
+
+export const DEFAULT_PIPELINE_STATS: Readonly<PipelineStats> = {
+  connectionProfile: "tunnel",
+  targetFps: 60,
+  capturePixelFormat: "pending",
+  activeBitrateKbps: 9000,
+  activeMaxBitrateKbps: 17000,
+  encodeMs: 0,
+  queueMs: 0,
+  decodeMs: 0,
+  renderMs: 0,
+};
+
+export interface ClientStatsSnapshot extends PipelineStats {
   fps: number;
   bitrateKbps: number;
   targetBitrateKbps: number;
@@ -62,6 +90,7 @@ export interface MirrorClientOptions {
   onReconnecting?: (attempt: number, delayMs: number, reason: string) => void;
   onDisconnected?: (reason: string) => void;
   onStats?: (stats: ClientStatsSnapshot) => void;
+  onPipelineMetrics?: (stats: PipelineStats) => void;
   onStreamInfo?: (info: StreamInfoPacket) => void;
   onDisplayList?: (list: DisplayListPacket) => void;
   onCapabilitiesProbed?: (caps: ClientCapabilitiesSnapshot) => void;
@@ -74,7 +103,8 @@ export interface MirrorClientOptions {
 type ClipboardSyncResult = "sent" | "skipped" | "failed";
 
 const STATS_INTERVAL_MS = 500;
-const HEARTBEAT_PING_INTERVAL_MS = 5_000;
+const HEARTBEAT_PING_INTERVAL_MS = 2_000;
+
 const PASTE_SYNC_TIMEOUT_MS = 1500;
 const MAX_CLIPBOARD_TEXT_BYTES = 1024 * 1024;
 const MAX_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
@@ -84,6 +114,16 @@ const HEVC422_BACKPRESSURE_THRESHOLD = 3;
 const RESIZE_KEYFRAME_DEBOUNCE_MS = 150;
 
 export const RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000] as const;
+
+// The responder echoes the opaque heartbeat value. Local pings use monotonic microseconds.
+function heartbeatTimestampUs(): bigint {
+  return BigInt(Math.round(performance.now() * 1000));
+}
+
+// Individual render submissions can be shorter than a browser timer tick.
+function smoothDuration(previous: number, sample: number): number {
+  return previous > 0 ? previous + (sample - previous) / 8 : sample;
+}
 
 export function shouldAutoReconnect(code: number, reason: string, userClosed: boolean): boolean {
   if (userClosed || code === 1000) return false;
@@ -152,7 +192,7 @@ export class MirrorClient {
   private rttMs = 0;
   private width = 0;
   private height = 0;
-  private targetBitrateKbps = 9000;
+  private pipeline = { ...DEFAULT_PIPELINE_STATS };
   private codecString = "avc1.640033";
   private videoCodec: VideoCodecWire = "h264";
   private lastStatsAt = 0;
@@ -180,7 +220,7 @@ export class MirrorClient {
   private clipboardRevision = 0;
   private clipboardSyncOpId = 0;
   private clipboardSync: AbortController | null = null;
-  private readonly pendingAckSeqs = new Map<number, { seq: number; timestampUs: bigint }>();
+  private readonly pendingAckSeqs = new Map<number, { seq: number; timestampUs: bigint; submittedAt: number }>();
 
   constructor(options: MirrorClientOptions) {
     this.options = options;
@@ -212,7 +252,7 @@ export class MirrorClient {
     }
 
     this.decoder = new MirrorVideoDecoder(this.renderer, {
-      onFrameRendered: (width, height, timestampUs) => {
+      onFrameRendered: (width, height, timestampUs, decodedAt, renderMs) => {
         this.consecutiveDecodeErrors = 0;
         this.framesInWindow += 1;
         this.lastFrameRenderedAt = performance.now();
@@ -226,6 +266,8 @@ export class MirrorClient {
         const ack = this.pendingAckSeqs.get(timestampUs);
         if (ack) {
           this.pendingAckSeqs.delete(timestampUs);
+          this.pipeline.decodeMs = smoothDuration(this.pipeline.decodeMs, Math.max(0, decodedAt - ack.submittedAt));
+          this.pipeline.renderMs = smoothDuration(this.pipeline.renderMs, renderMs);
           this.sendBinary(encodeDecodeAck(ack.seq, ack.timestampUs));
         }
       },
@@ -254,9 +296,9 @@ export class MirrorClient {
             scaleFactor: 1,
             width: this.width,
             height: this.height,
-            fps: 60,
-            bitrateKbps: this.targetBitrateKbps,
-            maxBitrateKbps: this.targetBitrateKbps,
+            fps: this.pipeline.targetFps,
+            bitrateKbps: this.pipeline.activeBitrateKbps,
+            maxBitrateKbps: this.pipeline.activeMaxBitrateKbps,
             codecString: this.codecString,
           });
           this.requestKeyframe();
@@ -330,6 +372,9 @@ export class MirrorClient {
       this.bytesInWindow = 0;
       this.rxBytesInWindow = 0;
       this.txBytesInWindow = 0;
+      this.rttMs = 0;
+      this.pendingAckSeqs.clear();
+      this.pipeline = { ...DEFAULT_PIPELINE_STATS };
       this.lastStatsAt = performance.now();
       this.inputCapture.attach();
       this.startTimers();
@@ -391,6 +436,14 @@ export class MirrorClient {
         this.options.onDisconnected?.(displayReason);
       }
     };
+  }
+
+  setConnectionProfile(profile: ConnectionProfile): void {
+    this.sendBinary(encodeSetConnectionProfile(profile));
+  }
+
+  setTargetFps(fps: TargetFps): void {
+    this.sendBinary(encodeSetTargetFps(fps));
   }
 
   setQualityPreset(preset: QualityPresetWire): void {
@@ -1149,7 +1202,9 @@ export class MirrorClient {
 
         this.width = info.width;
         this.height = info.height;
-        this.targetBitrateKbps = info.bitrateKbps;
+        this.pipeline.activeBitrateKbps = info.bitrateKbps;
+        this.pipeline.activeMaxBitrateKbps = info.maxBitrateKbps;
+        this.pipeline.targetFps = info.fps;
         this.videoCodec = info.codec;
         this.codecString = nextCodecString;
 
@@ -1171,6 +1226,22 @@ export class MirrorClient {
           this.consecutiveDecodeErrors = 0;
           this.configureDecoderWithFallback(info);
         }
+        break;
+      }
+
+      case "pipeline_metrics": {
+        const m = msg.metrics;
+        this.pipeline = {
+          ...this.pipeline,
+          connectionProfile: m.profile,
+          targetFps: m.targetFps,
+          capturePixelFormat: m.capturePixelFormat,
+          activeBitrateKbps: m.avgBitrateKbps,
+          activeMaxBitrateKbps: m.maxBitrateKbps,
+          encodeMs: m.encodeUs / 1000,
+          queueMs: m.queueUs / 1000,
+        };
+        this.options.onPipelineMetrics?.({ ...this.pipeline });
         break;
       }
 
@@ -1209,16 +1280,16 @@ export class MirrorClient {
           timestamp: tsNum,
           data: pkt.payload,
         });
+        if (this.pendingAckSeqs.size >= 64) {
+          const oldestKey = this.pendingAckSeqs.keys().next().value;
+          if (oldestKey !== undefined) this.pendingAckSeqs.delete(oldestKey);
+        }
+        this.pendingAckSeqs.set(tsNum, {
+          seq: pkt.seq, timestampUs: pkt.timestampUs, submittedAt: performance.now(),
+        });
         const result = this.decoder.decode(chunk);
-        if (result === "decoded") {
-          if (this.pendingAckSeqs.size > 64) {
-            const oldestKey = this.pendingAckSeqs.keys().next().value;
-            if (oldestKey !== undefined) {
-              this.pendingAckSeqs.delete(oldestKey);
-            }
-          }
-          this.pendingAckSeqs.set(tsNum, { seq: pkt.seq, timestampUs: pkt.timestampUs });
-        } else {
+        if (result !== "decoded") {
+          this.pendingAckSeqs.delete(tsNum);
           this.droppedFrames += 1;
           if (result === "dropped_backpressure") {
             this.requestKeyframe();
@@ -1234,9 +1305,9 @@ export class MirrorClient {
       }
 
       case "heartbeat_pong": {
-        const nowMs = BigInt(Date.now());
-        if (nowMs >= msg.timestampMs) {
-          this.rttMs = Number(nowMs - msg.timestampMs);
+        const elapsedUs = heartbeatTimestampUs() - msg.timestampMs;
+        if (elapsedUs >= 0n) {
+          this.rttMs = Number(elapsedUs) / 1000;
         }
         break;
       }
@@ -1256,6 +1327,8 @@ export class MirrorClient {
 
     try {
       this.pendingAckSeqs.clear();
+      this.pipeline.decodeMs = 0;
+      this.pipeline.renderMs = 0;
       this.decoder.configure(config);
     } catch (err) {
       console.warn(`[mirror-engine] synchronous configure failed for ${codec}:`, err);
@@ -1335,9 +1408,10 @@ export class MirrorClient {
       this.lastStatsAt = now;
 
       this.options.onStats?.({
+        ...this.pipeline,
         fps,
         bitrateKbps,
-        targetBitrateKbps: this.targetBitrateKbps,
+        targetBitrateKbps: this.pipeline.activeBitrateKbps,
         rxKbps,
         txKbps,
         totalRxBytes: this.totalRxBytes,
@@ -1352,7 +1426,7 @@ export class MirrorClient {
     }, STATS_INTERVAL_MS);
 
     this.pingTimer = window.setInterval(() => {
-      this.sendBinary(encodeHeartbeatPing(BigInt(Date.now())));
+      this.sendBinary(encodeHeartbeatPing(heartbeatTimestampUs()));
     }, HEARTBEAT_PING_INTERVAL_MS);
   }
 

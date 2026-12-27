@@ -130,6 +130,8 @@ export function App() {
         setStatus("connected");
         const sync = getReconnectSyncPreferences(useMirrorStore.getState());
         console.info("[mirror-app] syncing saved stream preferences after connect", sync);
+        if (sync.connectionProfile !== null) client.setConnectionProfile(sync.connectionProfile);
+        if (sync.targetFps !== null) client.setTargetFps(sync.targetFps);
         if (sync.qualityPreset !== null) {
           clientRef.current?.setQualityPreset(sync.qualityPreset);
         }
@@ -142,6 +144,9 @@ export function App() {
       onDisconnected: (reason) => {
         endSession(`Session ended: ${reason}`);
       },
+      onPipelineMetrics: (metrics) => {
+        updateStats({ ...metrics, targetBitrateKbps: metrics.activeBitrateKbps });
+      },
       onStreamInfo: (info) => {
         updateStats({
           width: info.width,
@@ -149,6 +154,9 @@ export function App() {
           codec: info.codecString,
           videoCodec: info.codec,
           targetBitrateKbps: info.bitrateKbps,
+          activeBitrateKbps: info.bitrateKbps,
+          activeMaxBitrateKbps: info.maxBitrateKbps,
+          targetFps: info.fps,
         });
       },
       onDisplayList: (list) => {
@@ -179,6 +187,12 @@ export function App() {
     clientRef.current = client;
     // Release remote input before local controls take focus or the mapping changes.
     const unsubscribe = useMirrorStore.subscribe((state, previous) => {
+      if (state.connectionProfileOverride !== null && state.connectionProfileOverride !== previous.connectionProfileOverride) {
+        client.setConnectionProfile(state.connectionProfileOverride);
+      }
+      if (state.targetFpsOverride !== null && state.targetFpsOverride !== previous.targetFpsOverride) {
+        client.setTargetFps(state.targetFpsOverride);
+      }
       if ((isInputPaused(state) && !isInputPaused(previous)) || state.modifierMode !== previous.modifierMode) {
         client.releaseAllModifiers();
       }

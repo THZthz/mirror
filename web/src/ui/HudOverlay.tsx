@@ -16,6 +16,7 @@ import {
 import { useMirrorStore } from "../store/useMirrorStore";
 import { observeFullscreen } from "./fullscreen";
 import { KeyboardMenu } from "./KeyboardMenu";
+import { PROFILE_LABELS, codecLabel, formatLatency, stageLatencies } from "./pipelineStatus";
 
 export interface HostInputStatus {
   post_event_access: boolean | null;
@@ -38,17 +39,6 @@ function exitFullscreen() {
   if (document.fullscreenElement === document.documentElement) {
     // The browser may already be exiting fullscreen on a tab switch.
     void document.exitFullscreen().catch(() => {});
-  }
-}
-
-function codecLabel(videoCodec: "h264" | "hevc_420" | "hevc_422"): string {
-  switch (videoCodec) {
-    case "hevc_422":
-      return "HEVC 4:2:2";
-    case "hevc_420":
-      return "HEVC";
-    default:
-      return "H.264";
   }
 }
 
@@ -191,7 +181,9 @@ export function HudOverlay({
   const resolution =
     stats.width > 0 && stats.height > 0 ? `${stats.width}x${stats.height}` : status;
   const mbps = (stats.bitrateKbps / 1000).toFixed(1);
-  const targetMbps = (stats.targetBitrateKbps / 1000).toFixed(1);
+  const targetMbps = (stats.activeBitrateKbps / 1000).toFixed(1);
+  const profile = PROFILE_LABELS[stats.connectionProfile];
+  const latency = stageLatencies(stats).map(({ label, value }) => `${label} ${value}`).join(" · ");
   const staleFrameSec =
     hostInputStatus?.capture?.last_fresh_age_ms !== null &&
     hostInputStatus?.capture?.last_fresh_age_ms !== undefined &&
@@ -248,7 +240,7 @@ export function HudOverlay({
           />
           <span
             className="hidden min-w-0 truncate font-mono text-[11.5px] tracking-tight text-[#E3E3E3] tabular-nums min-[400px]:inline"
-            title={`Bitrate: ${mbps} / ${targetMbps} Mbps`}
+            title={`${profile} · ${stats.targetFps} Hz · ${stats.capturePixelFormat} · ${mbps} / ${targetMbps} Mbps\n${latency} ms`}
           >
             {resolution}
             <span className="hidden sm:inline">
@@ -261,7 +253,8 @@ export function HudOverlay({
                   </span>
                 </>
               )}
-              {" "}· {stats.fps}fps · {mbps}M · {stats.rttMs}ms
+              {" "}· {stats.fps}/{stats.targetFps}fps · {mbps}M · {formatLatency(stats.rttMs)}ms RTT
+              <span className="hidden lg:inline"> · {profile} · {stats.capturePixelFormat}</span>
             </span>
           </span>
 

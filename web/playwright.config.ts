@@ -33,6 +33,8 @@ export default defineConfig({
     env: {
       MIRROR_PASSWORD: password,
       MIRROR_TOTP_SECRET: "",
+      MIRROR_PROFILE: "tunnel",
+      MIRROR_NOTIFY_ON_LOGIN: "false",
       MIRROR_BITRATE_KBPS: "9000",
       MIRROR_MAX_BITRATE_KBPS: "17000",
       MIRROR_DATA_DIR: dataDir,

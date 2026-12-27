@@ -1,8 +1,9 @@
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use thiserror::Error;
 
 use crate::capture::CapturedFrame;
 use crate::config::{DEFAULT_BITRATE_KBPS, DEFAULT_FPS, DEFAULT_MAX_BITRATE_KBPS};
+use crate::protocol::VIDEO_FRAME_HEADER_LEN;
 
 #[cfg(target_os = "macos")]
 pub mod videotoolbox;
@@ -112,18 +113,52 @@ impl EncoderConfig {
     }
 }
 
+/// Annex-B payload with space for the transport header outside the visible slice.
+#[derive(Debug, Clone)]
+pub struct AnnexB(BytesMut);
+
+impl AnnexB {
+    fn with_capacity(payload_len: usize) -> Self {
+        let mut buf = BytesMut::with_capacity(VIDEO_FRAME_HEADER_LEN + payload_len);
+        buf.resize(VIDEO_FRAME_HEADER_LEN, 0);
+        Self(buf)
+    }
+
+    pub(crate) fn into_buffer(self) -> BytesMut {
+        self.0
+    }
+}
+
+impl From<Bytes> for AnnexB {
+    fn from(payload: Bytes) -> Self {
+        let mut data = Self::with_capacity(payload.len());
+        data.0.extend_from_slice(&payload);
+        data
+    }
+}
+
+impl std::ops::Deref for AnnexB {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0[VIDEO_FRAME_HEADER_LEN..]
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EncodedFrame {
     pub timestamp_us: u64,
     pub keyframe: bool,
     pub codec_config: bool,
-    pub data: Bytes,
+    pub data: AnnexB,
 }
 
 pub trait VideoEncoder: Send {
     fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError>;
     fn flush(&mut self) -> Result<Vec<EncodedFrame>, EncodeError>;
     fn request_keyframe(&mut self);
+    fn update_fps(&mut self, fps: u32) -> Result<(), EncodeError>;
+    fn bitrates(&self) -> (u32, u32);
     fn update_bitrate(&mut self, avg_kbps: u32, max_kbps: u32) -> Result<(), EncodeError>;
     fn codec(&self) -> VideoCodec;
     fn codec_string(&self) -> String;

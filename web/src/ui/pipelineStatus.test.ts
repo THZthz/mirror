@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
-import type { RenderDiagnostics } from "../engine";
+import { DEFAULT_PIPELINE_STATS, type RenderDiagnostics } from "../engine";
 import type { StreamStats } from "../store/useMirrorStore";
-import { buildPipelineStatus } from "./pipelineStatus";
+import { bitratePair, buildPipelineStatus, presetBitrates, stageLatencies } from "./pipelineStatus";
 
 const BASE_STATS: StreamStats = {
+  ...DEFAULT_PIPELINE_STATS,
+  connectionProfile: "wired-lan",
+  targetFps: 90,
+  capturePixelFormat: "xf44",
   fps: 60,
   bitrateKbps: 9000,
   targetBitrateKbps: 9000,
@@ -20,9 +24,34 @@ const BASE_STATS: StreamStats = {
 };
 
 describe("buildPipelineStatus", () => {
+  it("uses the active codec and link for average and peak labels", () => {
+    for (const codec of ["h264", "hevc_422"] as const) {
+      expect(presetBitrates("wifi-lan", codec, "medium")).toEqual([22000, 38000]);
+      expect(presetBitrates("direct", codec, "high")).toEqual([130000, 210000]);
+    }
+    expect(presetBitrates("wired-lan", "hevc_420", "high")).toEqual([60000, 100000]);
+    const [avg, peak] = presetBitrates("tunnel", "hevc_420", "low");
+    expect(bitratePair(avg, peak)).toBe("2.5 / 5 Mbps");
+  });
+
+  it("keeps fractional milliseconds visible and separates network RTT", () => {
+    expect(stageLatencies({
+      ...BASE_STATS, rttMs: 0.537, encodeMs: 1.27, queueMs: 0.004, decodeMs: 3.5, renderMs: 0,
+    })).toEqual([
+      { label: "Encode", value: "1.27" },
+      { label: "Queue", value: "<0.01" },
+      { label: "RTT", value: "0.54" },
+      { label: "Decode", value: "3.50" },
+      { label: "Render", value: "—" },
+    ]);
+  });
+
   it("handles initializing state before renderer diagnostics arrive", () => {
     const model = buildPipelineStatus(null, BASE_STATS);
     expect(model).toEqual({
+      connection: "Wired LAN · 90 Hz",
+      capturePixelFormat: "xf44",
+      activeBitrate: "9 / 17 Mbps",
       rendererLabel: "Initializing…",
       rendererFormat: null,
       isWebGpu: false,
@@ -51,6 +80,9 @@ describe("buildPipelineStatus", () => {
     };
     const model = buildPipelineStatus(diagnostics, BASE_STATS);
     expect(model).toEqual({
+      connection: "Wired LAN · 90 Hz",
+      capturePixelFormat: "xf44",
+      activeBitrate: "9 / 17 Mbps",
       rendererLabel: "WebGPU",
       rendererFormat: "rgba16float",
       isWebGpu: true,

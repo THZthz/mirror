@@ -53,7 +53,8 @@ pub struct PersistedCertPaths {
 fn normalize_sans(raw_sans: &[String]) -> Vec<String> {
     let mut sans: Vec<String> = raw_sans
         .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
+        // Bonjour tools can present the same DNS name with or without the root dot.
+        .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
     if sans.is_empty() {
@@ -344,6 +345,35 @@ mod tests {
         let cert_updated = fs::read_to_string(&third.cert_path).unwrap();
         assert_ne!(cert_before, cert_updated);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bonjour_aliases_share_a_certificate_and_explicit_link_local_sans_are_honored() {
+        let dir = temp_dir("bonjour");
+        let mut sans = vec!["Studio.local.".into(), "192.168.1.20".into()];
+        assert!(
+            ensure_persisted_self_signed_cert(&dir, &sans)
+                .unwrap()
+                .regenerated
+        );
+        sans.reverse();
+        sans.push("studio.local".into());
+        assert!(
+            !ensure_persisted_self_signed_cert(&dir, &sans)
+                .unwrap()
+                .regenerated
+        );
+        sans.push("169.254.1.20".into());
+        assert!(
+            ensure_persisted_self_signed_cert(&dir, &sans)
+                .unwrap()
+                .regenerated
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(SANS_FILENAME)).unwrap(),
+            "169.254.1.20\n192.168.1.20\nstudio.local\n"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

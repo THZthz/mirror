@@ -58,6 +58,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state_dir = config.resolved_state_dir();
     info!(
         bind = %config.bind,
+        protocol = if config.no_tls { "HTTP/WS" } else { "HTTPS/WSS" },
+        profile = ?config.profile,
+        profile_ceiling_kbps = config.profile.max_video_kbps(),
+        writer_budget_kbps = config.profile.writer_budget_kbps(),
         fps = config.fps,
         bitrate_kbps = config.bitrate_kbps,
         max_bitrate_kbps = config.max_bitrate_kbps,
@@ -66,7 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         synthetic = config.synthetic,
         data_dir = %data_dir.display(),
         state_dir = %state_dir.display(),
-        "starting mirror host"
+        "starting single-port mirror host"
     );
 
     let app = build_router(config.clone());

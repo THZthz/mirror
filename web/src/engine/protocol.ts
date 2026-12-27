@@ -5,6 +5,7 @@ export const DECODE_ACK_LEN = 16;
 export const HEARTBEAT_LEN = 12;
 export const SELECT_DISPLAY_LEN = 8;
 export const STREAM_INFO_HEADER_LEN = 24;
+export const PIPELINE_METRICS_HEADER_LEN = 24;
 export const CLIPBOARD_IMAGE_READY_LEN = 16;
 
 export const FLAG_KEYFRAME = 0x01;
@@ -37,9 +38,18 @@ export const MessageType = {
   ClipboardText: 0x0c,
   ClipboardImageReady: 0x0d,
   InputEvent: 0x10,
+  SetConnectionProfile: 0x11,
+  SetTargetFps: 0x12,
+  PipelineMetrics: 0x13,
   HeartbeatPing: 0x20,
   HeartbeatPong: 0x21,
 } as const;
+
+// Indices are the protocol's unsigned profile identifiers.
+export const CONNECTION_PROFILES = ["tunnel", "wifi-lan", "wired-lan", "direct"] as const;
+export type ConnectionProfile = (typeof CONNECTION_PROFILES)[number];
+export const TARGET_FPS_OPTIONS = [60, 90, 120] as const;
+export type TargetFps = (typeof TARGET_FPS_OPTIONS)[number];
 
 export type QualityPresetWire = "low" | "medium" | "high";
 export type VideoCodecWire = "h264" | "hevc_420" | "hevc_422";
@@ -63,6 +73,16 @@ export interface StreamInfoPacket {
   bitrateKbps: number;
   maxBitrateKbps: number;
   codecString: string;
+}
+
+export interface PipelineMetricsPacket {
+  profile: ConnectionProfile;
+  targetFps: number;
+  avgBitrateKbps: number;
+  maxBitrateKbps: number;
+  encodeUs: number;
+  queueUs: number;
+  capturePixelFormat: string;
 }
 
 export interface DisplayInfo {
@@ -90,6 +110,7 @@ export interface ClientCapabilitiesPacket {
 export type ServerMessage =
   | { type: "video_frame"; packet: VideoFramePacket }
   | { type: "stream_info"; info: StreamInfoPacket }
+  | { type: "pipeline_metrics"; metrics: PipelineMetricsPacket }
   | { type: "display_list"; list: DisplayListPacket }
   | { type: "clipboard_text"; text: string }
   | { type: "clipboard_image_ready"; imageId: bigint; byteLen: number }
@@ -175,6 +196,30 @@ export function decodeServerMessage(buffer: ArrayBuffer): ServerMessage {
       };
     }
 
+    case MessageType.PipelineMetrics: {
+      const tagLength = buffer.byteLength - PIPELINE_METRICS_HEADER_LEN;
+      if (tagLength < 1 || tagLength > 16) {
+        throw new Error("Invalid PipelineMetrics length");
+      }
+      const profile = CONNECTION_PROFILES[view.getUint8(2)];
+      const tag = new Uint8Array(buffer, PIPELINE_METRICS_HEADER_LEN);
+      if (!profile || tag.some((byte) => byte < 0x21 || byte > 0x7e)) {
+        throw new Error("Invalid PipelineMetrics profile or pixel format");
+      }
+      return {
+        type: "pipeline_metrics",
+        metrics: {
+          profile,
+          targetFps: view.getUint16(4, false),
+          avgBitrateKbps: view.getUint32(8, false),
+          maxBitrateKbps: view.getUint32(12, false),
+          encodeUs: view.getUint32(16, false),
+          queueUs: view.getUint32(20, false),
+          capturePixelFormat: textDecoder.decode(tag),
+        },
+      };
+    }
+
     case MessageType.DisplayList: {
       const activeIndex = view.getUint8(2);
       const jsonText = textDecoder.decode(new Uint8Array(buffer, COMMON_HEADER_LEN));
@@ -239,6 +284,22 @@ export function encodeKeyFrameRequest(): ArrayBuffer {
   view.setUint8(1, MessageType.KeyFrameRequest);
   view.setUint8(2, 0);
   view.setUint8(3, 0);
+  return buf;
+}
+
+export function encodeSetConnectionProfile(profile: ConnectionProfile): ArrayBuffer {
+  const id = CONNECTION_PROFILES.indexOf(profile);
+  if (id < 0) throw new RangeError("Unknown connection profile");
+  return new Uint8Array([PROTOCOL_VERSION, MessageType.SetConnectionProfile, id, 0]).buffer;
+}
+
+export function encodeSetTargetFps(fps: number): ArrayBuffer {
+  if (!Number.isInteger(fps) || fps < 1 || fps > 240) throw new RangeError("Invalid target FPS");
+  const buf = new ArrayBuffer(COMMON_HEADER_LEN);
+  const view = new DataView(buf);
+  view.setUint8(0, PROTOCOL_VERSION);
+  view.setUint8(1, MessageType.SetTargetFps);
+  view.setUint16(2, fps, false);
   return buf;
 }
 

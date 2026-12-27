@@ -7,6 +7,7 @@ import {
   CAP_FLAG_HEVC_422,
   encodeClipboardImageReady,
   encodeClipboardText,
+  encodeHeartbeatPong,
   encodeInputEvent,
   MessageType,
   STREAM_INFO_HEADER_LEN,
@@ -75,6 +76,77 @@ function clipboardItem(type: string, contents: string): ClipboardItem {
     getType: async () => new Blob([contents], { type }),
   };
 }
+
+describe("MirrorClient pipeline telemetry", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("sends stream controls, samples monotonic RTT every two seconds and reports server timings", () => {
+    vi.useFakeTimers();
+    const onStats = vi.fn();
+    const onPipelineMetrics = vi.fn();
+    const { client, packets, win } = clipboardSession({}, { onStats, onPipelineMetrics });
+    Object.assign(win, { setInterval: globalThis.setInterval });
+    const clock = vi.spyOn(performance, "now").mockReturnValue(2000.125);
+    client["startTimers"]();
+    client.setConnectionProfile("direct");
+    client.setTargetFps(120);
+    expect(packets.map((p) => [...new Uint8Array(p)])).toEqual([[1, 0x11, 3, 0], [1, 0x12, 0, 120]]);
+    vi.advanceTimersByTime(1999);
+    expect(packets).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    const ping = new DataView(packets[2]);
+    expect(ping.getUint8(1)).toBe(MessageType.HeartbeatPing);
+    expect(ping.getBigUint64(4)).toBe(2000125n);
+    clock.mockReturnValue(2000.562);
+    client["handleBinaryMessage"](encodeHeartbeatPong(ping.getBigUint64(4)));
+    client["handleBinaryMessage"](new Uint8Array([
+      1, 0x13, 3, 0, 0, 120, 0, 0, 0, 1, 251, 208, 0, 3, 52, 80,
+      0, 0, 4, 226, 0, 0, 0, 75, 108, 49, 48, 114,
+    ]).buffer);
+    const metrics = {
+      connectionProfile: "direct", targetFps: 120, capturePixelFormat: "l10r",
+      activeBitrateKbps: 130000, activeMaxBitrateKbps: 210000, encodeMs: 1.25, queueMs: 0.075,
+    };
+    expect(onPipelineMetrics).toHaveBeenCalledWith(expect.objectContaining(metrics));
+    vi.advanceTimersByTime(500);
+    expect(onStats).toHaveBeenLastCalledWith(expect.objectContaining({ ...metrics, rttMs: 0.437 }));
+    client.disconnect();
+  });
+
+  it("measures decode until WebCodecs output and render only during submission", () => {
+    const { client, packets } = clipboardSession({});
+    const clock = vi.spyOn(performance, "now").mockReturnValue(100);
+    vi.stubGlobal("EncodedVideoChunk", class {
+      constructor(init: EncodedVideoChunkInit) { Object.assign(this, init); }
+    });
+    let output!: VideoFrameOutputCallback;
+    vi.stubGlobal("VideoDecoder", class {
+      state = "configured";
+      decodeQueueSize = 0;
+      constructor(init: VideoDecoderInit) { output = init.output; }
+      configure() {}
+      decode() {}
+      close() {}
+    });
+    client["decoder"].configure({ codec: "avc1.640033" });
+    vi.spyOn(client["renderer"], "render").mockImplementation(() => { clock.mockReturnValue(103.75); });
+    client["handleBinaryMessage"](new Uint8Array([
+      1, 1, 1, 0, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 99, 1,
+    ]).buffer);
+    clock.mockReturnValue(103.25);
+    const close = vi.fn();
+    output({ timestamp: 99, displayWidth: 320, displayHeight: 180, close } as unknown as VideoFrame);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(client["pipeline"]).toMatchObject({ decodeMs: 3.25, renderMs: 0.5 });
+    expect(new DataView(packets[0]).getUint32(4)).toBe(42);
+    expect(client["pendingAckSeqs"].size).toBe(0);
+    client.disconnect();
+  });
+});
 
 describe("MirrorClient remote shortcuts", () => {
   const down = (code: string) => encodeInputEvent({ type: "key", code, pressed: true });

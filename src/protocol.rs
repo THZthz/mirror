@@ -2,8 +2,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use thiserror::Error;
 
 use crate::capture::DisplayInfo;
-use crate::config::{QualityPreset, ResolutionScale};
-use crate::encode::{CodecPreference, VideoCodec};
+use crate::config::{ConnectionProfile, QualityPreset, ResolutionScale};
+use crate::encode::{CodecPreference, EncodedFrame, VideoCodec};
 use crate::input::InputEvent;
 
 pub const PROTOCOL_VERSION: u8 = 1;
@@ -18,7 +18,7 @@ pub const VIDEO_FRAME_HEADER_LEN: usize = 16;
 /// Fixed length for DecodeAck packets: common header (4) + seq (4) + timestamp_us (8) = 16 bytes.
 pub const DECODE_ACK_LEN: usize = 16;
 
-/// Fixed length for HeartbeatPing / HeartbeatPong packets: common header (4) + timestamp_ms (8) = 12 bytes.
+/// Heartbeats carry the common header and an opaque 64-bit timestamp echoed by the peer.
 pub const HEARTBEAT_LEN: usize = 12;
 
 /// Fixed length for SelectDisplay packets: common header (4) + display_id (4) = 8 bytes.
@@ -27,6 +27,10 @@ pub const SELECT_DISPLAY_LEN: usize = 8;
 /// Fixed header size for StreamInfo packets before the UTF-8 codec string:
 /// common header (4) + width (4) + height (4) + fps (4) + bitrate_kbps (4) + max_bitrate_kbps (4) = 24 bytes.
 pub const STREAM_INFO_HEADER_LEN: usize = 24;
+
+/// Profile and FPS followed by four big-endian u32 values and a short ASCII pixel format.
+pub const PIPELINE_METRICS_HEADER_LEN: usize = 24;
+const MAX_PIXEL_FORMAT_LEN: usize = 16;
 
 /// Upper bound on clipboard text payload size (1 MiB) to guard session memory.
 pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
@@ -64,6 +68,9 @@ pub enum MessageType {
     ClipboardText = 0x0C,
     ClipboardImageReady = 0x0D,
     InputEvent = 0x10,
+    SetConnectionProfile = 0x11,
+    SetTargetFps = 0x12,
+    PipelineMetrics = 0x13,
     HeartbeatPing = 0x20,
     HeartbeatPong = 0x21,
 }
@@ -85,6 +92,9 @@ impl TryFrom<u8> for MessageType {
             0x0C => Ok(Self::ClipboardText),
             0x0D => Ok(Self::ClipboardImageReady),
             0x10 => Ok(Self::InputEvent),
+            0x11 => Ok(Self::SetConnectionProfile),
+            0x12 => Ok(Self::SetTargetFps),
+            0x13 => Ok(Self::PipelineMetrics),
             0x20 => Ok(Self::HeartbeatPing),
             0x21 => Ok(Self::HeartbeatPong),
             other => Err(ProtocolError::UnknownMessageType(other)),
@@ -104,6 +114,10 @@ pub enum ProtocolError {
     UnknownInputSubtype(u8),
     #[error("invalid quality preset: {0}")]
     InvalidQualityPreset(u8),
+    #[error("invalid connection profile: {0}")]
+    InvalidConnectionProfile(u8),
+    #[error("expected a short ASCII capture pixel format")]
+    InvalidPixelFormat,
     #[error("invalid resolution scale: {0}")]
     InvalidResolutionScale(u8),
     #[error("invalid codec identifier: {0}")]
@@ -130,21 +144,45 @@ pub struct VideoFramePacket {
 impl VideoFramePacket {
     pub fn encode(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(VIDEO_FRAME_HEADER_LEN + self.payload.len());
-        let mut flags = 0u8;
-        if self.keyframe {
-            flags |= FLAG_KEYFRAME;
-        }
-        if self.codec_config {
-            flags |= FLAG_CODEC_CONFIG;
-        }
+        Self::write_header(
+            &mut buf,
+            self.seq,
+            self.timestamp_us,
+            self.keyframe,
+            self.codec_config,
+        );
+        buf.put_slice(&self.payload);
+        buf.freeze()
+    }
+
+    /// Consume the encoder's allocation, filling its reserved header in place.
+    pub fn encode_frame(seq: u32, frame: EncodedFrame) -> Bytes {
+        let mut buf = frame.data.into_buffer();
+        Self::write_header(
+            &mut &mut buf[..VIDEO_FRAME_HEADER_LEN],
+            seq,
+            frame.timestamp_us,
+            frame.keyframe,
+            frame.codec_config,
+        );
+        buf.freeze()
+    }
+
+    fn write_header(
+        buf: &mut impl BufMut,
+        seq: u32,
+        timestamp_us: u64,
+        keyframe: bool,
+        codec_config: bool,
+    ) {
+        let flags =
+            (u8::from(keyframe) * FLAG_KEYFRAME) | (u8::from(codec_config) * FLAG_CODEC_CONFIG);
         buf.put_u8(PROTOCOL_VERSION);
         buf.put_u8(MessageType::VideoFrame as u8);
         buf.put_u8(flags);
         buf.put_u8(0);
-        buf.put_u32(self.seq);
-        buf.put_u64(self.timestamp_us);
-        buf.put_slice(&self.payload);
-        buf.freeze()
+        buf.put_u32(seq);
+        buf.put_u64(timestamp_us);
     }
 
     pub fn decode(mut data: Bytes) -> Result<Self, ProtocolError> {
@@ -195,6 +233,17 @@ pub struct StreamInfoPacket {
     pub codec_string: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineMetricsPacket {
+    pub profile: ConnectionProfile,
+    pub target_fps: u16,
+    pub avg_bitrate_kbps: u32,
+    pub max_bitrate_kbps: u32,
+    pub encode_us: u32,
+    pub queue_us: u32,
+    pub capture_pixel_format: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ClientCapabilitiesPacket {
     pub hevc_420: bool,
@@ -243,6 +292,9 @@ pub enum WireMessage {
     KeyFrameRequest,
     StreamInfo(StreamInfoPacket),
     SetQualityPreset(QualityPreset),
+    SetConnectionProfile { profile: ConnectionProfile },
+    SetTargetFps { fps: u16 },
+    PipelineMetrics(PipelineMetricsPacket),
     ClientCapabilities(ClientCapabilitiesPacket),
     SetResolutionScale(ResolutionScale),
     DisplayList(DisplayListPacket),
@@ -298,6 +350,32 @@ impl WireMessage {
                 buf.put_u32(info.bitrate_kbps);
                 buf.put_u32(info.max_bitrate_kbps);
                 buf.put_slice(codec_bytes);
+                buf.freeze()
+            }
+            Self::SetConnectionProfile { profile } => Bytes::copy_from_slice(&[
+                PROTOCOL_VERSION,
+                MessageType::SetConnectionProfile as u8,
+                profile.to_wire(),
+                0,
+            ]),
+            Self::SetTargetFps { fps } => {
+                let [hi, lo] = fps.to_be_bytes();
+                Bytes::copy_from_slice(&[PROTOCOL_VERSION, MessageType::SetTargetFps as u8, hi, lo])
+            }
+            Self::PipelineMetrics(metrics) => {
+                let format = metrics.capture_pixel_format.as_bytes();
+                let mut buf = BytesMut::with_capacity(PIPELINE_METRICS_HEADER_LEN + format.len());
+                buf.put_u8(PROTOCOL_VERSION);
+                buf.put_u8(MessageType::PipelineMetrics as u8);
+                buf.put_u8(metrics.profile.to_wire());
+                buf.put_u8(0);
+                buf.put_u16(metrics.target_fps);
+                buf.put_u16(0);
+                buf.put_u32(metrics.avg_bitrate_kbps);
+                buf.put_u32(metrics.max_bitrate_kbps);
+                buf.put_u32(metrics.encode_us);
+                buf.put_u32(metrics.queue_us);
+                buf.put_slice(format);
                 buf.freeze()
             }
             Self::SetQualityPreset(preset) => {
@@ -445,6 +523,44 @@ impl WireMessage {
                     bitrate_kbps,
                     max_bitrate_kbps,
                     codec_string: codec_string.to_owned(),
+                }))
+            }
+            MessageType::SetConnectionProfile => Ok(Self::SetConnectionProfile {
+                profile: ConnectionProfile::from_wire(data[2])
+                    .ok_or(ProtocolError::InvalidConnectionProfile(data[2]))?,
+            }),
+            MessageType::SetTargetFps => Ok(Self::SetTargetFps {
+                fps: u16::from_be_bytes([data[2], data[3]]),
+            }),
+            MessageType::PipelineMetrics => {
+                if data.len() < PIPELINE_METRICS_HEADER_LEN {
+                    return Err(ProtocolError::Truncated {
+                        expected: PIPELINE_METRICS_HEADER_LEN,
+                        actual: data.len(),
+                    });
+                }
+                let profile = ConnectionProfile::from_wire(data[2])
+                    .ok_or(ProtocolError::InvalidConnectionProfile(data[2]))?;
+                data.advance(COMMON_HEADER_LEN);
+                let target_fps = data.get_u16();
+                data.advance(2);
+                let avg_bitrate_kbps = data.get_u32();
+                let max_bitrate_kbps = data.get_u32();
+                let encode_us = data.get_u32();
+                let queue_us = data.get_u32();
+                if !(1..=MAX_PIXEL_FORMAT_LEN).contains(&data.len())
+                    || !data.iter().all(u8::is_ascii_graphic)
+                {
+                    return Err(ProtocolError::InvalidPixelFormat);
+                }
+                Ok(Self::PipelineMetrics(PipelineMetricsPacket {
+                    profile,
+                    target_fps,
+                    avg_bitrate_kbps,
+                    max_bitrate_kbps,
+                    encode_us,
+                    queue_us,
+                    capture_pixel_format: String::from_utf8_lossy(&data).into_owned(),
                 }))
             }
             MessageType::SetQualityPreset => {
@@ -732,6 +848,74 @@ mod tests {
             let pong = WireMessage::HeartbeatPong { timestamp_ms };
             prop_assert_eq!(WireMessage::decode(pong.encode()).unwrap(), pong);
         }
+    }
+
+    #[test]
+    fn pipeline_messages_match_browser_layout() {
+        for id in 0..=3 {
+            let profile = ConnectionProfile::from_wire(id).unwrap();
+            let msg = WireMessage::SetConnectionProfile { profile };
+            assert_eq!(&msg.encode()[..], &[1, 0x11, id, 0]);
+            assert_eq!(WireMessage::decode(msg.encode()).unwrap(), msg);
+        }
+        for fps in [0, 60, 90, 120, 240, 0x1234, u16::MAX] {
+            let msg = WireMessage::SetTargetFps { fps };
+            let [hi, lo] = fps.to_be_bytes();
+            assert_eq!(&msg.encode()[..], &[1, 0x12, hi, lo]);
+            assert_eq!(WireMessage::decode(msg.encode()).unwrap(), msg);
+        }
+        let msg = WireMessage::PipelineMetrics(PipelineMetricsPacket {
+            profile: ConnectionProfile::Direct,
+            target_fps: 120,
+            avg_bitrate_kbps: 130_000,
+            max_bitrate_kbps: 210_000,
+            encode_us: 1250,
+            queue_us: 75,
+            capture_pixel_format: "l10r".into(),
+        });
+        let bytes = msg.encode();
+        assert_eq!(
+            &bytes[..],
+            &[
+                1, 0x13, 3, 0, 0, 120, 0, 0, 0, 1, 251, 208, 0, 3, 52, 80, 0, 0, 4, 226, 0, 0, 0,
+                75, 108, 49, 48, 114
+            ]
+        );
+        assert_eq!(WireMessage::decode(bytes.clone()).unwrap(), msg);
+        for len in 0..=PIPELINE_METRICS_HEADER_LEN {
+            assert!(WireMessage::decode(bytes.slice(..len)).is_err());
+        }
+        for tag in [&[255][..], b"line\n", &[65; 17]] {
+            let mut malformed = bytes[..PIPELINE_METRICS_HEADER_LEN].to_vec();
+            malformed.extend_from_slice(tag);
+            assert_eq!(
+                WireMessage::decode(malformed.into()),
+                Err(ProtocolError::InvalidPixelFormat)
+            );
+        }
+        assert_eq!(
+            WireMessage::decode(Bytes::from_static(&[1, 0x11, 4, 0])),
+            Err(ProtocolError::InvalidConnectionProfile(4))
+        );
+    }
+
+    #[test]
+    fn encoder_framing_reuses_payload_storage() {
+        let frame = EncodedFrame {
+            timestamp_us: 123,
+            keyframe: true,
+            codec_config: true,
+            data: Bytes::from_static(b"payload").into(),
+        };
+        let ptr = frame.data.as_ptr();
+        let bytes = VideoFramePacket::encode_frame(42, frame);
+        assert_eq!(ptr, bytes[VIDEO_FRAME_HEADER_LEN..].as_ptr());
+        let packet = VideoFramePacket::decode(bytes.clone()).unwrap();
+        assert_eq!(packet.encode(), bytes);
+        assert_eq!(packet.seq, 42);
+        assert_eq!(packet.timestamp_us, 123);
+        assert!(packet.keyframe && packet.codec_config);
+        assert_eq!(&packet.payload[..], b"payload");
     }
 
     #[test]

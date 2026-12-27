@@ -3,12 +3,12 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::BytesMut;
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType,
 };
 use objc2_core_media::{
-    CMFormatDescription, CMSampleBuffer, CMTime, CMTimeFlags,
+    CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMTime, CMTimeFlags,
     CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
     CMVideoFormatDescriptionGetHEVCParameterSetAtIndex, kCMFormatDescriptionExtension_ColorPrimaries,
     kCMFormatDescriptionExtension_FullRangeVideo, kCMFormatDescriptionExtension_TransferFunction,
@@ -37,7 +37,7 @@ use objc2_video_toolbox::{
 };
 use tracing::{debug, info, warn};
 
-use super::{EncodeError, EncodedFrame, EncoderConfig, VideoCodec, VideoEncoder};
+use super::{AnnexB, EncodeError, EncodedFrame, EncoderConfig, VideoCodec, VideoEncoder};
 use crate::capture::{CapturedFrame, FrameBuffer};
 
 const ANNEX_B_START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
@@ -190,14 +190,7 @@ impl VideoToolboxEncoder {
                 kVTCompressionPropertyKey_AllowFrameReordering,
                 CFBoolean::new(false),
             )?;
-            self.set_property(
-                kVTCompressionPropertyKey_ExpectedFrameRate,
-                &CFNumber::new_i32(self.config.fps.max(1) as i32),
-            )?;
-            self.set_property(
-                kVTCompressionPropertyKey_MaxKeyFrameInterval,
-                &CFNumber::new_i32(max_keyframe_interval_frames(self.config.fps)),
-            )?;
+            self.apply_fps(self.config.fps)?;
             // Limit frame buffering inside the encoder for low latency; ignore if unsupported on SW fallback.
             if let Err(err) = self.set_property(
                 kVTCompressionPropertyKey_MaxFrameDelayCount,
@@ -265,6 +258,20 @@ impl VideoToolboxEncoder {
         }
 
         self.apply_bitrate(self.config.bitrate_kbps, self.config.max_bitrate_kbps)
+    }
+
+    fn apply_fps(&self, fps: u32) -> Result<(), EncodeError> {
+        unsafe {
+            self.set_property(
+                kVTCompressionPropertyKey_ExpectedFrameRate,
+                &CFNumber::new_i32(fps.max(1) as i32),
+            )?;
+            self.set_property(
+                kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                &CFNumber::new_i32(max_keyframe_interval_frames(fps)),
+            )?;
+        }
+        Ok(())
     }
 
     fn apply_bitrate(&self, avg_kbps: u32, max_kbps: u32) -> Result<(), EncodeError> {
@@ -399,6 +406,19 @@ impl VideoEncoder for VideoToolboxEncoder {
 
     fn request_keyframe(&mut self) {
         self.force_next_keyframe = true;
+    }
+
+    fn update_fps(&mut self, fps: u32) -> Result<(), EncodeError> {
+        if let Err(err) = self.apply_fps(fps) {
+            let _ = self.apply_fps(self.config.fps);
+            return Err(err);
+        }
+        self.config.fps = fps;
+        Ok(())
+    }
+
+    fn bitrates(&self) -> (u32, u32) {
+        (self.config.bitrate_kbps, self.config.max_bitrate_kbps)
     }
 
     fn update_bitrate(&mut self, avg_kbps: u32, max_kbps: u32) -> Result<(), EncodeError> {
@@ -600,71 +620,90 @@ fn extract_annex_b(
     sample_buffer: &CMSampleBuffer,
     codec: VideoCodec,
     keyframe: bool,
-) -> Option<(Bytes, Option<String>)> {
-    let mut out = BytesMut::new();
-    let mut codec_string = None;
-    let mut nal_length_size: usize = 4;
-
-    if let Some(format_desc) = unsafe { sample_buffer.format_description() } {
-        let param_sets = if codec.is_hevc() {
-            extract_hevc_parameter_sets(&format_desc, keyframe)
-        } else {
-            extract_h264_parameter_sets(&format_desc, keyframe)
-        };
-        if let Some((nal_len, param_bytes, parsed_codec)) = param_sets {
-            nal_length_size = nal_len;
-            codec_string = parsed_codec;
-            if keyframe {
-                out.extend_from_slice(&param_bytes);
-            }
-        }
-    }
-
-    let data_buffer = unsafe { sample_buffer.data_buffer() }?;
-    let total_len = unsafe { data_buffer.data_length() };
+) -> Option<(AnnexB, Option<String>)> {
+    let buffer = unsafe { sample_buffer.data_buffer() }?;
+    let total_len = unsafe { buffer.data_length() };
     if total_len == 0 {
         return None;
     }
-
-    let mut framed = vec![0u8; total_len];
-    let copy_status = unsafe {
-        data_buffer.copy_data_bytes(
-            0,
-            total_len,
-            NonNull::new_unchecked(framed.as_mut_ptr().cast::<c_void>()),
-        )
-    };
-    if copy_status != 0 {
-        return None;
-    }
-
-    let mut offset = 0usize;
-    while offset + nal_length_size <= framed.len() {
-        let nal_len = match nal_length_size {
-            4 => u32::from_be_bytes([
-                framed[offset],
-                framed[offset + 1],
-                framed[offset + 2],
-                framed[offset + 3],
-            ]) as usize,
-            2 => u16::from_be_bytes([framed[offset], framed[offset + 1]]) as usize,
-            1 => framed[offset] as usize,
-            _ => return None,
-        };
-        offset += nal_length_size;
-        if nal_len == 0 || offset + nal_len > framed.len() {
-            break;
+    let (length_size, params, codec_string) = unsafe { sample_buffer.format_description() }
+        .and_then(|desc| {
+            if codec.is_hevc() {
+                extract_hevc_parameter_sets(&desc, keyframe)
+            } else {
+                extract_h264_parameter_sets(&desc, keyframe)
+            }
+        })
+        .unwrap_or((4, Vec::new(), None));
+    let mut out = AnnexB::with_capacity(params.len() + total_len);
+    out.0.extend_from_slice(&params);
+    match length_size {
+        4 => {
+            // Four-byte lengths occupy exactly the space needed for Annex-B start codes.
+            let start = out.0.len();
+            append_block(&mut out.0, &buffer, 0, total_len)?;
+            replace_nal_lengths(&mut out.0[start..])?;
         }
-        out.put_slice(&ANNEX_B_START_CODE);
-        out.put_slice(&framed[offset..offset + nal_len]);
-        offset += nal_len;
+        1 | 2 => {
+            let mut offset = 0;
+            while offset < total_len {
+                let mut len = [0u8; 2];
+                let dst = &mut len[2 - length_size..];
+                if total_len - offset < length_size {
+                    return None;
+                }
+                let status = unsafe {
+                    buffer.copy_data_bytes(offset, length_size, NonNull::from(&mut dst[0]).cast())
+                };
+                if status != 0 {
+                    return None;
+                }
+                offset += length_size;
+                let size = usize::from(u16::from_be_bytes(len));
+                if size == 0 || size > total_len - offset {
+                    return None;
+                }
+                out.0.extend_from_slice(&ANNEX_B_START_CODE);
+                append_block(&mut out.0, &buffer, offset, size)?;
+                offset += size;
+            }
+        }
+        _ => return None,
     }
+    Some((out, codec_string))
+}
 
-    if out.is_empty() {
-        return None;
+/// CoreMedia also handles samples spanning multiple discontiguous memory blocks.
+fn append_block(
+    out: &mut BytesMut,
+    buffer: &CMBlockBuffer,
+    offset: usize,
+    size: usize,
+) -> Option<()> {
+    out.reserve(size);
+    let dst = NonNull::new(out.spare_capacity_mut().as_mut_ptr())?;
+    // SAFETY: The reserved suffix has at least size writable bytes. Only a successful
+    // CoreMedia copy initializes them and makes them part of the visible buffer.
+    unsafe {
+        if buffer.copy_data_bytes(offset, size, dst.cast()) != 0 {
+            return None;
+        }
+        out.set_len(out.len() + size);
     }
+    Some(())
+}
 
-    Some((out.freeze(), codec_string))
+fn replace_nal_lengths(mut data: &mut [u8]) -> Option<()> {
+    while !data.is_empty() {
+        let (header, rest) = data.split_first_chunk_mut::<4>()?;
+        let size = u32::from_be_bytes(*header) as usize;
+        if size == 0 {
+            return None;
+        }
+        *header = ANNEX_B_START_CODE;
+        data = rest.get_mut(size..)?;
+    }
+    Some(())
 }
 
 fn extract_h264_parameter_sets(
@@ -1002,9 +1041,21 @@ mod tests {
     }
 
     #[test]
+    fn length_prefixes_are_replaced_in_place_and_partial_nals_rejected() {
+        let mut data = [0, 0, 0, 2, 0x67, 8, 0, 0, 0, 1, 0x65];
+        assert_eq!(replace_nal_lengths(&mut data), Some(()));
+        assert_eq!(data, [0, 0, 0, 1, 0x67, 8, 0, 0, 0, 1, 0x65]);
+        assert!(replace_nal_lengths(&mut [0, 0, 0, 0]).is_none());
+        assert!(replace_nal_lengths(&mut [0, 0, 0, 2, 1]).is_none());
+        assert!(replace_nal_lengths(&mut [0, 0, 0, 1, 1, 2]).is_none());
+    }
+
+    #[test]
     fn max_keyframe_interval_is_thirty_seconds() {
         assert_eq!(max_keyframe_interval_frames(60), 1_800);
         assert_eq!(max_keyframe_interval_frames(30), 900);
+        assert_eq!(max_keyframe_interval_frames(90), 2700);
+        assert_eq!(max_keyframe_interval_frames(120), 3600);
         assert_eq!(max_keyframe_interval_frames(0), 30);
     }
 

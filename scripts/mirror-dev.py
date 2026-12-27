@@ -22,7 +22,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, NamedTuple
 
 import typer
 from rich.console import Console
@@ -266,25 +266,84 @@ def parse_host_port(
     return (host or default_host), port
 
 
-def get_lan_ip() -> str | None:
-    ifaces: list[str] = []
-    route_res = capture_cmd(["route", "-n", "get", "default"], timeout=3.0)
-    if route_res.returncode == 0:
-        for line in route_res.stdout.splitlines():
-            s = line.strip()
-            if s.startswith("interface:"):
-                iface = s.split(":", 1)[1].strip()
-                if iface:
-                    ifaces.append(iface)
-                break
-    for fallback in ("en0", "en1"):
-        if fallback not in ifaces:
-            ifaces.append(fallback)
-    for iface in ifaces:
-        res = capture_cmd(["ipconfig", "getifaddr", iface], timeout=3.0)
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip()
+class LocalAddress(NamedTuple):
+    interface: str
+    address: ipaddress.IPv4Address
+    category: str
+
+    @property
+    def label(self) -> str:
+        prefix = "Direct · " if self.address.is_link_local else ""
+        return f"{prefix}{self.category} ({self.interface})"
+
+
+def parse_local_addresses(ifconfig: str, hardware_ports: str) -> list[LocalAddress]:
+    """Match active IPv4 aliases to hardware ports, including devices without a route."""
+    ports = {
+        device: name.strip().lower()
+        for name, device in re.findall(
+            r"(?m)^Hardware Port:\s*(.+)\nDevice:\s*(\S+)", hardware_ports
+        )
+    }
+    addresses: list[LocalAddress] = []
+    for block in re.split(r"(?m)^(?=\S+:\s+flags=)", ifconfig):
+        header = re.match(r"(\S+):\s+flags=[^<\n]*<([^>]*)>", block)
+        if not header:
+            continue
+        device, flags_text = header.groups()
+        flags = flags_text.split(",")
+        if "UP" not in flags or "LOOPBACK" in flags:
+            continue
+        status = re.search(r"(?m)^\s*status:\s*(\S+)", block)
+        if status and status.group(1) != "active":
+            continue
+        port = ports.get(device, "")
+        if "thunderbolt bridge" in port or (not port and device == "bridge0"):
+            category = "Thunderbolt Bridge"
+        elif port in ("wi-fi", "wifi", "airport") or "802.11" in block:
+            category = "Wi-Fi"
+        elif device.startswith("en") or "ethernet" in port:
+            category = "Ethernet LAN"
+        else:
+            category = "LAN"
+        for raw in re.findall(r"(?m)^\s*inet\s+(\S+)", block):
+            try:
+                ip = ipaddress.IPv4Address(raw)
+            except ipaddress.AddressValueError:
+                continue
+            if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
+                continue
+            entry = LocalAddress(device, ip, category)
+            if entry not in addresses:
+                addresses.append(entry)
+    return addresses
+
+
+def discover_local_addresses() -> list[LocalAddress]:
+    interfaces = capture_cmd(["ifconfig", "-a"], timeout=3.0)
+    ports = capture_cmd(["networksetup", "-listallhardwareports"], timeout=3.0)
+    return parse_local_addresses(interfaces.stdout, ports.stdout)
+
+
+def bonjour_hostname() -> str | None:
+    result = capture_cmd(["scutil", "--get", "LocalHostName"], timeout=3.0)
+    name = result.stdout.strip().lower().rstrip(".").removesuffix(".local")
+    if result.returncode == 0 and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", name):
+        return f"{name}.local"
     return None
+
+
+def local_urls(env_vals: dict[str, str], scheme: str, port: int) -> list[tuple[str, str]]:
+    bind, _ = parse_host_port(env_vals.get("MIRROR_BIND", "0.0.0.0:8443"))
+    wildcard = bind in ("0.0.0.0", "::")
+    urls = [
+        (entry.label, f"{scheme}://{entry.address}:{port}")
+        for entry in discover_local_addresses()
+        if wildcard or str(entry.address) == bind
+    ]
+    if wildcard and (name := bonjour_hostname()):
+        urls.append(("Bonjour", f"{scheme}://{name}:{port}"))
+    return urls
 
 
 def get_launchagent_info() -> dict[str, str]:
@@ -455,7 +514,6 @@ def status(
     sockets = get_listening_sockets(port)
     identities = get_codesign_identities()
     target_ident = get_target_identity()
-    lan_ip = get_lan_ip()
     tunnel = get_sakura_mirror_tunnel()
 
     table = Table(title="Mirror Host Status", show_header=False, box=None, padding=(0, 2))
@@ -502,6 +560,7 @@ def status(
     table.add_row(
         "Stream Profile",
         rich_escape(
+            f"{env_vals.get('MIRROR_PROFILE', 'tunnel')} | "
             f"{env_vals.get('MIRROR_FPS', '60')} fps | "
             f"{env_vals.get('MIRROR_BITRATE_KBPS', '9000')}/{env_vals.get('MIRROR_MAX_BITRATE_KBPS', '17000')} kbps | "
             f"HiDPI={env_vals.get('MIRROR_HIDPI', 'true')}"
@@ -509,9 +568,14 @@ def status(
     )
 
     scheme = get_scheme(env_vals)
-    if lan_ip:
-        table.add_row("LAN URL", f"{scheme}://{lan_ip}:{port}")
-    table.add_row("Local URL", f"{scheme}://127.0.0.1:{port}")
+    for label, url in local_urls(env_vals, scheme, port):
+        table.add_row(rich_escape(label), rich_escape(url))
+    bind, _ = parse_host_port(env_vals.get("MIRROR_BIND", "0.0.0.0:8443"))
+    if bind in ("0.0.0.0", "127.0.0.1", "::", "::1"):
+        loopback = "[::1]" if ":" in bind else "127.0.0.1"
+        table.add_row("Local URL", rich_escape(f"{scheme}://{loopback}:{port}"))
+    if scheme == "https":
+        table.add_row("TLS names", "config sync-sans  [dim](add --include-link-local for 169.254.x.x)[/dim]")
 
     if tunnel:
         online = bool(tunnel.get("online"))
@@ -962,27 +1026,32 @@ def sync_sans(
     replace: Annotated[
         bool, typer.Option("--replace", help="Overwrite existing MIRROR_TLS_SANS instead of merging custom entries.")
     ] = False,
+    include_link_local: Annotated[
+        bool, typer.Option("--include-link-local", help="Include current 169.254.x.x addresses in the certificate.")
+    ] = False,
 ) -> None:
-    """Collect localhost, current LAN IP, and SakuraFrp host into MIRROR_TLS_SANS."""
+    """Sync stable LAN addresses, Bonjour and SakuraFrp. Link-local IPs are opt-in."""
     env_vals = parse_env_file()
-    sans: list[str] = ["localhost", "127.0.0.1"]
+    existing = {
+        item.strip().rstrip(".").lower()
+        for item in env_vals.get("MIRROR_TLS_SANS", "").split(",") if item.strip()
+    }
+    sans = {"localhost", "127.0.0.1"}
     if not replace:
-        existing_raw = env_vals.get("MIRROR_TLS_SANS", "")
-        for item in existing_raw.split(","):
-            entry = item.strip()
-            if entry and entry not in sans:
-                sans.append(entry)
-
-    lan_ip = get_lan_ip()
-    if lan_ip and lan_ip not in sans:
-        sans.append(lan_ip)
+        sans.update(existing)
+    if name := bonjour_hostname():
+        sans.add(name)
+    for entry in discover_local_addresses():
+        if include_link_local or not entry.address.is_link_local:
+            sans.add(str(entry.address))
     tunnel = get_sakura_mirror_tunnel()
     if tunnel and tunnel.get("node_host"):
-        host = str(tunnel["node_host"])
-        if host not in sans:
-            sans.append(host)
+        sans.add(str(tunnel["node_host"]).strip().lower())
 
-    san_csv = ",".join(sans)
+    if sans == existing:
+        console.print("[green]TLS SANs are up to date.[/green]")
+        return
+    san_csv = ",".join(sorted(sans))
     write_env_key("MIRROR_TLS_SANS", san_csv)
     console.print(
         f"[green]Updated MIRROR_TLS_SANS={rich_escape(san_csv)}[/green] "
@@ -1011,11 +1080,12 @@ def open_browser(
     if target == OpenTarget.local:
         url = f"{scheme}://127.0.0.1:{port}"
     elif target == OpenTarget.lan:
-        lan_ip = get_lan_ip()
-        if not lan_ip:
-            console.print("[red]Could not determine local LAN IP.[/red]")
+        urls = local_urls(env_vals, scheme, port)
+        if not urls:
+            console.print("[red]No active LAN address for the configured bind.[/red]")
             raise typer.Exit(1)
-        url = f"{scheme}://{lan_ip}:{port}"
+        # Prefer a stable hardware address over virtual interfaces and ephemeral aliases.
+        _, url = min(urls, key=lambda pair: pair[0].startswith(("Direct", "LAN")))
     else:
         tunnel = get_sakura_mirror_tunnel()
         if not tunnel or not tunnel.get("node_host") or not tunnel.get("remote"):

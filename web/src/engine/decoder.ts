@@ -1,7 +1,9 @@
 import type { VideoRenderer } from "./renderer/types";
 
 export interface DecoderCallbacks {
-  onFrameRendered?: (width: number, height: number, timestampUs: number) => void;
+  onFrameRendered?: (
+    width: number, height: number, timestampUs: number, decodedAt: number, renderMs: number,
+  ) => void;
   onError?: (err: Error) => void;
 }
 
@@ -138,6 +140,7 @@ export class MirrorVideoDecoder {
   }
 
   private renderFrame(frame: VideoFrame): void {
+    const decodedAt = performance.now();
     try {
       const cs = frame.colorSpace;
       if (cs) {
@@ -154,8 +157,12 @@ export class MirrorVideoDecoder {
           });
         }
       }
+      const renderStarted = performance.now();
       this.renderer.render(frame);
-      this.callbacks.onFrameRendered?.(frame.displayWidth, frame.displayHeight, frame.timestamp);
+      const renderMs = performance.now() - renderStarted;
+      this.callbacks.onFrameRendered?.(
+        frame.displayWidth, frame.displayHeight, frame.timestamp, decodedAt, renderMs,
+      );
     } finally {
       frame.close();
     }

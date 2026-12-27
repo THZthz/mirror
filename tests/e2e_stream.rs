@@ -11,9 +11,12 @@ use tokio_tungstenite::tungstenite::{
     Message as WsMessage, client::IntoClientRequest, protocol::frame::coding::CloseCode,
 };
 
-use mirror::capture::{CaptureError, CaptureSource};
+use mirror::capture::{
+    CaptureError, CaptureReconfigure, CaptureSource, CapturedFrame, DisplayGeometry, DisplayInfo,
+    SyntheticFrameSource,
+};
 use mirror::clipboard::{ClipboardProvider, InMemoryClipboard};
-use mirror::config::{ColorRange, Config, QualityPreset, ResolutionScale};
+use mirror::config::{ColorRange, Config, ConnectionProfile, QualityPreset, ResolutionScale};
 use mirror::encode::{CodecPreference, VideoCodec};
 use mirror::input::{InputEvent, InputInjector};
 use mirror::protocol::{ClientCapabilitiesPacket, DecodeAckPacket, WireMessage};
@@ -26,6 +29,7 @@ fn test_config(addr: SocketAddr) -> Config {
         password: "integration-secret-password".into(),
         totp_secret: None,
         notify_on_login: false,
+        profile: ConnectionProfile::Tunnel,
         fps: 30,
         bitrate_kbps: 4_000,
         max_bitrate_kbps: 8_000,
@@ -33,7 +37,7 @@ fn test_config(addr: SocketAddr) -> Config {
         color_range: ColorRange::Full,
         tls_sans: vec!["localhost".into(), "127.0.0.1".into()],
         data_dir: None,
-            state_dir: None,
+        state_dir: None,
         no_tls: true,
         trust_proxy: false,
         synthetic: true,
@@ -84,6 +88,162 @@ async fn connect_ws(
         .expect("WS connect");
     assert_eq!(resp.status().as_u16(), 101);
     ws
+}
+
+/// One fresh desktop frame, then only explicit requests can produce another sample.
+struct StaticDesktop {
+    source: SyntheticFrameSource,
+    retained: CapturedFrame,
+    ready: bool,
+    start: std::time::Instant,
+}
+
+impl CaptureSource for StaticDesktop {
+    fn geometry(&self) -> DisplayGeometry {
+        self.source.geometry()
+    }
+
+    fn list_displays(&self) -> Vec<DisplayInfo> {
+        self.source.list_displays()
+    }
+
+    fn request_refresh(&mut self) {
+        self.ready = true;
+    }
+
+    fn pixel_format(&self) -> String {
+        self.source.pixel_format()
+    }
+
+    fn reconfigure(&mut self, req: CaptureReconfigure) -> Result<DisplayGeometry, CaptureError> {
+        self.source.reconfigure(req)
+    }
+
+    fn next_frame(&mut self, wait: Duration) -> Result<Option<CapturedFrame>, CaptureError> {
+        if !std::mem::take(&mut self.ready) {
+            std::thread::sleep(wait);
+            return Ok(None);
+        }
+        self.retained.timestamp_us = self.start.elapsed().as_micros() as u64;
+        Ok(Some(self.retained.clone()))
+    }
+}
+
+struct StaticBackend(SyntheticSessionBackend);
+
+impl SessionBackend for StaticBackend {
+    fn create_capture(&self, config: &Config) -> Result<Box<dyn CaptureSource>, CaptureError> {
+        let mut source = SyntheticFrameSource::new(320, 180, config.fps);
+        let retained = source.next_frame(Duration::ZERO)?.unwrap();
+        Ok(Box::new(StaticDesktop {
+            source,
+            retained,
+            ready: true,
+            start: std::time::Instant::now(),
+        }))
+    }
+    fn input_injector(&self) -> Arc<dyn InputInjector> {
+        self.0.input_injector()
+    }
+    fn clipboard(&self) -> Arc<dyn ClipboardProvider> {
+        self.0.clipboard()
+    }
+    fn allow_software_encoder_fallback(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn idle_desktop_recovers_deferred_keyframes_and_reports_live_settings() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let backend = Arc::new(StaticBackend(SyntheticSessionBackend::new(320, 180)));
+    let app = build_router_with_backend(test_config(addr), backend);
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let cookie = login_and_get_cookie(addr, "integration-secret-password").await;
+    let mut ws = connect_ws(addr, &cookie).await;
+    timeout(Duration::from_secs(8), async {
+        let mut keyframes = Vec::new();
+        let mut saw_timing = false;
+        let mut target_fps = 30;
+        let mut profile = ConnectionProfile::Tunnel;
+        loop {
+            let WsMessage::Binary(data) = ws.next().await.unwrap().unwrap() else {
+                panic!("expected a binary packet on the idle stream");
+            };
+            let commands = match WireMessage::decode(data).unwrap() {
+                WireMessage::PipelineMetrics(metrics) => {
+                    assert_eq!(metrics.capture_pixel_format, "synthetic");
+                    target_fps = metrics.target_fps;
+                    profile = metrics.profile;
+                    if profile == ConnectionProfile::Direct {
+                        assert_eq!(
+                            (metrics.avg_bitrate_kbps, metrics.max_bitrate_kbps),
+                            (80_000, 130_000)
+                        );
+                    }
+                    if keyframes.len() == 3 && metrics.encode_us > 0 && metrics.queue_us > 0 {
+                        saw_timing = true;
+                        vec![WireMessage::SetTargetFps { fps: 0 }]
+                    } else {
+                        continue;
+                    }
+                }
+                WireMessage::VideoFrame(pkt) => {
+                    assert!(pkt.keyframe);
+                    keyframes.push(pkt.timestamp_us);
+                    ws.send(WsMessage::Binary(
+                        WireMessage::DecodeAck(DecodeAckPacket {
+                            seq: pkt.seq,
+                            timestamp_us: pkt.timestamp_us,
+                        })
+                        .encode(),
+                    ))
+                    .await
+                    .unwrap();
+                    match keyframes.len() {
+                        1 => {
+                            assert_eq!((profile, target_fps), (ConnectionProfile::Tunnel, 30));
+                            vec![WireMessage::SetConnectionProfile {
+                                profile: ConnectionProfile::Direct,
+                            }]
+                        }
+                        2 => {
+                            assert_eq!(profile, ConnectionProfile::Direct);
+                            vec![WireMessage::KeyFrameRequest, WireMessage::KeyFrameRequest]
+                        }
+                        3 => {
+                            assert!(keyframes[2] - keyframes[1] >= 120_000);
+                            Vec::new()
+                        }
+                        4 => {
+                            assert!(saw_timing);
+                            assert_eq!(target_fps, 15);
+                            vec![WireMessage::SetTargetFps { fps: u16::MAX }]
+                        }
+                        5 => {
+                            assert_eq!(target_fps, 240);
+                            vec![WireMessage::SetConnectionProfile {
+                                profile: ConnectionProfile::Tunnel,
+                            }]
+                        }
+                        _ => {
+                            assert_eq!(profile, ConnectionProfile::Tunnel);
+                            break;
+                        }
+                    }
+                }
+                _ => continue,
+            };
+            for cmd in commands {
+                ws.send(WsMessage::Binary(cmd.encode())).await.unwrap();
+            }
+        }
+    })
+    .await
+    .expect("idle desktop recovery timed out");
+    ws.close(None).await.unwrap();
+    server.abort();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

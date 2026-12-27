@@ -13,6 +13,8 @@ import {
   encodeInputEvent,
   encodeKeyFrameRequest,
   encodeSelectDisplay,
+  encodeSetConnectionProfile,
+  encodeSetTargetFps,
   encodeSetQualityPreset,
   encodeSetResolutionScale,
   FLAG_KEYFRAME,
@@ -26,6 +28,41 @@ import { detectDefaultModifierMode, isRemoteCommandCode, remapKeyboardCode, reso
 import { getReconnectSyncPreferences, useMirrorStore } from "../store/useMirrorStore";
 
 describe("mirror engine protocol", () => {
+  it("encodes profile IDs and big-endian frame rate controls", () => {
+    (["tunnel", "wifi-lan", "wired-lan", "direct"] as const).forEach((profile, id) => {
+      expect([...new Uint8Array(encodeSetConnectionProfile(profile))]).toEqual([1, 0x11, id, 0]);
+    });
+    for (const fps of [60, 90, 120, 240]) {
+      expect([...new Uint8Array(encodeSetTargetFps(fps))]).toEqual([1, 0x12, 0, fps]);
+    }
+    for (const invalid of [0, 1.25, NaN, -1, 241]) {
+      expect(() => encodeSetTargetFps(invalid)).toThrow(RangeError);
+    }
+  });
+
+  it("reads the server metrics layout and rejects malformed tags and profiles", () => {
+    const bytes = new Uint8Array([
+      1, 0x13, 3, 0, 0, 120, 0, 0, 0, 1, 251, 208, 0, 3, 52, 80,
+      0, 0, 4, 226, 0, 0, 0, 75, 108, 49, 48, 114,
+    ]);
+    expect(decodeServerMessage(bytes.buffer)).toEqual({
+      type: "pipeline_metrics",
+      metrics: {
+        profile: "direct", targetFps: 120, avgBitrateKbps: 130000, maxBitrateKbps: 210000,
+        encodeUs: 1250, queueUs: 75, capturePixelFormat: "l10r",
+      },
+    });
+    for (let len = 0; len <= 24; ++len) {
+      expect(() => decodeServerMessage(bytes.slice(0, len).buffer)).toThrow();
+    }
+    for (const tag of [[0], [255], Array(17).fill(65)]) {
+      const invalid = new Uint8Array([...bytes.slice(0, 24), ...tag]);
+      expect(() => decodeServerMessage(invalid.buffer)).toThrow();
+    }
+    bytes[2] = 4;
+    expect(() => decodeServerMessage(bytes.buffer)).toThrow();
+  });
+
   it("decodes a binary video frame header and payload", () => {
     const payload = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65]);
     const buf = new ArrayBuffer(VIDEO_FRAME_HEADER_LEN + payload.length);
@@ -252,6 +289,8 @@ describe("mirror engine protocol", () => {
       resolutionScale: 100,
     });
     expect(getReconnectSyncPreferences(useMirrorStore.getState())).toEqual({
+      connectionProfile: null,
+      targetFps: null,
       qualityPreset: null,
       resolutionScale: 100,
     });
@@ -259,6 +298,8 @@ describe("mirror engine protocol", () => {
     useMirrorStore.getState().setQualityPreset("medium");
     useMirrorStore.getState().setResolutionScale(75);
     expect(getReconnectSyncPreferences(useMirrorStore.getState())).toEqual({
+      connectionProfile: null,
+      targetFps: null,
       qualityPreset: "medium",
       resolutionScale: 75,
     });

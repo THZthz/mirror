@@ -34,10 +34,17 @@ use super::{
     CaptureError, CaptureReconfigure, CaptureSource, CapturedFrame, DisplayGeometry, DisplayInfo,
     FrameBuffer,
 };
-use crate::config::{ColorRange, ResolutionScale};
+use crate::config::{ColorRange, ConnectionProfile, ResolutionScale};
 
 /// Debounce after the last live screen update before emitting a still-frame quality refresh.
-const STILL_REFRESH_DELAY: Duration = Duration::from_millis(600);
+fn still_refresh_delay(profile: ConnectionProfile) -> Duration {
+    Duration::from_millis(match profile {
+        ConnectionProfile::Tunnel => 600,
+        ConnectionProfile::WifiLan => 200,
+        ConnectionProfile::WiredLan | ConnectionProfile::Direct => 150,
+    })
+}
+
 /// Minimum cooldown between still-frame forced IDRs to avoid HiDPI IDR spikes during typing/scrolling.
 const STILL_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
 
@@ -383,6 +390,8 @@ pub struct ScreenCaptureKitSource {
     last_sent_buffer: Option<SendPixelBuffer>,
     last_motion_at: Option<Instant>,
     still_refresh_pending: bool,
+    refresh_requested: bool,
+    refresh_delay: Duration,
     last_still_refresh_at: Option<Instant>,
 }
 
@@ -453,9 +462,46 @@ impl ScreenCaptureKitSource {
             last_sent_buffer: None,
             last_motion_at: None,
             still_refresh_pending: false,
+            refresh_requested: false,
+            refresh_delay: still_refresh_delay(ConnectionProfile::default()),
             last_still_refresh_at: None,
         })
     }
+}
+
+fn stream_configuration(
+    geometry: DisplayGeometry,
+    fps: u32,
+    hidpi: bool,
+    pixel_format: u32,
+) -> Retained<SCStreamConfiguration> {
+    let config = unsafe { SCStreamConfiguration::new() };
+    unsafe {
+        config.setWidth(geometry.pixel_width as usize);
+        config.setHeight(geometry.pixel_height as usize);
+        config.setMinimumFrameInterval(CMTime {
+            value: 1,
+            timescale: fps.max(1) as i32,
+            flags: objc2_core_media::CMTimeFlags(1),
+            epoch: 0,
+        });
+        config.setPixelFormat(pixel_format);
+        // Map the captured desktop into sRGB; only static global CFString constants may be
+        // passed to ScreenCaptureKit's unretained color space/matrix setters.
+        config.setColorSpaceName(kCGColorSpaceSRGB);
+        if uses_ycbcr_color_matrix_override(pixel_format) {
+            config.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
+        }
+        config.setShowsCursor(true);
+        config.setQueueDepth(3);
+        config.setCaptureResolution(if hidpi {
+            SCCaptureResolutionType::Best
+        } else {
+            SCCaptureResolutionType::Nominal
+        });
+    }
+
+    config
 }
 
 fn start_sc_stream(
@@ -519,32 +565,7 @@ fn start_sc_stream(
     let mut last_error: Option<CaptureError> = None;
 
     for (idx, &pixel_format) in candidates.iter().enumerate() {
-        let config = unsafe { SCStreamConfiguration::new() };
-        unsafe {
-            config.setWidth(geometry.pixel_width as usize);
-            config.setHeight(geometry.pixel_height as usize);
-            config.setMinimumFrameInterval(CMTime {
-                value: 1,
-                timescale: fps.max(1) as i32,
-                flags: objc2_core_media::CMTimeFlags(1),
-                epoch: 0,
-            });
-            config.setPixelFormat(pixel_format);
-            // Map the captured desktop into sRGB; only static global CFString constants may be
-            // passed to ScreenCaptureKit's unretained color space/matrix setters.
-            config.setColorSpaceName(kCGColorSpaceSRGB);
-            if uses_ycbcr_color_matrix_override(pixel_format) {
-                config.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
-            }
-            config.setShowsCursor(true);
-            config.setQueueDepth(3);
-            config.setCaptureResolution(if hidpi {
-                SCCaptureResolutionType::Best
-            } else {
-                SCCaptureResolutionType::Nominal
-            });
-        }
-
+        let config = stream_configuration(geometry, fps, hidpi, pixel_format);
         let state = Arc::new((
             Mutex::new(SharedCaptureState {
                 latest: None,
@@ -667,6 +688,25 @@ impl CaptureSource for ScreenCaptureKitSource {
         list_active_displays(self.hidpi)
     }
 
+    fn set_profile(&mut self, profile: ConnectionProfile) {
+        self.refresh_delay = still_refresh_delay(profile);
+    }
+
+    fn request_refresh(&mut self) {
+        self.refresh_requested = true;
+    }
+
+    fn pixel_format(&self) -> String {
+        self.last_sent_buffer.as_ref().map_or_else(
+            || "pending".into(),
+            |buf| {
+                fourcc_to_string(CVPixelBufferGetPixelFormatType(&buf.0))
+                    .trim()
+                    .to_owned()
+            },
+        )
+    }
+
     fn reconfigure(&mut self, req: CaptureReconfigure) -> Result<DisplayGeometry, CaptureError> {
         let next_display = req.display_id.unwrap_or(self.geometry.display_id);
         let next_geometry = query_display_geometry(next_display, self.hidpi, req.scale);
@@ -674,11 +714,39 @@ impl CaptureSource for ScreenCaptureKitSource {
             && req.scale == self.scale
             && req.high_chroma_10bit == self.high_chroma_10bit
         {
+            if req.fps != self.fps {
+                let config = stream_configuration(
+                    self.geometry,
+                    req.fps,
+                    self.hidpi,
+                    self.active_pixel_format,
+                );
+                let (tx, rx) = mpsc::sync_channel(1);
+                let completion = RcBlock::new(move |err: *mut NSError| {
+                    let result = match unsafe { err.as_ref() } {
+                        None => Ok(()),
+                        Some(error) => Err(CaptureError::StreamFailed(
+                            error.localizedDescription().to_string(),
+                        )),
+                    };
+                    let _ = tx.send(result);
+                });
+                unsafe {
+                    self.active
+                        .stream
+                        .updateConfiguration_completionHandler(&config, Some(&completion));
+                }
+                rx.recv_timeout(Duration::from_secs(2)).map_err(|_| {
+                    CaptureError::StreamFailed("timed out updating SCStream frame rate".into())
+                })??;
+                self.fps = req.fps;
+            }
             return Ok(self.geometry);
         }
 
         info!(
             display_id = next_display,
+            fps = req.fps,
             width = next_geometry.pixel_width,
             height = next_geometry.pixel_height,
             scale = ?req.scale,
@@ -691,7 +759,7 @@ impl CaptureSource for ScreenCaptureKitSource {
         let (next_stream, active_pixel_format) = match start_sc_stream(
             next_display,
             next_geometry,
-            self.fps,
+            req.fps,
             self.hidpi,
             req.high_chroma_10bit,
             self.color_range,
@@ -704,11 +772,13 @@ impl CaptureSource for ScreenCaptureKitSource {
         };
 
         self.active = next_stream;
+        self.fps = req.fps;
         self.active_pixel_format = active_pixel_format;
         self.geometry = next_geometry;
         self.scale = req.scale;
         self.high_chroma_10bit = is_high_chroma_10bit_format(active_pixel_format);
         self.last_sent_buffer = None;
+        self.refresh_requested = false;
         self.still_refresh_pending = false;
         Ok(self.geometry)
     }
@@ -717,18 +787,19 @@ impl CaptureSource for ScreenCaptureKitSource {
         let (lock, cv) = &*self.active.state;
         let mut guard = lock.lock().expect("capture state lock poisoned");
 
+        let immediate = self.refresh_requested && self.last_sent_buffer.is_some();
         let wait_duration = if self.still_refresh_pending {
             let elapsed = self
                 .last_motion_at
                 .map(|t| t.elapsed())
-                .unwrap_or(STILL_REFRESH_DELAY);
-            let remaining = STILL_REFRESH_DELAY.saturating_sub(elapsed);
+                .unwrap_or(self.refresh_delay);
+            let remaining = self.refresh_delay.saturating_sub(elapsed);
             timeout.min(remaining)
         } else {
             timeout
         };
 
-        if guard.latest.is_none() && guard.stopped_error.is_none() && !guard.closed {
+        if !immediate && guard.latest.is_none() && guard.stopped_error.is_none() && !guard.closed {
             let (next_guard, _) = cv
                 .wait_timeout(guard, wait_duration)
                 .expect("capture condvar poisoned");
@@ -749,6 +820,7 @@ impl CaptureSource for ScreenCaptureKitSource {
             drop(guard);
             let seq = self.seq;
             self.seq += 1;
+            self.refresh_requested = false;
             self.last_sent_buffer = Some(pending.pixel_buffer.clone());
             self.last_motion_at = Some(pending.captured_at);
             self.still_refresh_pending = true;
@@ -768,50 +840,35 @@ impl CaptureSource for ScreenCaptureKitSource {
 
         drop(guard);
 
-        // If motion stopped and the debounce period elapsed, re-emit the last frame once so
-        // VideoToolbox converges crisp text detail on the stationary desktop.
-        if self.still_refresh_pending
+        let settled = self.still_refresh_pending
             && self
                 .last_motion_at
-                .is_some_and(|t| t.elapsed() >= STILL_REFRESH_DELAY)
+                .is_some_and(|t| t.elapsed() >= self.refresh_delay);
+        if (immediate || settled)
+            && let Some(buf) = self.last_sent_buffer.clone()
         {
+            self.refresh_requested = false;
             self.still_refresh_pending = false;
-            if let Some(buf) = self.last_sent_buffer.clone() {
-                let now = Instant::now();
-                let force_idr =
-                    allow_still_refresh_idr(self.last_still_refresh_at, now, STILL_REFRESH_COOLDOWN);
-                if force_idr {
-                    self.last_still_refresh_at = Some(now);
-                    debug!(
-                        seq = self.seq,
-                        delay_ms = STILL_REFRESH_DELAY.as_millis() as u64,
-                        cooldown_ms = STILL_REFRESH_COOLDOWN.as_millis() as u64,
-                        "emitting still-frame quality refresh (forced IDR)"
-                    );
-                } else {
-                    let elapsed = self
-                        .last_still_refresh_at
-                        .map(|t| now.saturating_duration_since(t))
-                        .unwrap_or_default();
-                    let remaining_ms =
-                        STILL_REFRESH_COOLDOWN.saturating_sub(elapsed).as_millis() as u64;
-                    debug!(
-                        seq = self.seq,
-                        remaining_ms,
-                        "emitting still-frame refresh as P-frame (forced IDR in cooldown)"
-                    );
-                }
-                let seq = self.seq;
-                self.seq += 1;
-                return Ok(Some(CapturedFrame {
-                    seq,
-                    timestamp_us: self.started_at.elapsed().as_micros() as u64,
-                    width: self.geometry.pixel_width,
-                    height: self.geometry.pixel_height,
-                    still_refresh: force_idr,
-                    buffer: FrameBuffer::PixelBuffer(buf),
-                }));
+            let now = Instant::now();
+            let force_idr = immediate
+                || allow_still_refresh_idr(self.last_still_refresh_at, now, STILL_REFRESH_COOLDOWN);
+            if force_idr {
+                self.last_still_refresh_at = Some(now);
             }
+            debug!(
+                seq = self.seq,
+                immediate, force_idr, "refreshing retained desktop frame"
+            );
+            let seq = self.seq;
+            self.seq += 1;
+            return Ok(Some(CapturedFrame {
+                seq,
+                timestamp_us: self.started_at.elapsed().as_micros() as u64,
+                width: self.geometry.pixel_width,
+                height: self.geometry.pixel_height,
+                still_refresh: force_idr,
+                buffer: FrameBuffer::PixelBuffer(buf),
+            }));
         }
 
         Ok(None)
@@ -867,6 +924,37 @@ mod tests {
             classify_sc_start_error(-3802, "screen recording stream stopped unexpectedly".into()),
             CaptureError::StreamFailed(_)
         ));
+    }
+
+    #[test]
+    fn capture_interval_and_settling_follow_stream_settings() {
+        let geometry = DisplayGeometry {
+            display_id: 1,
+            pixel_width: 1920,
+            pixel_height: 1080,
+            logical_width: 1920,
+            logical_height: 1080,
+            scale_factor: 1,
+        };
+        for fps in [60, 90, 120] {
+            let config = stream_configuration(
+                geometry,
+                fps,
+                false,
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            );
+            let interval = unsafe { config.minimumFrameInterval() };
+            let (value, timescale) = (interval.value, interval.timescale);
+            assert_eq!((value, timescale), (1, fps as i32));
+        }
+        for (profile, ms) in [
+            (ConnectionProfile::Tunnel, 600),
+            (ConnectionProfile::WifiLan, 200),
+            (ConnectionProfile::WiredLan, 150),
+            (ConnectionProfile::Direct, 150),
+        ] {
+            assert_eq!(still_refresh_delay(profile), Duration::from_millis(ms));
+        }
     }
 
     #[test]

@@ -806,6 +806,7 @@ async fn ws_handler(
         if let Some((socket, capture)) = capture {
             let clipboard = state.backend.clipboard();
             let params = SessionParams {
+                profile: state.config.profile,
                 fps: state.config.fps,
                 bitrate_kbps: state.config.bitrate_kbps,
                 max_bitrate_kbps: state.config.max_bitrate_kbps,
@@ -869,6 +870,7 @@ mod tests {
             password: "test-password".into(),
             totp_secret: None,
             notify_on_login: false,
+            profile: crate::config::ConnectionProfile::Tunnel,
             fps: 60,
             bitrate_kbps: 9_000,
             max_bitrate_kbps: 17_000,

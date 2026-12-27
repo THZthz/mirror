@@ -12,7 +12,58 @@ pub const DEFAULT_BITRATE_KBPS: u32 = 9_000;
 /// Default peak bitrate cap (kbps) leaving ~25-30% headroom on a 24 Mbps TCP tunnel.
 pub const DEFAULT_MAX_BITRATE_KBPS: u32 = 17_000;
 pub const DEFAULT_FPS: u32 = 60;
+pub const MAX_FPS: u32 = 240;
+/// Video ceiling for the default tunnel profile.
 pub const MAX_VIDEO_KBPS: u32 = 24_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConnectionProfile {
+    #[default]
+    Tunnel,
+    WifiLan,
+    WiredLan,
+    Direct,
+}
+
+impl ConnectionProfile {
+    pub const fn to_wire(self) -> u8 {
+        match self {
+            Self::Tunnel => 0,
+            Self::WifiLan => 1,
+            Self::WiredLan => 2,
+            Self::Direct => 3,
+        }
+    }
+
+    pub const fn from_wire(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Tunnel),
+            1 => Some(Self::WifiLan),
+            2 => Some(Self::WiredLan),
+            3 => Some(Self::Direct),
+            _ => None,
+        }
+    }
+
+    pub const fn max_video_kbps(self) -> u32 {
+        match self {
+            Self::Tunnel => MAX_VIDEO_KBPS,
+            Self::WifiLan => 70_000,
+            Self::WiredLan => 150_000,
+            Self::Direct => 250_000,
+        }
+    }
+
+    pub const fn writer_budget_kbps(self) -> u32 {
+        match self {
+            Self::Tunnel => 23_000,
+            Self::WifiLan => 75_000,
+            Self::WiredLan => 160_000,
+            Self::Direct => 270_000,
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -22,12 +73,15 @@ pub enum ConfigError {
         "a non-empty --password (or MIRROR_PASSWORD) is required when binding to a non-loopback address ({0})"
     )]
     MissingPassword(SocketAddr),
-    #[error("fps must be greater than 0")]
+    #[error("fps must be in 1..={MAX_FPS}")]
     InvalidFps,
     #[error("bitrate_kbps must be greater than 0")]
     InvalidBitrate,
-    #[error("max_bitrate_kbps must not exceed 24000")]
-    AboveLinkBudget,
+    #[error("max_bitrate_kbps must not exceed {ceiling} kbps for {profile:?}")]
+    AboveLinkBudget {
+        profile: ConnectionProfile,
+        ceiling: u32,
+    },
     #[error("max_bitrate_kbps ({max}) must be greater than or equal to bitrate_kbps ({avg})")]
     InvalidBitrateRange { avg: u32, max: u32 },
     #[error(
@@ -70,18 +124,30 @@ impl QualityPreset {
     }
 
     pub fn bitrates_for_codec(self, codec: VideoCodec) -> (u32, u32) {
-        match codec {
-            VideoCodec::Hevc420 => match self {
-                Self::Low => (2_500, 5_000),
-                Self::Medium => (5_000, 10_000),
-                Self::High => (9_000, 15_000),
-            },
-            VideoCodec::H264 | VideoCodec::Hevc422 => match self {
-                Self::Low => (4_000, 8_000),
-                Self::Medium => (DEFAULT_BITRATE_KBPS, DEFAULT_MAX_BITRATE_KBPS),
-                Self::High => (14_000, 20_000),
-            },
-        }
+        self.bitrates_for_profile_and_codec(ConnectionProfile::Tunnel, codec)
+    }
+
+    pub fn bitrates_for_profile_and_codec(
+        self,
+        profile: ConnectionProfile,
+        codec: VideoCodec,
+    ) -> (u32, u32) {
+        use ConnectionProfile::*;
+        let presets = match (profile, codec) {
+            (Tunnel, VideoCodec::Hevc420) => [(2_500, 5_000), (5_000, 10_000), (9_000, 15_000)],
+            (Tunnel, _) => [(4_000, 8_000), (9_000, 17_000), (14_000, 20_000)],
+            (WifiLan, VideoCodec::Hevc420) => [(8_000, 14_000), (16_000, 28_000), (26_000, 45_000)],
+            (WifiLan, _) => [(12_000, 20_000), (22_000, 38_000), (36_000, 60_000)],
+            (WiredLan, VideoCodec::Hevc420) => {
+                [(18_000, 32_000), (35_000, 60_000), (60_000, 100_000)]
+            }
+            (WiredLan, _) => [(25_000, 45_000), (50_000, 85_000), (85_000, 130_000)],
+            (Direct, VideoCodec::Hevc420) => {
+                [(30_000, 50_000), (55_000, 95_000), (95_000, 160_000)]
+            }
+            (Direct, _) => [(40_000, 70_000), (80_000, 130_000), (130_000, 210_000)],
+        };
+        presets[self.to_wire() as usize]
     }
 
     pub fn to_wire(self) -> u8 {
@@ -170,7 +236,11 @@ pub struct Config {
     #[arg(long, env = "MIRROR_NOTIFY_ON_LOGIN", default_value_t = true, action = ArgAction::Set)]
     pub notify_on_login: bool,
 
-    /// Target capture/encode frame rate
+    /// Connection pacing, preset and recovery policy
+    #[arg(long, env = "MIRROR_PROFILE", value_enum, default_value_t = ConnectionProfile::Tunnel)]
+    pub profile: ConnectionProfile,
+
+    /// Target capture/encode frame rate (1 to 240)
     #[arg(long, env = "MIRROR_FPS", default_value_t = DEFAULT_FPS)]
     pub fps: u32,
 
@@ -228,14 +298,18 @@ impl Config {
         if !self.bind.ip().is_loopback() && self.password.trim().is_empty() {
             return Err(ConfigError::MissingPassword(self.bind));
         }
-        if self.fps == 0 {
+        if !(1..=MAX_FPS).contains(&self.fps) {
             return Err(ConfigError::InvalidFps);
         }
         if self.bitrate_kbps == 0 {
             return Err(ConfigError::InvalidBitrate);
         }
-        if self.max_bitrate_kbps > MAX_VIDEO_KBPS {
-            return Err(ConfigError::AboveLinkBudget);
+        let ceiling = self.profile.max_video_kbps();
+        if self.max_bitrate_kbps > ceiling {
+            return Err(ConfigError::AboveLinkBudget {
+                profile: self.profile,
+                ceiling,
+            });
         }
         if self.max_bitrate_kbps < self.bitrate_kbps {
             return Err(ConfigError::InvalidBitrateRange {
@@ -307,6 +381,7 @@ mod tests {
             password: String::new(),
             totp_secret: None,
             notify_on_login: false,
+            profile: ConnectionProfile::Tunnel,
             fps: DEFAULT_FPS,
             bitrate_kbps: DEFAULT_BITRATE_KBPS,
             max_bitrate_kbps: DEFAULT_MAX_BITRATE_KBPS,
@@ -357,7 +432,10 @@ mod tests {
         };
         assert!(matches!(
             capped.validate(),
-            Err(ConfigError::AboveLinkBudget)
+            Err(ConfigError::AboveLinkBudget {
+                ceiling: 24_000,
+                ..
+            })
         ));
         capped.max_bitrate_kbps = 24_000;
         assert!(capped.validate().is_ok());
@@ -375,6 +453,70 @@ mod tests {
             cfg.validate(),
             Err(ConfigError::InvalidBitrateRange { .. })
         ));
+    }
+
+    #[test]
+    fn profiles_validate_budgets_and_match_browser_presets() {
+        let ui: serde_json::Value =
+            serde_json::from_str(include_str!("../web/src/ui/videoPresets.json")).unwrap();
+        assert_eq!(
+            Config::try_parse_from(["mirror"]).unwrap().profile,
+            ConnectionProfile::Tunnel
+        );
+        for (id, (name, ceiling, budget)) in [
+            ("tunnel", 24_000, 23_000),
+            ("wifi-lan", 70_000, 75_000),
+            ("wired-lan", 150_000, 160_000),
+            ("direct", 250_000, 270_000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let profile = Config::try_parse_from(["mirror", "--profile", name])
+                .unwrap()
+                .profile;
+            assert_eq!(ConnectionProfile::from_wire(id as u8), Some(profile));
+            assert_eq!(profile.to_wire(), id as u8);
+            assert_eq!(serde_json::to_value(profile).unwrap(), name);
+            assert_eq!(profile.writer_budget_kbps(), budget);
+            let mut cfg = Config {
+                profile,
+                fps: 240,
+                max_bitrate_kbps: ceiling,
+                ..test_config()
+            };
+            cfg.validate().unwrap();
+            cfg.fps = 241;
+            assert!(matches!(cfg.validate(), Err(ConfigError::InvalidFps)));
+            cfg.fps = 1;
+            cfg.max_bitrate_kbps += 1;
+            assert!(
+                cfg.validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains(&ceiling.to_string())
+            );
+            for preset in [
+                QualityPreset::Low,
+                QualityPreset::Medium,
+                QualityPreset::High,
+            ] {
+                let label = serde_json::to_value(preset).unwrap();
+                for codec in [VideoCodec::H264, VideoCodec::Hevc420, VideoCodec::Hevc422] {
+                    let key = if codec == VideoCodec::Hevc420 {
+                        "hevc_420"
+                    } else {
+                        "h264_hevc_422"
+                    };
+                    let rates = preset.bitrates_for_profile_and_codec(profile, codec);
+                    assert!(rates.0 <= rates.1 && rates.1 <= ceiling);
+                    assert_eq!(
+                        ui[name][key][label.as_str().unwrap()],
+                        serde_json::json!(rates)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

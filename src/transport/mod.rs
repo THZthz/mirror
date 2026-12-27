@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,13 +15,14 @@ use crate::capture::{CaptureReconfigure, CaptureSource, DisplayGeometry};
 use crate::clipboard::{
     ClipboardContent, ClipboardImageStore, ClipboardProvider, PreparedImage, read_snapshot,
 };
-use crate::config::{QualityPreset, ResolutionScale};
+use crate::config::{ConnectionProfile, MAX_FPS, QualityPreset, ResolutionScale};
 use crate::encode::{
     EncoderConfig, VideoCodec, VideoEncoder, create_platform_encoder_with_fallback,
 };
 use crate::input::SessionInput;
 use crate::protocol::{
-    ClientCapabilitiesPacket, DisplayListPacket, StreamInfoPacket, VideoFramePacket, WireMessage,
+    ClientCapabilitiesPacket, DisplayListPacket, PipelineMetricsPacket, StreamInfoPacket,
+    VideoFramePacket, WireMessage,
 };
 
 pub mod abr;
@@ -41,8 +42,19 @@ const VIDEO_QUEUE_CAPACITY: usize = 4;
 /// Bounded control message queue between the reader/pipeline tasks and the WSS writer task.
 const CONTROL_QUEUE_CAPACITY: usize = 64;
 
-/// Send latency threshold above which a WebSocket write logs a throttled backpressure warning.
-const SLOW_SEND_WARN_THRESHOLD: Duration = Duration::from_millis(250);
+const METRICS_INTERVAL: Duration = Duration::from_millis(500);
+
+fn duration_us(duration: Duration) -> u32 {
+    duration.as_micros().min(u128::from(u32::MAX)) as u32
+}
+
+fn slow_send_threshold(profile: ConnectionProfile) -> Duration {
+    Duration::from_millis(match profile {
+        ConnectionProfile::Tunnel => 250,
+        ConnectionProfile::WifiLan => 40,
+        ConnectionProfile::WiredLan | ConnectionProfile::Direct => 20,
+    })
+}
 
 /// Minimum interval between repeated slow-send or stale-frame warnings.
 const LOG_THROTTLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -53,10 +65,18 @@ const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(750);
 /// RFC 6455 limit for WebSocket Close frame reason text (125-byte payload minus 2-byte code).
 const MAX_WS_CLOSE_REASON_BYTES: usize = 123;
 
+#[derive(Clone, Copy)]
+struct StreamGeneration {
+    id: u64,
+    profile: ConnectionProfile,
+}
+
 #[derive(Debug)]
 struct QueuedVideoFrame {
     generation: u64,
-    packet: VideoFramePacket,
+    seq: u32,
+    encoded_at: Instant,
+    bytes: Bytes,
 }
 
 impl QueuedVideoFrame {
@@ -247,6 +267,8 @@ impl HeartbeatTracker {
 enum PipelineCommand {
     RequestKeyframe,
     SetQualityPreset(QualityPreset),
+    SetConnectionProfile(ConnectionProfile),
+    SetTargetFps(u32),
     UpdateCapabilities(ClientCapabilitiesPacket),
     SetResolutionScale(ResolutionScale),
     SelectDisplay(u32),
@@ -254,6 +276,7 @@ enum PipelineCommand {
 
 #[derive(Debug, Clone, Copy)]
 pub struct SessionParams {
+    pub profile: ConnectionProfile,
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub max_bitrate_kbps: u32,
@@ -607,8 +630,15 @@ pub(crate) async fn run_wss_session(
     let (ws_pong_tx, ws_pong_rx) = mpsc::channel::<Bytes>(8);
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<PipelineCommand>();
 
-    let stream_generation = Arc::new(AtomicU64::new(1));
-    let ack_tracker = Arc::new(Mutex::new(RttAckTracker::new()));
+    let (pipeline_generation, writer_generation) = watch::channel(StreamGeneration {
+        id: 1,
+        profile: params.profile,
+    });
+    let queue_us = Arc::new(AtomicU32::new(0));
+    let writer_queue_us = Arc::clone(&queue_us);
+    let mut tracker = RttAckTracker::new();
+    tracker.set_profile(params.profile);
+    let ack_tracker = Arc::new(Mutex::new(tracker));
 
     send_control(
         &control_tx,
@@ -622,7 +652,6 @@ pub(crate) async fn run_wss_session(
     );
 
     let (pipeline_failed_tx, mut pipeline_failed_rx) = oneshot::channel();
-    let pipeline_generation = Arc::clone(&stream_generation);
     let pipeline_ack_tracker = Arc::clone(&ack_tracker);
     let pipeline_control_tx = control_tx.clone();
     let pipeline_input = Arc::clone(&input);
@@ -643,6 +672,7 @@ pub(crate) async fn run_wss_session(
                 cmd_rx,
                 pipeline_failed_tx,
                 pipeline_generation,
+                queue_us,
                 pipeline_ack_tracker,
             );
         })
@@ -658,7 +688,6 @@ pub(crate) async fn run_wss_session(
     let (ws_sink, mut ws_stream) = socket.split();
     let (writer_cancel_tx, writer_cancel_rx) = oneshot::channel();
 
-    let writer_generation = Arc::clone(&stream_generation);
     let writer_input = Arc::clone(&input);
     let mut writer_handle = tokio::spawn(async move {
         let mut sink = ws_sink;
@@ -674,6 +703,7 @@ pub(crate) async fn run_wss_session(
                 video_rx,
                 ws_pong_rx,
                 writer_generation,
+                writer_queue_us,
             ) => return result,
         };
         let _ = tokio::time::timeout(Duration::from_millis(500), sink.send(Message::Close(frame)))
@@ -696,6 +726,7 @@ pub(crate) async fn run_wss_session(
         width = geometry.pixel_width,
         height = geometry.pixel_height,
         fps = params.fps,
+        profile = ?params.profile,
         "WSS streaming session active"
     );
 
@@ -858,74 +889,106 @@ async fn run_ws_writer(
     mut clipboard: ClipboardControl,
     mut video_rx: mpsc::Receiver<QueuedVideoFrame>,
     mut ws_pong_rx: mpsc::Receiver<Bytes>,
-    current_generation: Arc<AtomicU64>,
+    mut generation: watch::Receiver<StreamGeneration>,
+    queue_us: Arc<AtomicU32>,
 ) -> (&'static str, Option<String>) {
     let mut slow_send_log = ThrottledCounter::new(LOG_THROTTLE_INTERVAL);
     let mut stale_drop_log = ThrottledCounter::new(LOG_THROTTLE_INTERVAL);
-    let mut budget = video_budget::VideoBudget::new();
+    let mut active = *generation.borrow_and_update();
+    let mut budget = video_budget::VideoBudget::for_profile(active.profile);
     let mut pending_video: Option<QueuedVideoFrame> = None;
     let mut video_ready_at = Instant::now();
 
     let (exit_reason, exit_error) = loop {
-        tokio::select! {
+        let threshold = slow_send_threshold(active.profile);
+        let queued = tokio::select! {
             biased;
 
+            Ok(()) = generation.changed() => {
+                active = *generation.borrow_and_update();
+                budget.set_profile(active.profile);
+                pending_video = None;
+                continue;
+            }
+
             Some(pong_data) = ws_pong_rx.recv() => {
-                if let Err(err) = send_ws_frame(ws_sink, Message::Pong(pong_data), "ws_pong", &mut slow_send_log).await {
+                if let Err(err) = send_ws_frame(ws_sink, Message::Pong(pong_data), "ws_pong", threshold, &mut slow_send_log).await {
                     break ("send_error", Some(err));
                 }
+                continue;
             }
 
             Some(ctrl_msg) = control_rx.recv() => {
-                if let Err(err) = send_ws_frame(ws_sink, Message::Binary(ctrl_msg.encode()), "control", &mut slow_send_log).await {
+                if let Err(err) = send_ws_frame(ws_sink, Message::Binary(ctrl_msg.encode()), "control", threshold, &mut slow_send_log).await {
                     break ("send_error", Some(err));
                 }
+                continue;
             }
 
             Ok(()) = clipboard.changed() => {
                 if let Err(err) = clipboard.send_pending(ws_sink).await {
                     break ("send_error", Some(err.to_string()));
                 }
+                continue;
             }
 
-            Some(queued) = video_rx.recv(), if pending_video.is_none() => {
-                let active_gen = current_generation.load(Ordering::Acquire);
-                if queued.is_stale(active_gen) {
-                    if let Some(suppressed) = stale_drop_log.should_emit(Instant::now()) {
-                        debug!(
-                            frame_gen = queued.generation,
-                            active_gen,
-                            seq = queued.packet.seq,
-                            suppressed,
-                            "dropped stale video frame from previous stream generation"
-                        );
-                    }
-                    continue;
-                }
-                let size = queued.packet.payload.len() + crate::protocol::VIDEO_FRAME_HEADER_LEN;
-                let Some(ready) = budget.ready_at(size, Instant::now()) else {
-                    warn!(size, seq = queued.packet.seq, "video message exceeds one-second payload budget; closing stream");
-                    break ("video_frame_too_large", None);
-                };
-                video_ready_at = ready;
-                pending_video = Some(queued);
+            Some(queued) = video_rx.recv(), if pending_video.is_none() => queued,
+
+            _ = async { tokio::time::sleep_until(video_ready_at.into()).await }, if pending_video.is_some() => {
+                pending_video.take().expect("pending video")
             }
 
-            _ = tokio::time::sleep_until(video_ready_at.into()), if pending_video.is_some() => {
-                let queued = pending_video.take().expect("pending video");
-                if queued.is_stale(current_generation.load(Ordering::Acquire)) {
-                    continue;
-                }
-                let bytes = queued.packet.encode();
-                budget.record(bytes.len(), Instant::now());
-                if let Err(err) = send_ws_frame(ws_sink, Message::Binary(bytes), "video", &mut slow_send_log).await {
-                    break ("send_error", Some(err));
-                }
-            }
+            else => break ("channels_closed", None),
+        };
 
-            else => {
-                break ("channels_closed", None);
+        // A configuration update may race the video receive branch.
+        let latest = *generation.borrow_and_update();
+        if active.id != latest.id {
+            active = latest;
+            budget.set_profile(active.profile);
+        }
+        if queued.is_stale(active.id) {
+            if let Some(suppressed) = stale_drop_log.should_emit(Instant::now()) {
+                debug!(
+                    frame_gen = queued.generation,
+                    active_gen = active.id,
+                    seq = queued.seq,
+                    suppressed,
+                    "dropped stale video frame"
+                );
             }
+            continue;
+        }
+        let now = Instant::now();
+        let size = queued.bytes.len();
+        let Some(ready_at) = budget.ready_at(size, now) else {
+            warn!(
+                size,
+                seq = queued.seq,
+                "video message exceeds one-second payload budget; closing stream"
+            );
+            break ("video_frame_too_large", None);
+        };
+        if ready_at > now {
+            video_ready_at = ready_at;
+            pending_video = Some(queued);
+            continue;
+        }
+        budget.record(size, now);
+        queue_us.store(
+            duration_us(now.saturating_duration_since(queued.encoded_at)),
+            Ordering::Relaxed,
+        );
+        if let Err(err) = send_ws_frame(
+            ws_sink,
+            Message::Binary(queued.bytes),
+            "video",
+            slow_send_threshold(active.profile),
+            &mut slow_send_log,
+        )
+        .await
+        {
+            break ("send_error", Some(err));
         }
     };
 
@@ -941,12 +1004,13 @@ async fn send_ws_frame(
     ws_sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     msg: Message,
     kind: &'static str,
+    threshold: Duration,
     slow_send_log: &mut ThrottledCounter,
 ) -> Result<(), String> {
     let started = Instant::now();
     let res = ws_sink.send(msg).await;
     let elapsed = started.elapsed();
-    if elapsed >= SLOW_SEND_WARN_THRESHOLD
+    if elapsed >= threshold
         && let Some(suppressed) = slow_send_log.should_emit(Instant::now())
     {
         warn!(
@@ -993,6 +1057,14 @@ async fn handle_client_binary(
         WireMessage::KeyFrameRequest => {
             let _ = cmd_tx.send(PipelineCommand::RequestKeyframe);
         }
+        WireMessage::SetConnectionProfile { profile } => {
+            let _ = cmd_tx.send(PipelineCommand::SetConnectionProfile(profile));
+        }
+        WireMessage::SetTargetFps { fps } => {
+            let _ = cmd_tx.send(PipelineCommand::SetTargetFps(
+                u32::from(fps).clamp(15, MAX_FPS),
+            ));
+        }
         WireMessage::SetQualityPreset(preset) => {
             let _ = cmd_tx.send(PipelineCommand::SetQualityPreset(preset));
         }
@@ -1023,6 +1095,7 @@ async fn handle_client_binary(
         }
         WireMessage::HeartbeatPong { .. } => {}
         WireMessage::VideoFrame(_)
+        | WireMessage::PipelineMetrics(_)
         | WireMessage::StreamInfo(_)
         | WireMessage::DisplayList(_)
         | WireMessage::ClipboardImageReady { .. } => {}
@@ -1062,6 +1135,57 @@ fn build_display_list(capture: &dyn CaptureSource, active_display_id: u32) -> Di
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VideoSettings {
+    profile: ConnectionProfile,
+    fps: u32,
+    preset: Option<QualityPreset>,
+    codec: VideoCodec,
+    scale: ResolutionScale,
+    display_id: u32,
+}
+
+impl VideoSettings {
+    fn bitrates(self, params: SessionParams) -> (u32, u32) {
+        match self.preset {
+            Some(preset) => preset.bitrates_for_profile_and_codec(self.profile, self.codec),
+            None => (params.bitrate_kbps, params.max_bitrate_kbps),
+        }
+    }
+
+    fn capture_config(self) -> CaptureReconfigure {
+        CaptureReconfigure {
+            display_id: Some(self.display_id),
+            scale: self.scale,
+            fps: self.fps,
+            high_chroma_10bit: self.codec == VideoCodec::Hevc422,
+        }
+    }
+
+    fn rebuild_encoder(
+        &mut self,
+        geometry: DisplayGeometry,
+        params: SessionParams,
+    ) -> Result<Box<dyn VideoEncoder>, crate::encode::EncodeError> {
+        let (bitrate_kbps, max_bitrate_kbps) = self.bitrates(params);
+        let mut encoder = create_platform_encoder_with_fallback(EncoderConfig {
+            width: geometry.pixel_width,
+            height: geometry.pixel_height,
+            fps: self.fps,
+            bitrate_kbps,
+            max_bitrate_kbps,
+            codec: self.codec,
+            allow_software_fallback: params.allow_software_fallback,
+        })?;
+        self.codec = encoder.codec();
+        let (avg, peak) = self.bitrates(params);
+        if (avg, peak) != (bitrate_kbps, max_bitrate_kbps) {
+            encoder.update_bitrate(avg, peak)?;
+        }
+        Ok(encoder)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_capture_encode_loop(
     mut capture: Box<dyn CaptureSource>,
@@ -1073,244 +1197,181 @@ fn run_capture_encode_loop(
     control_tx: mpsc::Sender<WireMessage>,
     cmd_rx: std::sync::mpsc::Receiver<PipelineCommand>,
     pipeline_failed_tx: oneshot::Sender<String>,
-    stream_generation: Arc<AtomicU64>,
+    stream_generation: watch::Sender<StreamGeneration>,
+    queue_us: Arc<AtomicU32>,
     ack_tracker: Arc<Mutex<RttAckTracker>>,
 ) {
     let mut congestion = DropUntilIdrController::new();
     let mut abr = AdaptiveBitrateController::new(params.bitrate_kbps, params.max_bitrate_kbps);
     let mut idr_limiter = IdrRecoveryLimiter::default();
     let mut idr_pending = false;
-
+    let mut force_idr = false;
     let mut next_seq: u32 = 1;
-    let mut active_generation: u64 = stream_generation.load(Ordering::Acquire);
+    let mut active_generation = stream_generation.borrow().id;
     let mut announced_codec = encoder.codec_string();
-    let mut desired_codec = encoder.codec();
-    let mut resolution_scale = ResolutionScale::Native100;
-    let mut active_preset: Option<QualityPreset> = None;
-    let mut selected_display_id = geometry.display_id;
-    let mut last_captured: Option<crate::capture::CapturedFrame> = None;
-
-    let poll_timeout = Duration::from_millis(50);
+    let mut settings = VideoSettings {
+        profile: params.profile,
+        fps: params.fps,
+        preset: None,
+        codec: encoder.codec(),
+        scale: ResolutionScale::Native100,
+        display_id: geometry.display_id,
+    };
+    abr.set_profile(settings.profile);
+    idr_limiter.set_profile(settings.profile);
+    capture.set_profile(settings.profile);
+    let mut next_metrics_at = Instant::now();
+    let mut encode_us = 0;
 
     while !input.is_cancelled() {
-        let prev_scale = resolution_scale;
-        let prev_display_id = geometry.display_id;
-        let prev_codec = encoder.codec();
-        let mut needs_reconfigure = false;
-        let mut display_changed = false;
-
+        let mut next = settings;
+        let mut preset_requested = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                PipelineCommand::RequestKeyframe => {
-                    let now = Instant::now();
-                    if idr_limiter.allow_auto_idr(now) {
-                        encoder.request_keyframe();
-                    }
-                }
+                PipelineCommand::RequestKeyframe => idr_pending = true,
                 PipelineCommand::SetQualityPreset(preset) => {
-                    active_preset = Some(preset);
-                    let codec = encoder.codec();
-                    let (avg_kbps, max_kbps) = preset.bitrates_for_codec(codec);
-                    info!(?preset, ?codec, avg_kbps, max_kbps, "updating stream quality preset");
-                    let (cur_avg, cur_max) = abr.set_target(avg_kbps, max_kbps);
-                    if let Err(err) = encoder.update_bitrate(cur_avg, cur_max) {
-                        warn!(error = %err, "failed to update encoder bitrate");
-                    } else {
-                        idr_limiter.record_forced_idr(Instant::now());
-                        encoder.request_keyframe();
-                        send_control(
-                            &control_tx,
-                            WireMessage::StreamInfo(build_stream_info(
-                                encoder.codec(),
-                                geometry,
-                                params.fps,
-                                cur_avg,
-                                cur_max,
-                                encoder.codec_string(),
-                            )),
-                            "stream_info",
-                        );
+                    next.preset = Some(preset);
+                    preset_requested = true;
+                }
+                PipelineCommand::SetConnectionProfile(profile) => {
+                    if profile != next.profile {
+                        next.profile = profile;
+                        next.preset.get_or_insert(QualityPreset::Medium);
                     }
                 }
+                PipelineCommand::SetTargetFps(fps) => next.fps = fps,
                 PipelineCommand::UpdateCapabilities(caps) => {
-                    let negotiated = caps.negotiate_video_codec();
-                    if negotiated != desired_codec || negotiated != encoder.codec() {
-                        desired_codec = negotiated;
-                        if let Some(preset) = active_preset {
-                            let (avg_kbps, max_kbps) = preset.bitrates_for_codec(desired_codec);
-                            abr.set_target(avg_kbps, max_kbps);
-                        }
-                        needs_reconfigure = true;
-                    }
+                    next.codec = caps.negotiate_video_codec()
                 }
-                PipelineCommand::SetResolutionScale(scale) => {
-                    if scale != resolution_scale {
-                        resolution_scale = scale;
-                        needs_reconfigure = true;
-                    }
-                }
-                PipelineCommand::SelectDisplay(display_id) => {
-                    if display_id != selected_display_id {
-                        selected_display_id = display_id;
-                        display_changed = true;
-                        needs_reconfigure = true;
-                    }
-                }
+                PipelineCommand::SetResolutionScale(scale) => next.scale = scale,
+                PipelineCommand::SelectDisplay(id) => next.display_id = id,
             }
         }
 
-        if needs_reconfigure {
-            let prev_reconf = CaptureReconfigure {
-                display_id: Some(prev_display_id),
-                scale: prev_scale,
-                high_chroma_10bit: prev_codec == VideoCodec::Hevc422,
-            };
-            let reconf = CaptureReconfigure {
-                display_id: Some(selected_display_id),
-                scale: resolution_scale,
-                high_chroma_10bit: desired_codec == VideoCodec::Hevc422,
-            };
-            match capture.reconfigure(reconf) {
-                Ok(next_geom) => {
-                    geometry = next_geom;
-                    selected_display_id = geometry.display_id;
-                    input.set_display(geometry.display_id);
+        if next != settings || preset_requested {
+            let reconfigure =
+                next.capture_config() != settings.capture_config() || next.codec != settings.codec;
+            let mut fps_updated_in_place = false;
+            if reconfigure {
+                let requested = next.capture_config();
+                let mut next_geometry = match capture.reconfigure(requested) {
+                    Ok(g) => g,
+                    Err(err) => {
+                        warn!(error = %err, ?next, "capture reconfiguration failed");
+                        continue;
+                    }
+                };
+                // Preserve the encoder and its current adaptive rates on an FPS-only change.
+                let fps_only =
+                    next == VideoSettings {
+                        fps: next.fps,
+                        ..settings
+                    } && !preset_requested;
+                if fps_only && next_geometry == geometry {
+                    fps_updated_in_place = encoder.update_fps(next.fps).is_ok();
                 }
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        display_id = selected_display_id,
-                        scale = ?resolution_scale,
-                        desired_codec = ?desired_codec,
-                        "capture reconfigure failed; skipping encoder rebuild and keeping current StreamInfo"
-                    );
-                    desired_codec = prev_codec;
-                    selected_display_id = prev_display_id;
-                    resolution_scale = prev_scale;
+                if !fps_updated_in_place {
+                    match next.rebuild_encoder(next_geometry, params) {
+                        Ok(new_encoder) => encoder = new_encoder,
+                        Err(err) => {
+                            warn!(error = %err, "encoder creation failed, restoring capture settings");
+                            if let Err(rollback) = capture.reconfigure(settings.capture_config()) {
+                                let _ = pipeline_failed_tx.send(format!(
+                                    "encoder rebuild failed: {err}; capture rollback failed: {rollback}"
+                                ));
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if requested.high_chroma_10bit && next.codec != VideoCodec::Hevc422 {
+                    match capture.reconfigure(next.capture_config()) {
+                        Ok(g) => next_geometry = g,
+                        Err(err) => {
+                            warn!(error = %err, "could not adjust capture for fallback codec")
+                        }
+                    }
+                }
+                geometry = next_geometry;
+                next.display_id = geometry.display_id;
+                input.set_display(geometry.display_id);
+                announced_codec = encoder.codec_string();
+            } else {
+                let (avg, peak) = next.bitrates(params);
+                if let Err(err) = encoder.update_bitrate(avg, peak) {
+                    warn!(error = %err, "failed to update encoder bitrate");
                     continue;
                 }
             }
 
-            // Read preset target bitrates for the new encoder so a previous codec's congestion
-            // dip never makes the new stream blurry, while deferring abr.reset_to_target() until
-            // the encoder rebuild actually succeeds.
-            let (cur_avg, cur_max) = abr.target_bitrates();
-            let enc_cfg = EncoderConfig {
-                width: geometry.pixel_width,
-                height: geometry.pixel_height,
-                fps: params.fps,
-                bitrate_kbps: cur_avg,
-                max_bitrate_kbps: cur_max,
-                codec: desired_codec,
-                allow_software_fallback: params.allow_software_fallback,
-            };
-
-            match create_platform_encoder_with_fallback(enc_cfg) {
-                Ok(mut next_encoder) => {
-                    abr.reset_to_target();
-                    let actual_codec = next_encoder.codec();
-                    if desired_codec == VideoCodec::Hevc422 && actual_codec != VideoCodec::Hevc422 {
-                        // Keep desired_codec aligned with the fallback encoder and drop 10-bit 4:2:2 capture.
-                        desired_codec = actual_codec;
-                        if let Some(preset) = active_preset {
-                            let (avg_kbps, max_kbps) = preset.bitrates_for_codec(actual_codec);
-                            let (next_avg, next_max) = abr.set_target(avg_kbps, max_kbps);
-                            let _ = next_encoder.update_bitrate(next_avg, next_max);
-                        }
-                        match capture.reconfigure(CaptureReconfigure {
-                            display_id: Some(selected_display_id),
-                            scale: resolution_scale,
-                            high_chroma_10bit: false,
-                        }) {
-                            Ok(fallback_geom) => {
-                                geometry = fallback_geom;
-                                selected_display_id = geometry.display_id;
-                                input.set_display(geometry.display_id);
-                            }
-                            Err(err) => {
-                                warn!(
-                                    error = %err,
-                                    "failed to disable 10-bit 4:2:2 capture after HEVC fallback"
-                                );
-                            }
-                        }
-                    }
-                    encoder = next_encoder;
-                    announced_codec = encoder.codec_string();
-                    congestion.reset();
-                    idr_pending = false;
-                    last_captured = None;
-                    if let Ok(mut guard) = ack_tracker.lock() {
-                        guard.reset(next_seq);
-                    }
-                    idr_limiter.record_forced_idr(Instant::now());
-                    info!(
-                        codec = ?actual_codec,
-                        codec_string = %announced_codec,
-                        width = geometry.pixel_width,
-                        height = geometry.pixel_height,
-                        bitrate_kbps = cur_avg,
-                        max_bitrate_kbps = cur_max,
-                        display_id = geometry.display_id,
-                        "reconfigured capture/encode pipeline"
-                    );
-                    active_generation = active_generation.saturating_add(1);
-                    stream_generation.store(active_generation, Ordering::Release);
-                    if display_changed {
-                        send_control(
-                            &control_tx,
-                            WireMessage::DisplayList(build_display_list(
-                                capture.as_ref(),
-                                geometry.display_id,
-                            )),
-                            "display_list",
-                        );
-                    }
-                    send_control(
-                        &control_tx,
-                        WireMessage::StreamInfo(build_stream_info(
-                            actual_codec,
-                            geometry,
-                            params.fps,
-                            cur_avg,
-                            cur_max,
-                            announced_codec.clone(),
-                        )),
-                        "stream_info",
-                    );
+            // Publish only settings accepted by both capture and encoder.
+            if reconfigure || next.profile != settings.profile {
+                congestion.reset();
+                capture.set_profile(next.profile);
+                idr_limiter.set_profile(next.profile);
+                abr.set_profile(next.profile);
+                if let Ok(mut tracker) = ack_tracker.lock() {
+                    tracker.set_profile(next.profile);
+                    tracker.reset(next_seq);
                 }
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        "failed to recreate video encoder after reconfigure; rolling back capture"
-                    );
-                    match capture.reconfigure(prev_reconf) {
-                        Ok(restored_geom) => {
-                            geometry = restored_geom;
-                            selected_display_id = geometry.display_id;
-                            resolution_scale = prev_scale;
-                            desired_codec = prev_codec;
-                            input.set_display(geometry.display_id);
-                        }
-                        Err(rollback_err) => {
-                            let reason = format!(
-                                "encoder rebuild failed: {err}; rollback failed: {rollback_err}"
-                            );
-                            warn!(
-                                encoder_error = %err,
-                                rollback_error = %rollback_err,
-                                "capture rollback failed after encoder rebuild error; stopping pipeline"
-                            );
-                            let _ = pipeline_failed_tx.send(reason);
-                            break;
-                        }
-                    }
-                }
+                active_generation = active_generation.saturating_add(1);
+                stream_generation.send_replace(StreamGeneration {
+                    id: active_generation,
+                    profile: next.profile,
+                });
+                encode_us = 0;
+                queue_us.store(0, Ordering::Relaxed);
             }
+            if next.display_id != settings.display_id {
+                send_control(
+                    &control_tx,
+                    WireMessage::DisplayList(build_display_list(
+                        capture.as_ref(),
+                        geometry.display_id,
+                    )),
+                    "display_list",
+                );
+            }
+            settings = next;
+            let (avg, peak) = encoder.bitrates();
+            if !fps_updated_in_place {
+                abr.set_target(avg, peak);
+            }
+            force_idr = true;
+            next_metrics_at = Instant::now();
+            info!(?settings, avg, peak, "updated stream settings");
+            send_control(
+                &control_tx,
+                WireMessage::StreamInfo(build_stream_info(
+                    settings.codec,
+                    geometry,
+                    settings.fps,
+                    avg,
+                    peak,
+                    announced_codec.clone(),
+                )),
+                "stream_info",
+            );
         }
 
-        // Check whether a draining tunnel has cleared so we can request a single recovery IDR
-        // BEFORE encoding the next captured frame.
+        let now = Instant::now();
+        if now >= next_metrics_at {
+            let (avg_bitrate_kbps, max_bitrate_kbps) = encoder.bitrates();
+            let metrics = PipelineMetricsPacket {
+                profile: settings.profile,
+                target_fps: settings.fps as u16,
+                avg_bitrate_kbps,
+                max_bitrate_kbps,
+                encode_us,
+                queue_us: queue_us.load(Ordering::Relaxed),
+                capture_pixel_format: capture.pixel_format(),
+            };
+            // Telemetry is expendable when the control queue is busy.
+            let _ = control_tx.try_send(WireMessage::PipelineMetrics(metrics));
+            next_metrics_at = now + METRICS_INTERVAL;
+        }
+
         if congestion.is_draining() {
             let now = Instant::now();
             let queue_has_space = video_tx.capacity() > 0;
@@ -1325,35 +1386,26 @@ fn run_capture_encode_loop(
                 }
                 abr.note_drain_exit(now);
                 idr_pending = true;
-                if idr_limiter.allow_auto_idr(now) {
-                    encoder.request_keyframe();
-                    idr_pending = false;
-                }
+            }
+        }
+
+        // Check deferred requests even when capture is idle. The deadline shortens the
+        // capture wait so a cooldown never depends on a subsequent screen update.
+        let mut poll_timeout = Duration::from_millis(16);
+        if !congestion.is_draining() && video_tx.capacity() > 0 {
+            if idr_pending && !force_idr {
+                let remaining = idr_limiter.remaining(Instant::now());
+                force_idr = remaining.is_zero();
+                poll_timeout = poll_timeout.min(remaining);
+            }
+            if force_idr {
+                capture.request_refresh();
             }
         }
 
         let mut captured = match capture.next_frame(poll_timeout) {
-            Ok(Some(frame)) => {
-                if congestion.is_draining() {
-                    last_captured = Some(frame);
-                    continue;
-                }
-                last_captured = Some(frame.clone());
-                frame
-            }
-            Ok(None) => {
-                // If we finished draining and are waiting for an IDR while the screen went still,
-                // re-encode the latest captured frame once so the viewer snaps to the final state.
-                if !congestion.is_draining()
-                    && congestion.is_waiting_for_idr()
-                    && let Some(mut stale) = last_captured.take()
-                {
-                    stale.still_refresh = true;
-                    stale
-                } else {
-                    continue;
-                }
-            }
+            Ok(Some(frame)) if !congestion.is_draining() => frame,
+            Ok(_) => continue,
             Err(err) => {
                 warn!(error = %err, "capture source returned error; stopping pipeline");
                 let _ = pipeline_failed_tx.send(format!("capture error: {err}"));
@@ -1370,6 +1422,13 @@ fn run_capture_encode_loop(
             captured.still_refresh = false;
         }
 
+        if force_idr {
+            encoder.request_keyframe();
+            idr_limiter.record_forced_idr(Instant::now());
+            force_idr = false;
+            idr_pending = true;
+        }
+        let encode_started = Instant::now();
         let encoded_frames = match encoder.encode(&captured) {
             Ok(frames) => frames,
             Err(err) => {
@@ -1378,16 +1437,18 @@ fn run_capture_encode_loop(
             }
         };
 
+        let encoded_at = Instant::now();
+        encode_us = duration_us(encoded_at.duration_since(encode_started));
         let current_codec = encoder.codec_string();
         if current_codec != announced_codec {
             announced_codec = current_codec.clone();
-            let (cur_avg, cur_max) = abr.current_bitrates();
+            let (cur_avg, cur_max) = encoder.bitrates();
             send_control(
                 &control_tx,
                 WireMessage::StreamInfo(build_stream_info(
                     encoder.codec(),
                     geometry,
-                    params.fps,
+                    settings.fps,
                     cur_avg,
                     cur_max,
                     current_codec,
@@ -1403,9 +1464,13 @@ fn run_capture_encode_loop(
                 .lock()
                 .map(|t| {
                     (
-                        t.is_congested(next_seq, params.fps, now, abr.current_bitrates().1),
+                        t.is_congested(next_seq, settings.fps, now, abr.current_bitrates().1),
                         t.has_ack(),
-                        (t.diagnostic(next_seq, params.fps), t.pending_bytes(), t.oldest_pending_age(now)),
+                        (
+                            t.diagnostic(next_seq, settings.fps),
+                            t.pending_bytes(),
+                            t.oldest_pending_age(now),
+                        ),
                     )
                 })
                 .unwrap_or_default();
@@ -1419,16 +1484,11 @@ fn run_capture_encode_loop(
                     let seq = next_seq;
                     next_seq = next_seq.wrapping_add(1).max(1);
                     let encoded_bytes = frame.data.len();
-                    let pkt = VideoFramePacket {
-                        seq,
-                        timestamp_us: frame.timestamp_us,
-                        keyframe: frame.keyframe,
-                        codec_config: frame.codec_config,
-                        payload: frame.data,
-                    };
                     match video_tx.try_send(QueuedVideoFrame {
                         generation: active_generation,
-                        packet: pkt,
+                        seq,
+                        encoded_at,
+                        bytes: VideoFramePacket::encode_frame(seq, frame),
                     }) {
                         Ok(()) => {
                             if let Ok(mut guard) = ack_tracker.lock() {
@@ -1445,7 +1505,7 @@ fn run_capture_encode_loop(
                                     WireMessage::StreamInfo(build_stream_info(
                                         encoder.codec(),
                                         geometry,
-                                        params.fps,
+                                        settings.fps,
                                         next_avg,
                                         next_max,
                                         encoder.codec_string(),
@@ -1461,7 +1521,7 @@ fn run_capture_encode_loop(
                                 &mut abr,
                                 encoder.as_mut(),
                                 geometry,
-                                params.fps,
+                                settings.fps,
                                 &control_tx,
                                 true,
                                 diag,
@@ -1473,14 +1533,14 @@ fn run_capture_encode_loop(
                     }
                 }
                 FrameDecision::DropAndRequestIdr => {
-                    debug!("tunnel congestion detected; draining queue before recovery IDR");
+                    debug!("delivery congestion detected, draining queue before recovery IDR");
                     if queue_full || has_ack {
                         apply_congestion_backoff(
                             now,
                             &mut abr,
                             encoder.as_mut(),
                             geometry,
-                            params.fps,
+                            settings.fps,
                             &control_tx,
                             queue_full,
                             diag,
@@ -1489,10 +1549,6 @@ fn run_capture_encode_loop(
                 }
                 FrameDecision::DropWaitingForIdr => {
                     debug!("dropping P-frame while awaiting IDR");
-                    if !congestion.is_draining() && idr_pending && idr_limiter.allow_auto_idr(now) {
-                        encoder.request_keyframe();
-                        idr_pending = false;
-                    }
                 }
             }
         }
@@ -1976,7 +2032,9 @@ mod tests {
         };
         let frame = QueuedVideoFrame {
             generation: 2,
-            packet: pkt,
+            seq: pkt.seq,
+            encoded_at: Instant::now(),
+            bytes: pkt.encode(),
         };
         assert!(!frame.is_stale(1));
         assert!(!frame.is_stale(2));

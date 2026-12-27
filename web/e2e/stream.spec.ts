@@ -659,6 +659,52 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
       .toContainEqual({ type: "key", code: "KeyJ", pressed: true });
   });
 
+  test("negotiates profiles and frame rates and restores explicit choices", async ({ page }) => {
+    await prepareSyntheticViewer(page);
+    await login(page);
+    const settings = page.getByRole("button", { name: "Settings", exact: true });
+    const profile = page.getByRole("combobox", { name: "Connection Profile" });
+    const fps = page.getByRole("combobox", { name: "Target FPS" });
+    const pipeline = page.getByTestId("pipeline-status");
+    await settings.click();
+    await expect(profile).toHaveValue("tunnel");
+    await expect(fps).toHaveValue("30");
+    await expect(pipeline).toContainText("synthetic");
+    await page.getByRole("button", { name: "H.264", exact: true }).click();
+    await expect(pipeline).toContainText("H.264");
+    await profile.selectOption("wifi-lan");
+    await fps.selectOption("90");
+    await expect(pipeline).toContainText("Wi-Fi LAN · 90 Hz");
+    const medium = page.getByRole("button", { name: /^Medium/ });
+    await expect(medium).toContainText("22 / 38 Mbps");
+    const hevc = page.getByRole("button", { name: "HEVC 4:2:0", exact: true });
+    if (await hevc.isEnabled()) {
+      await hevc.click();
+      await expect(pipeline).toContainText("HEVC 4:2:0");
+      await expect(medium).toContainText("16 / 28 Mbps");
+      await page.getByRole("button", { name: "H.264", exact: true }).click();
+      await expect(medium).toContainText("22 / 38 Mbps");
+    }
+    await profile.selectOption("wired-lan");
+    await fps.selectOption("60");
+    await expect(pipeline).toContainText("Wired LAN · 60 Hz");
+    await expect(medium).toContainText("50 / 85 Mbps");
+    await profile.selectOption("direct");
+    await fps.selectOption("120");
+    await expect(pipeline).toContainText("Direct · 120 Hz");
+    await page.getByRole("button", { name: /^High/ }).click();
+    await expect(pipeline).toContainText("130 / 210 Mbps");
+    for (const stage of ["Encode", "Queue", "RTT", "Decode", "Render"]) {
+      await expect(pipeline.getByText(stage, { exact: true }).locator("..").locator("dd")).toHaveText(/\d/);
+    }
+    await page.reload();
+    await settings.click();
+    await expect(profile).toHaveValue("direct");
+    await expect(fps).toHaveValue("120");
+    await expect(pipeline).toContainText("Direct · 120 Hz");
+    await expect.poll(async () => (await readFrameLeakMetrics(page)).decodedFrames).toBeGreaterThan(3);
+  });
+
   test("applies resolution scaling, display switching, and cleans up modifiers on disconnect", async ({
     page,
   }) => {

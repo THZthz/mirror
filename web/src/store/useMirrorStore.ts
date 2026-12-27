@@ -1,26 +1,33 @@
 import { create } from "zustand";
 import {
+  CONNECTION_PROFILES,
+  DEFAULT_PIPELINE_STATS,
   DEFAULT_RENDERER_OPTIONS,
+  TARGET_FPS_OPTIONS,
   MODIFIER_MAP_SETTINGS,
   renderDiagnosticsEqual,
+  type ClientStatsSnapshot,
   type CodecPreferenceWire,
+  type ConnectionProfile,
   type DisplayInfo,
   type ModifierMapSetting,
   type RenderDiagnostics,
   type ResolutionScaleWire,
   type ScalingMode,
-  type VideoCodecWire,
+  type TargetFps,
 } from "../engine";
 
 export type ConnectionStatus = "disconnected" | "authenticating" | "connecting" | "connected";
 export type QualityPreset = "low" | "medium" | "high";
 export type KeyboardLockState = "inactive" | "locked" | "unsupported" | "failed";
 
+export const CONNECTION_PROFILE_STORAGE_KEY = "mirror.connectionProfile.v1";
+export const TARGET_FPS_STORAGE_KEY = "mirror.targetFps.v1";
 export const IMAGE_ENHANCEMENT_STORAGE_KEY = "mirror.imageEnhancement.v1";
 export const MODIFIER_MODE_STORAGE_KEY = "mirror.modifierMode.v1";
 export const CONFIRM_BEFORE_UNLOAD_STORAGE_KEY = "mirror.confirmBeforeUnload.v1";
 
-function readKeyboardPreference(key: string): string | null {
+function readPreference(key: string): string | null {
   try {
     return localStorage.getItem(key);
   } catch {
@@ -28,7 +35,7 @@ function readKeyboardPreference(key: string): string | null {
   }
 }
 
-function saveKeyboardPreference(key: string, value: ModifierMapSetting | boolean): void {
+function savePreference(key: string, value: string | number | boolean): void {
   try {
     localStorage.setItem(key, String(value));
   } catch {
@@ -36,13 +43,23 @@ function saveKeyboardPreference(key: string, value: ModifierMapSetting | boolean
   }
 }
 
+export function loadConnectionProfile(): ConnectionProfile | null {
+  const saved = readPreference(CONNECTION_PROFILE_STORAGE_KEY);
+  return CONNECTION_PROFILES.find((profile) => profile === saved) ?? null;
+}
+
+export function loadTargetFps(): TargetFps | null {
+  const saved = readPreference(TARGET_FPS_STORAGE_KEY);
+  return TARGET_FPS_OPTIONS.find((fps) => String(fps) === saved) ?? null;
+}
+
 export function loadModifierMode(): ModifierMapSetting {
-  const value = readKeyboardPreference(MODIFIER_MODE_STORAGE_KEY);
+  const value = readPreference(MODIFIER_MODE_STORAGE_KEY);
   return MODIFIER_MAP_SETTINGS.find((mode) => mode === value) ?? "auto";
 }
 
 export function loadConfirmBeforeUnload(): boolean {
-  return readKeyboardPreference(CONFIRM_BEFORE_UNLOAD_STORAGE_KEY) !== "false";
+  return readPreference(CONFIRM_BEFORE_UNLOAD_STORAGE_KEY) !== "false";
 }
 
 function keyboardLockStatus(keyboardLockState: KeyboardLockState) {
@@ -127,21 +144,7 @@ export interface TrafficSample {
   fps: number;
 }
 
-export interface StreamStats {
-  fps: number;
-  bitrateKbps: number;
-  targetBitrateKbps: number;
-  rxKbps: number;
-  txKbps: number;
-  totalRxBytes: number;
-  totalTxBytes: number;
-  rttMs: number;
-  droppedFrames: number;
-  width: number;
-  height: number;
-  codec: string;
-  videoCodec: VideoCodecWire;
-}
+export type StreamStats = ClientStatsSnapshot;
 
 export type RemoteClipboardItem =
   | { kind: "text"; text: string }
@@ -155,6 +158,8 @@ export interface ProbedCapabilities {
 interface MirrorState {
   status: ConnectionStatus;
   lastError: string | null;
+  connectionProfileOverride: ConnectionProfile | null;
+  targetFpsOverride: TargetFps | null;
   qualityPreset: QualityPreset;
   qualityPresetOverridden: boolean;
   resolutionScale: ResolutionScaleWire;
@@ -179,6 +184,8 @@ interface MirrorState {
   setStatus: (status: ConnectionStatus) => void;
   endSession: (lastError?: string | null) => void;
   setLastError: (error: string | null) => void;
+  setConnectionProfile: (profile: ConnectionProfile) => void;
+  setTargetFps: (fps: TargetFps) => void;
   setQualityPreset: (preset: QualityPreset) => void;
   setResolutionScale: (scale: ResolutionScaleWire) => void;
   setCodecPreference: (pref: CodecPreferenceWire) => void;
@@ -219,6 +226,7 @@ const initialSessionState = {
     hevc422: false,
   },
   stats: {
+    ...DEFAULT_PIPELINE_STATS,
     fps: 0,
     bitrateKbps: 9000,
     targetBitrateKbps: 9000,
@@ -239,6 +247,8 @@ const initialSessionState = {
 
 export const useMirrorStore = create<MirrorState>((set) => ({
   ...initialSessionState,
+  connectionProfileOverride: loadConnectionProfile(),
+  targetFpsOverride: loadTargetFps(),
   qualityPreset: "medium",
   qualityPresetOverridden: false,
   resolutionScale: 100,
@@ -250,17 +260,27 @@ export const useMirrorStore = create<MirrorState>((set) => ({
   setStatus: (status) => set(status === "connected" ? { status } : { status, keyboardMenuOpen: false }),
   endSession: (lastError = null) => set({ ...initialSessionState, lastError }),
   setLastError: (lastError) => set({ lastError }),
+  setConnectionProfile: (profile) => {
+    if (!CONNECTION_PROFILES.includes(profile)) return;
+    savePreference(CONNECTION_PROFILE_STORAGE_KEY, profile);
+    set({ connectionProfileOverride: profile });
+  },
+  setTargetFps: (fps) => {
+    if (!TARGET_FPS_OPTIONS.includes(fps)) return;
+    savePreference(TARGET_FPS_STORAGE_KEY, fps);
+    set({ targetFpsOverride: fps });
+  },
   setQualityPreset: (qualityPreset) => set({ qualityPreset, qualityPresetOverridden: true }),
   setResolutionScale: (resolutionScale) => set({ resolutionScale }),
   setCodecPreference: (codecPreference) => set({ codecPreference }),
   setModifierMode: (modifierMode) => {
     if (!MODIFIER_MAP_SETTINGS.includes(modifierMode)) return;
-    saveKeyboardPreference(MODIFIER_MODE_STORAGE_KEY, modifierMode);
+    savePreference(MODIFIER_MODE_STORAGE_KEY, modifierMode);
     set({ modifierMode });
   },
   setConfirmBeforeUnload: (confirmBeforeUnload) => {
     if (typeof confirmBeforeUnload !== "boolean") return;
-    saveKeyboardPreference(CONFIRM_BEFORE_UNLOAD_STORAGE_KEY, confirmBeforeUnload);
+    savePreference(CONFIRM_BEFORE_UNLOAD_STORAGE_KEY, confirmBeforeUnload);
     set({ confirmBeforeUnload });
   },
   setScalingMode: (mode) =>
@@ -345,19 +365,22 @@ export const useMirrorStore = create<MirrorState>((set) => ({
 }));
 
 export interface ReconnectSyncPreferences {
+  connectionProfile: ConnectionProfile | null;
+  targetFps: TargetFps | null;
   qualityPreset: QualityPreset | null;
   resolutionScale: ResolutionScaleWire;
 }
 
-/**
- * Computes preferences to re-sync after WebSocket connect/reconnect.
- * Only sends qualityPreset when the user explicitly overrode it in the UI so initial
- * connects do not clobber server `.env`/CLI bitrate settings.
- */
+/** Preserve the host's configuration until the viewer explicitly chooses an override. */
 export function getReconnectSyncPreferences(
-  state: Pick<MirrorState, "qualityPreset" | "qualityPresetOverridden" | "resolutionScale">,
+  state: Pick<
+    MirrorState,
+    "qualityPreset" | "qualityPresetOverridden" | "resolutionScale" | "connectionProfileOverride" | "targetFpsOverride"
+  >,
 ): ReconnectSyncPreferences {
   return {
+    connectionProfile: state.connectionProfileOverride,
+    targetFps: state.targetFpsOverride,
     qualityPreset: state.qualityPresetOverridden ? state.qualityPreset : null,
     resolutionScale: state.resolutionScale,
   };

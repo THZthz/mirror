@@ -1,9 +1,44 @@
-import type { RenderDiagnostics, VideoCodecWire } from "../engine";
+import type { ConnectionProfile, QualityPresetWire, RenderDiagnostics, VideoCodecWire } from "../engine";
 import type { StreamStats } from "../store/useMirrorStore";
+import videoPresets from "./videoPresets.json";
+
+export const PROFILE_LABELS: Record<ConnectionProfile, string> = {
+  tunnel: "Tunnel",
+  "wifi-lan": "Wi-Fi LAN",
+  "wired-lan": "Wired LAN",
+  direct: "Direct",
+};
+
+export function presetBitrates(profile: ConnectionProfile, codec: VideoCodecWire, preset: QualityPresetWire) {
+  return videoPresets[profile][codec === "hevc_420" ? "hevc_420" : "h264_hevc_422"][preset];
+}
+
+export function bitratePair(avg: number, peak: number): string {
+  return `${avg / 1000} / ${peak / 1000} Mbps`;
+}
+
+export function formatLatency(ms: number): string {
+  if (ms <= 0 || !Number.isFinite(ms)) return "—";
+  if (ms < 0.01) return "<0.01";
+  return ms.toFixed(ms < 10 ? 2 : 1);
+}
+
+export function stageLatencies(stats: StreamStats) {
+  return [
+    { label: "Encode", value: formatLatency(stats.encodeMs) },
+    { label: "Queue", value: formatLatency(stats.queueMs) },
+    { label: "RTT", value: formatLatency(stats.rttMs) },
+    { label: "Decode", value: formatLatency(stats.decodeMs) },
+    { label: "Render", value: formatLatency(stats.renderMs) },
+  ];
+}
 
 export type ColorRangeTone = "full" | "limited" | "unknown";
 
 export interface PipelineStatusModel {
+  connection: string;
+  capturePixelFormat: string;
+  activeBitrate: string;
   rendererLabel: string;
   rendererFormat: string | null;
   isWebGpu: boolean;
@@ -20,7 +55,7 @@ export function codecLabel(videoCodec: VideoCodecWire): string {
     case "hevc_422":
       return "HEVC 4:2:2";
     case "hevc_420":
-      return "HEVC";
+      return "HEVC 4:2:0";
     default:
       return "H.264";
   }
@@ -30,67 +65,26 @@ export function buildPipelineStatus(
   diagnostics: RenderDiagnostics | null,
   stats: StreamStats,
 ): PipelineStatusModel {
-  const codec = codecLabel(stats.videoCodec);
-
-  if (!diagnostics) {
-    const sourceDims =
-      stats.width > 0 && stats.height > 0 ? `${stats.width}×${stats.height}` : null;
-    return {
-      rendererLabel: "Initializing…",
-      rendererFormat: null,
-      isWebGpu: false,
-      codecLabel: codec,
-      sourceDims,
-      outputDims: null,
-      colorSpaceSummary: "Pending",
-      colorRangeLabel: null,
-      colorRangeTone: "unknown",
-    };
-  }
-
-  const isWebGpu = diagnostics.backend === "webgpu";
-  const rendererLabel = isWebGpu ? "WebGPU" : "Canvas2D";
-  const rendererFormat = diagnostics.canvasFormat || null;
-
-  const srcW = diagnostics.sourceSize.width || stats.width;
-  const srcH = diagnostics.sourceSize.height || stats.height;
-  const outW = diagnostics.outputPhysicalSize.width;
-  const outH = diagnostics.outputPhysicalSize.height;
-
+  const srcW = diagnostics?.sourceSize.width || stats.width;
+  const srcH = diagnostics?.sourceSize.height || stats.height;
+  const outW = diagnostics?.outputPhysicalSize.width ?? 0;
+  const outH = diagnostics?.outputPhysicalSize.height ?? 0;
   const sourceDims = srcW > 0 && srcH > 0 ? `${srcW}×${srcH}` : null;
-  const outputDims = sourceDims && outW > 0 && outH > 0 ? `${outW}×${outH}` : null;
-
-  const cs = diagnostics.frameColorSpace;
-  if (!cs) {
-    return {
-      rendererLabel,
-      rendererFormat,
-      isWebGpu,
-      codecLabel: codec,
-      sourceDims,
-      outputDims,
-      colorSpaceSummary: "Pending",
-      colorRangeLabel: null,
-      colorRangeTone: "unknown",
-    };
-  }
-
-  const primaries = cs.primaries ?? "unknown";
-  const transfer = cs.transfer ?? "unknown";
-  const colorRangeLabel =
-    cs.fullRange === true ? "Full" : cs.fullRange === false ? "Limited" : "Unknown";
-  const colorRangeTone: ColorRangeTone =
-    cs.fullRange === true ? "full" : cs.fullRange === false ? "limited" : "unknown";
+  const isWebGpu = diagnostics?.backend === "webgpu";
+  const cs = diagnostics?.frameColorSpace;
 
   return {
-    rendererLabel,
-    rendererFormat,
+    connection: `${PROFILE_LABELS[stats.connectionProfile]} · ${stats.targetFps} Hz`,
+    capturePixelFormat: stats.capturePixelFormat,
+    activeBitrate: bitratePair(stats.activeBitrateKbps, stats.activeMaxBitrateKbps),
+    rendererLabel: !diagnostics ? "Initializing…" : isWebGpu ? "WebGPU" : "Canvas2D",
+    rendererFormat: diagnostics?.canvasFormat || null,
     isWebGpu,
-    codecLabel: codec,
+    codecLabel: codecLabel(stats.videoCodec),
     sourceDims,
-    outputDims,
-    colorSpaceSummary: `${primaries} / ${transfer}`,
-    colorRangeLabel,
-    colorRangeTone,
+    outputDims: sourceDims && outW > 0 && outH > 0 ? `${outW}×${outH}` : null,
+    colorSpaceSummary: cs ? `${cs.primaries ?? "unknown"} / ${cs.transfer ?? "unknown"}` : "Pending",
+    colorRangeLabel: !cs ? null : cs.fullRange === true ? "Full" : cs.fullRange === false ? "Limited" : "Unknown",
+    colorRangeTone: cs?.fullRange === true ? "full" : cs?.fullRange === false ? "limited" : "unknown",
   };
 }

@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use crate::config::ConnectionProfile;
+
 const DECREASE_FACTOR_NUM: u64 = 75;
 const DECREASE_FACTOR_DEN: u64 = 100;
 const INCREASE_STEP_PERCENT: u64 = 15;
@@ -8,24 +10,47 @@ const MIN_FLOOR_KBPS: u32 = 1_000;
 const MIN_STEP_KBPS: u32 = 600;
 
 const DECREASE_COOLDOWN: Duration = Duration::from_millis(2_000);
-const RECOVERY_STABLE_WINDOW: Duration = Duration::from_secs(3);
-const RECOVERY_STEP_INTERVAL: Duration = Duration::from_secs(2);
-const DEFAULT_IDR_COOLDOWN: Duration = Duration::from_millis(600);
-
 const BASELINE_RTT_WINDOW: Duration = Duration::from_secs(30);
 const MAX_TRACKED_INFLIGHT: usize = 64;
-const QUEUEING_BLOAT_THRESHOLD: Duration = Duration::from_millis(180);
 const BLOAT_CONFIRM_SAMPLES: u8 = 2;
-const MIN_INFLIGHT_ALLOWANCE: u32 = 12;
-const MAX_INFLIGHT_ALLOWANCE: u32 = 28;
-const INFLIGHT_HEADROOM_FRAMES: u32 = 8;
 const PRE_ACK_MAX_INFLIGHT: u32 = 18;
 const DRAINED_INFLIGHT_THRESHOLD: u32 = 2;
 
-/// AIMD dynamic bitrate controller that steps down on tunnel congestion and smoothly
+struct DeliveryPolicy {
+    bloat: Duration,
+    min_inflight: u32,
+    max_inflight: u32,
+    headroom: u32,
+    idr_cooldown: Duration,
+    stable_window: Duration,
+    recovery_interval: Duration,
+}
+
+impl ConnectionProfile {
+    fn delivery_policy(self) -> DeliveryPolicy {
+        let (bloat, min_inflight, max_inflight, headroom, idr, stable, interval) = match self {
+            Self::Tunnel => (180, 12, 28, 8, 600, 3_000, 2_000),
+            Self::WifiLan => (80, 6, 20, 5, 250, 1_500, 1_000),
+            Self::WiredLan => (45, 4, 16, 3, 150, 1_000, 750),
+            Self::Direct => (30, 3, 14, 2, 120, 750, 500),
+        };
+        DeliveryPolicy {
+            bloat: Duration::from_millis(bloat),
+            min_inflight,
+            max_inflight,
+            headroom,
+            idr_cooldown: Duration::from_millis(idr),
+            stable_window: Duration::from_millis(stable),
+            recovery_interval: Duration::from_millis(interval),
+        }
+    }
+}
+
+/// AIMD dynamic bitrate controller that steps down on congestion and smoothly
 /// recovers toward the user's selected preset target once delivery stabilizes.
 #[derive(Debug, Clone)]
 pub struct AdaptiveBitrateController {
+    profile: ConnectionProfile,
     target_avg_kbps: u32,
     target_max_kbps: u32,
     current_avg_kbps: u32,
@@ -41,6 +66,7 @@ impl AdaptiveBitrateController {
         let target_avg = target_avg_kbps.max(1_500);
         let target_max = target_max_kbps.max(target_avg);
         Self {
+            profile: ConnectionProfile::default(),
             target_avg_kbps: target_avg,
             target_max_kbps: target_max,
             current_avg_kbps: target_avg,
@@ -50,6 +76,10 @@ impl AdaptiveBitrateController {
             last_decrease_at: None,
             last_increase_at: None,
         }
+    }
+
+    pub fn set_profile(&mut self, profile: ConnectionProfile) {
+        self.profile = profile;
     }
 
     fn compute_floor(target_avg: u32) -> u32 {
@@ -119,12 +149,14 @@ impl AdaptiveBitrateController {
             return None;
         }
         if let Some(last_cong) = self.last_congestion_at
-            && now.saturating_duration_since(last_cong) < RECOVERY_STABLE_WINDOW
+            && now.saturating_duration_since(last_cong)
+                < self.profile.delivery_policy().stable_window
         {
             return None;
         }
         if let Some(last_inc) = self.last_increase_at
-            && now.saturating_duration_since(last_inc) < RECOVERY_STEP_INTERVAL
+            && now.saturating_duration_since(last_inc)
+                < self.profile.delivery_policy().recovery_interval
         {
             return None;
         }
@@ -151,6 +183,7 @@ impl AdaptiveBitrateController {
 /// Excess delay alone does not establish that queued video is accumulating.
 #[derive(Debug, Default)]
 pub struct RttAckTracker {
+    profile: ConnectionProfile,
     sent_frames: VecDeque<(u32, Instant, usize)>,
     rtt_samples: VecDeque<(Instant, Duration)>,
     latest_rtt: Option<Duration>,
@@ -164,6 +197,14 @@ pub struct RttAckTracker {
 impl RttAckTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_profile(&mut self, profile: ConnectionProfile) {
+        if self.profile != profile {
+            self.profile = profile;
+            self.rtt_samples.clear();
+            self.clear_queueing_sample();
+        }
     }
 
     pub fn reset(&mut self, min_valid_seq: u32) {
@@ -210,7 +251,7 @@ impl RttAckTracker {
             self.latest_rtt = Some(rtt);
             self.rtt_samples.push_back((now, rtt));
             self.prune_samples(now);
-            if self.queueing_delay() > QUEUEING_BLOAT_THRESHOLD {
+            if self.queueing_delay() > self.profile.delivery_policy().bloat {
                 self.consecutive_bloat_acks = self.consecutive_bloat_acks.saturating_add(1);
             } else {
                 self.consecutive_bloat_acks = 0;
@@ -251,9 +292,10 @@ impl RttAckTracker {
             .map(|d| d.as_secs_f64() * 1000.0)
             .unwrap_or(20.0);
         let bdp_frames = ((base_ms * f64::from(fps.max(1))) / 1000.0).ceil() as u32;
+        let policy = self.profile.delivery_policy();
         bdp_frames
-            .saturating_add(INFLIGHT_HEADROOM_FRAMES)
-            .clamp(MIN_INFLIGHT_ALLOWANCE, MAX_INFLIGHT_ALLOWANCE)
+            .saturating_add(policy.headroom)
+            .clamp(policy.min_inflight, policy.max_inflight)
     }
 
     /// Resets in-flight tracking when resuming from a drain while preserving `baseline_rtt`
@@ -301,13 +343,17 @@ impl RttAckTracker {
             && !self.exceeds_baseline_bytes(peak_kbps)
     }
 
+    fn pre_ack_limit(&self) -> u32 {
+        PRE_ACK_MAX_INFLIGHT.min(self.profile.delivery_policy().max_inflight)
+    }
+
     /// Returns `(inflight, max_inflight, baseline_rtt_ms, queueing_delay_ms)` for diagnostics.
     pub fn diagnostic(&self, next_seq: u32, fps: u32) -> (u32, u32, u64, u64) {
         let inflight = self.inflight_frames(next_seq);
         let max_inflight = if self.has_ack {
             self.max_inflight_frames(fps)
         } else {
-            PRE_ACK_MAX_INFLIGHT
+            self.pre_ack_limit()
         };
         let baseline_ms = self
             .baseline_rtt()
@@ -342,7 +388,7 @@ impl RttAckTracker {
     /// arrive after a burst has already drained; cutting rate then cannot empty the pipe.
     pub fn is_congested(&self, next_seq: u32, fps: u32, now: Instant, peak_kbps: u32) -> bool {
         if !self.has_ack {
-            return self.inflight_frames(next_seq) >= PRE_ACK_MAX_INFLIGHT;
+            return self.inflight_frames(next_seq) >= self.pre_ack_limit();
         }
         let inflight = self.inflight_frames(next_seq);
         let exceeds_window = inflight > self.max_inflight_frames(fps);
@@ -358,7 +404,7 @@ impl RttAckTracker {
         let baseline = self.baseline_rtt().unwrap_or_default();
         let fresh_for = baseline.clamp(Duration::from_millis(250), Duration::from_secs(1));
         if now.saturating_duration_since(last_ack) > fresh_for
-            || self.oldest_pending_age(now) <= baseline + QUEUEING_BLOAT_THRESHOLD / 2
+            || self.oldest_pending_age(now) <= baseline + self.profile.delivery_policy().bloat / 2
         {
             return false;
         }
@@ -379,7 +425,7 @@ pub struct IdrRecoveryLimiter {
 
 impl Default for IdrRecoveryLimiter {
     fn default() -> Self {
-        Self::new(DEFAULT_IDR_COOLDOWN)
+        Self::new(ConnectionProfile::default().delivery_policy().idr_cooldown)
     }
 }
 
@@ -391,11 +437,20 @@ impl IdrRecoveryLimiter {
         }
     }
 
+    pub fn set_profile(&mut self, profile: ConnectionProfile) {
+        self.cooldown = profile.delivery_policy().idr_cooldown;
+    }
+
+    pub fn remaining(&self, now: Instant) -> Duration {
+        self.last_idr_at.map_or(Duration::ZERO, |prev| {
+            self.cooldown
+                .saturating_sub(now.saturating_duration_since(prev))
+        })
+    }
+
     /// Returns `true` if enough time has elapsed since the previous IDR request.
     pub fn allow_auto_idr(&mut self, now: Instant) -> bool {
-        if let Some(prev) = self.last_idr_at
-            && now.saturating_duration_since(prev) < self.cooldown
-        {
+        if !self.remaining(now).is_zero() {
             return false;
         }
         self.last_idr_at = Some(now);
@@ -554,6 +609,49 @@ mod tests {
         assert_eq!(t.diagnostic(5, 60), (1, 20, 188, 244));
         assert!(t.is_congested(5, 60, now, 20_000));
         assert!(!t.is_drained(5, 20_000));
+    }
+
+    #[test]
+    fn delivery_limits_and_recovery_follow_live_profile_changes() {
+        let mut tracker = RttAckTracker::new();
+        let mut abr = AdaptiveBitrateController::new(9_000, 17_000);
+        let mut limiter = IdrRecoveryLimiter::default();
+        let start = Instant::now();
+        for (profile, min, max, bloat, cooldown, stable, interval) in [
+            (ConnectionProfile::Tunnel, 12, 28, 180, 600, 3000, 2000),
+            (ConnectionProfile::WifiLan, 6, 20, 80, 250, 1500, 1000),
+            (ConnectionProfile::WiredLan, 4, 16, 45, 150, 1000, 750),
+            (ConnectionProfile::Direct, 3, 14, 30, 120, 750, 500),
+        ] {
+            tracker.set_profile(profile);
+            tracker.reset(1);
+            tracker.record_sent(1, start, 10);
+            tracker.record_ack(1, start + Duration::from_millis(1));
+            assert_eq!(tracker.max_inflight_frames(60), min);
+            assert_eq!(
+                profile.delivery_policy().bloat,
+                Duration::from_millis(bloat)
+            );
+            tracker.reset(2);
+            tracker.record_sent(2, start, 10);
+            tracker.record_ack(2, start + Duration::from_millis(100));
+            assert!(tracker.max_inflight_frames(60) < tracker.max_inflight_frames(120));
+            assert_eq!(tracker.max_inflight_frames(240), max);
+
+            limiter.set_profile(profile);
+            limiter.record_forced_idr(start);
+            assert_eq!(limiter.remaining(start), Duration::from_millis(cooldown));
+            abr.set_profile(profile);
+            abr.reset_to_target();
+            assert!(abr.on_congestion(start).is_some());
+            let first = start + Duration::from_millis(stable);
+            let second = first + Duration::from_millis(interval);
+            for at in [first, second] {
+                assert!(abr.on_healthy_tick(at - Duration::from_millis(1)).is_none());
+                assert!(abr.on_healthy_tick(at).is_some());
+            }
+            assert_eq!(abr.current_bitrates(), (9_000, 17_000));
+        }
     }
 
     #[test]

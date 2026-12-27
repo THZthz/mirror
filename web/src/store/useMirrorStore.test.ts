@@ -2,6 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MODIFIER_MAP_SETTINGS, type RenderDiagnostics } from "../engine";
 import {
   CONFIRM_BEFORE_UNLOAD_STORAGE_KEY,
+  CONNECTION_PROFILE_STORAGE_KEY,
+  TARGET_FPS_STORAGE_KEY,
+  getReconnectSyncPreferences,
+  loadConnectionProfile,
+  loadTargetFps,
   IMAGE_ENHANCEMENT_STORAGE_KEY,
   MAX_TRAFFIC_SAMPLES,
   MODIFIER_MODE_STORAGE_KEY,
@@ -36,6 +41,42 @@ function createMemoryStorage(): Storage {
     },
   };
 }
+
+describe("stream overrides", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    useMirrorStore.setState(useMirrorStore.getInitialState());
+  });
+
+  it("keeps server telemetry separate from saved viewer choices", () => {
+    const storage = createMemoryStorage();
+    vi.stubGlobal("localStorage", storage);
+    const store = useMirrorStore.getState();
+    store.updateStats({ connectionProfile: "wired-lan", targetFps: 30 });
+    expect(getReconnectSyncPreferences(useMirrorStore.getState())).toMatchObject({
+      connectionProfile: null, targetFps: null,
+    });
+    expect(storage.length).toBe(0);
+    store.setConnectionProfile("direct");
+    store.setTargetFps(120);
+    store.endSession();
+    expect(loadConnectionProfile()).toBe("direct");
+    expect(loadTargetFps()).toBe(120);
+    expect(getReconnectSyncPreferences(useMirrorStore.getState())).toMatchObject({
+      connectionProfile: "direct", targetFps: 120,
+    });
+    expect(useMirrorStore.getState().stats).toMatchObject({ connectionProfile: "tunnel", targetFps: 60 });
+  });
+
+  it("ignores unknown and out-of-range saved options", () => {
+    const storage = createMemoryStorage();
+    vi.stubGlobal("localStorage", storage);
+    storage.setItem(CONNECTION_PROFILE_STORAGE_KEY, "unknown");
+    storage.setItem(TARGET_FPS_STORAGE_KEY, "360");
+    expect(loadConnectionProfile()).toBeNull();
+    expect(loadTargetFps()).toBeNull();
+  });
+});
 
 describe("useMirrorStore keyboard preferences", () => {
   afterEach(() => {

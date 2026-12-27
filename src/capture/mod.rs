@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::config::ResolutionScale;
+use crate::config::{ConnectionProfile, ResolutionScale};
 
 pub mod power;
 
@@ -45,6 +45,7 @@ pub struct DisplayInfo {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureReconfigure {
+    pub fps: u32,
     pub display_id: Option<u32>,
     pub scale: ResolutionScale,
     pub high_chroma_10bit: bool,
@@ -75,6 +76,12 @@ pub trait CaptureSource: Send {
     fn geometry(&self) -> DisplayGeometry;
     fn list_displays(&self) -> Vec<DisplayInfo>;
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, CaptureError>;
+    fn set_profile(&mut self, _profile: ConnectionProfile) {}
+    /// Make a retained frame available on the next read if there is no fresh frame.
+    fn request_refresh(&mut self) {}
+    fn pixel_format(&self) -> String {
+        "unknown".into()
+    }
     fn reconfigure(&mut self, _req: CaptureReconfigure) -> Result<DisplayGeometry, CaptureError> {
         Ok(self.geometry())
     }
@@ -124,6 +131,15 @@ impl CaptureSource for ObservedCapture {
     fn list_displays(&self) -> Vec<DisplayInfo> {
         self.inner.list_displays()
     }
+    fn set_profile(&mut self, profile: ConnectionProfile) {
+        self.inner.set_profile(profile);
+    }
+    fn request_refresh(&mut self) {
+        self.inner.request_refresh();
+    }
+    fn pixel_format(&self) -> String {
+        self.inner.pixel_format()
+    }
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, CaptureError> {
         let frame = self.inner.next_frame(timeout)?;
         if frame.as_ref().is_some_and(|frame| !frame.still_refresh) {
@@ -148,6 +164,7 @@ pub struct SyntheticFrameSource {
     base_height: u32,
     geometry: DisplayGeometry,
     seq: u64,
+    next_timestamp_us: u64,
     fps: u32,
     pace: bool,
     last_frame_at: Option<std::time::Instant>,
@@ -167,6 +184,7 @@ impl SyntheticFrameSource {
                 scale_factor: 1,
             },
             seq: 0,
+            next_timestamp_us: 0,
             fps: fps.max(1),
             pace: false,
             last_frame_at: None,
@@ -181,6 +199,10 @@ impl SyntheticFrameSource {
 }
 
 impl CaptureSource for SyntheticFrameSource {
+    fn pixel_format(&self) -> String {
+        "synthetic".into()
+    }
+
     fn geometry(&self) -> DisplayGeometry {
         self.geometry
     }
@@ -216,6 +238,7 @@ impl CaptureSource for SyntheticFrameSource {
         {
             self.geometry.display_id = id;
         }
+        self.fps = req.fps.max(1);
         self.geometry.pixel_width = req.scale.scale_even(self.base_width);
         self.geometry.pixel_height = req.scale.scale_even(self.base_height);
         Ok(self.geometry)
@@ -268,7 +291,8 @@ impl CaptureSource for SyntheticFrameSource {
 
         let seq = self.seq;
         self.seq += 1;
-        let timestamp_us = seq * (1_000_000 / u64::from(self.fps));
+        let timestamp_us = self.next_timestamp_us;
+        self.next_timestamp_us += 1_000_000 / u64::from(self.fps);
 
         Ok(Some(CapturedFrame {
             seq,
