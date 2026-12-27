@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MirrorAudioPlayer } from "./audio";
 import { MirrorClient, RECONNECT_BACKOFF_MS, shouldAutoReconnect, type MirrorClientOptions } from "./client";
 import { MirrorVideoDecoder, selectHevcProbeCodecs } from "./decoder";
 import { selectActiveFilter, WebGpuVideoRenderer } from "./renderer";
@@ -1134,7 +1133,6 @@ describe("MirrorClient HEVC RExt probing, refinement debounce, and backpressure 
     const probeVideoSpy = vi
       .spyOn(MirrorVideoDecoder, "probeVideoCapabilities")
       .mockResolvedValue({ h264: true, hevc420: true, hevc422: true });
-    vi.spyOn(MirrorAudioPlayer, "probeOpusSupport").mockResolvedValue(true);
 
     const onStreamInfo = vi.fn();
     const canvas = {
@@ -1279,7 +1277,6 @@ describe("MirrorClient HEVC RExt probing, refinement debounce, and backpressure 
       hevc420: true,
       hevc422: true,
     });
-    vi.spyOn(MirrorAudioPlayer, "probeOpusSupport").mockResolvedValue(true);
 
     const canvas = {
       addEventListener: vi.fn(),
@@ -1458,7 +1455,6 @@ describe("WebGPU renderer filter selection, init gating, and lossless canvas reb
     const probeVideoSpy = vi
       .spyOn(MirrorVideoDecoder, "probeVideoCapabilities")
       .mockResolvedValue({ h264: true, hevc420: true, hevc422: true });
-    vi.spyOn(MirrorAudioPlayer, "probeOpusSupport").mockResolvedValue(true);
 
     const canvas = {
       addEventListener: vi.fn(),
@@ -1587,7 +1583,6 @@ describe("WebGPU renderer filter selection, init gating, and lossless canvas reb
       hevc420: true,
       hevc422: true,
     });
-    vi.spyOn(MirrorAudioPlayer, "probeOpusSupport").mockResolvedValue(true);
 
     const canvas = {
       addEventListener: vi.fn(),
@@ -1697,7 +1692,6 @@ describe("WebGPU renderer filter selection, init gating, and lossless canvas reb
       hevc420: false,
       hevc422: false,
     });
-    vi.spyOn(MirrorAudioPlayer, "probeOpusSupport").mockResolvedValue(false);
 
     const canvas = {
       addEventListener: vi.fn(),

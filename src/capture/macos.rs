@@ -1,5 +1,3 @@
-use std::collections::VecDeque;
-use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -9,16 +7,12 @@ use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
-use objc2_core_audio_types::{AudioBuffer, AudioBufferList};
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_graphics::{
     CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsMain, CGGetActiveDisplayList,
     CGMainDisplayID, kCGColorSpaceSRGB, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2,
 };
-use objc2_core_media::{
-    CMBlockBuffer, CMSampleBuffer, CMTime,
-    kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
-};
+use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
     kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey,
@@ -37,8 +31,8 @@ use tracing::{debug, info, warn};
 
 use super::power::DisplayWakeGuard;
 use super::{
-    CaptureError, CaptureReconfigure, CaptureSource, CapturedAudioPcm, CapturedFrame,
-    DisplayGeometry, DisplayInfo, FrameBuffer,
+    CaptureError, CaptureReconfigure, CaptureSource, CapturedFrame, DisplayGeometry, DisplayInfo,
+    FrameBuffer,
 };
 use crate::config::{ColorRange, ResolutionScale};
 
@@ -50,9 +44,6 @@ const STILL_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
 fn allow_still_refresh_idr(last_idr_at: Option<Instant>, now: Instant, cooldown: Duration) -> bool {
     last_idr_at.is_none_or(|prev| now.saturating_duration_since(prev) >= cooldown)
 }
-const AUDIO_SAMPLE_RATE: u32 = 48_000;
-const AUDIO_CHANNELS: u8 = 2;
-const MAX_PENDING_AUDIO_CHUNKS: usize = 32;
 
 /// Thread-safe wrapper around a retained read-only CoreVideo pixel buffer.
 #[derive(Clone)]
@@ -74,10 +65,8 @@ impl std::fmt::Debug for SendPixelBuffer {
 
 struct SharedCaptureState {
     latest: Option<PendingFrame>,
-    audio_chunks: VecDeque<CapturedAudioPcm>,
     stopped_error: Option<String>,
     closed: bool,
-    started_at: Instant,
     last_screen_status: Option<SCFrameStatus>,
 }
 
@@ -169,23 +158,6 @@ define_class!(
                     captured_at: Instant::now(),
                 });
                 cv.notify_one();
-            } else if output_type == SCStreamOutputType::Audio
-                && let Some(samples) = extract_interleaved_stereo_f32(sample_buffer)
-                && !samples.is_empty()
-            {
-                let ivars = self.ivars();
-                let (lock, _cv) = &*ivars.state;
-                let mut guard = lock.lock().expect("capture state lock poisoned");
-                let timestamp_us = guard.started_at.elapsed().as_micros() as u64;
-                if guard.audio_chunks.len() >= MAX_PENDING_AUDIO_CHUNKS {
-                    guard.audio_chunks.pop_front();
-                }
-                guard.audio_chunks.push_back(CapturedAudioPcm {
-                    timestamp_us,
-                    sample_rate: AUDIO_SAMPLE_RATE,
-                    channels: AUDIO_CHANNELS,
-                    samples,
-                });
             }
         }
     }
@@ -234,100 +206,6 @@ impl CaptureDelegate {
         });
         unsafe { msg_send![super(this), init] }
     }
-}
-
-/// Extracts interleaved 2-channel f32 PCM from a ScreenCaptureKit audio `CMSampleBuffer`.
-fn extract_interleaved_stereo_f32(sample_buffer: &CMSampleBuffer) -> Option<Vec<f32>> {
-    let mut needed_size: usize = 0;
-    let probe_rc = unsafe {
-        sample_buffer.audio_buffer_list_with_retained_block_buffer(
-            &mut needed_size,
-            std::ptr::null_mut(),
-            0,
-            None,
-            None,
-            kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
-            std::ptr::null_mut(),
-        )
-    };
-    if probe_rc != 0 || needed_size < std::mem::size_of::<AudioBufferList>() {
-        return None;
-    }
-
-    // Allocate 16-byte aligned backing storage for the variable-length AudioBufferList.
-    let u128_count = needed_size.div_ceil(std::mem::size_of::<u128>());
-    let mut storage = vec![0u128; u128_count];
-    let abl_ptr = storage.as_mut_ptr().cast::<AudioBufferList>();
-    let mut raw_block_buf: *mut CMBlockBuffer = std::ptr::null_mut();
-
-    let rc = unsafe {
-        sample_buffer.audio_buffer_list_with_retained_block_buffer(
-            std::ptr::null_mut(),
-            abl_ptr,
-            u128_count * std::mem::size_of::<u128>(),
-            None,
-            None,
-            kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
-            &mut raw_block_buf,
-        )
-    };
-
-    // Retain ownership of the returned CMBlockBuffer so it is released when this function exits.
-    let _retained_block =
-        NonNull::new(raw_block_buf).map(|ptr| unsafe { CFRetained::from_raw(ptr) });
-
-    if rc != 0 {
-        return None;
-    }
-
-    let num_buffers = unsafe { (*abl_ptr).mNumberBuffers } as usize;
-    if num_buffers == 0 {
-        return None;
-    }
-
-    let first_buf_ptr = unsafe { std::ptr::addr_of!((*abl_ptr).mBuffers).cast::<AudioBuffer>() };
-    let buffers = unsafe { std::slice::from_raw_parts(first_buf_ptr, num_buffers) };
-
-    if num_buffers == 1 {
-        let b0 = &buffers[0];
-        if b0.mData.is_null() || b0.mDataByteSize == 0 {
-            return None;
-        }
-        let sample_count = (b0.mDataByteSize as usize) / std::mem::size_of::<f32>();
-        let raw = unsafe { std::slice::from_raw_parts(b0.mData.cast::<f32>(), sample_count) };
-        if b0.mNumberChannels >= 2 {
-            return Some(raw.to_vec());
-        }
-        // Duplicate mono channel into stereo.
-        let mut stereo = Vec::with_capacity(raw.len() * 2);
-        for &s in raw {
-            stereo.push(s);
-            stereo.push(s);
-        }
-        return Some(stereo);
-    }
-
-    // Non-interleaved (planar) audio buffers: interleave channel 0 and channel 1.
-    let left_buf = &buffers[0];
-    let right_buf = &buffers[1];
-    if left_buf.mData.is_null() || right_buf.mData.is_null() {
-        return None;
-    }
-    let left_len = (left_buf.mDataByteSize as usize) / std::mem::size_of::<f32>();
-    let right_len = (right_buf.mDataByteSize as usize) / std::mem::size_of::<f32>();
-    let frames = left_len.min(right_len);
-    if frames == 0 {
-        return None;
-    }
-    let left = unsafe { std::slice::from_raw_parts(left_buf.mData.cast::<f32>(), frames) };
-    let right = unsafe { std::slice::from_raw_parts(right_buf.mData.cast::<f32>(), frames) };
-
-    let mut interleaved = Vec::with_capacity(frames * 2);
-    for i in 0..frames {
-        interleaved.push(left[i]);
-        interleaved.push(right[i]);
-    }
-    Some(interleaved)
 }
 
 /// Queries logical and scaled pixel geometry for the given `CGDirectDisplayID`.
@@ -424,7 +302,6 @@ struct ActiveStream {
     stream: Retained<SCStream>,
     _delegate: Retained<CaptureDelegate>,
     _video_queue: DispatchRetained<DispatchQueue>,
-    _audio_queue: Option<DispatchRetained<DispatchQueue>>,
     state: Arc<(Mutex<SharedCaptureState>, Condvar)>,
 }
 
@@ -490,7 +367,7 @@ fn fourcc_to_string(code: u32) -> String {
     }
 }
 
-/// Native macOS ScreenCaptureKit capture source supporting multi-display, scaling, and system audio.
+/// ScreenCaptureKit capture source with display selection and resolution scaling.
 pub struct ScreenCaptureKitSource {
     fps: u32,
     hidpi: bool,
@@ -498,7 +375,6 @@ pub struct ScreenCaptureKitSource {
     scale: ResolutionScale,
     high_chroma_10bit: bool,
     active_pixel_format: u32,
-    capture_audio: bool,
     geometry: DisplayGeometry,
     active: ActiveStream,
     _wake_guard: DisplayWakeGuard,
@@ -523,7 +399,6 @@ impl ScreenCaptureKitSource {
             height = self.geometry.pixel_height,
             high_chroma_10bit = self.high_chroma_10bit,
             color_range = ?self.color_range,
-            capture_audio = self.capture_audio,
             "capture reconfigure failed; attempting to restore previous ScreenCaptureKit stream"
         );
         match start_sc_stream(
@@ -533,8 +408,6 @@ impl ScreenCaptureKitSource {
             self.hidpi,
             self.high_chroma_10bit,
             self.color_range,
-            self.capture_audio,
-            self.started_at,
         ) {
             Ok((restored, pixel_format)) => {
                 self.active = restored;
@@ -562,16 +435,8 @@ impl ScreenCaptureKitSource {
         let scale = ResolutionScale::Native100;
         let geometry = query_display_geometry(display_id, hidpi, scale);
 
-        let (active, active_pixel_format) = start_sc_stream(
-            display_id,
-            geometry,
-            fps,
-            hidpi,
-            false,
-            color_range,
-            false,
-            started_at,
-        )?;
+        let (active, active_pixel_format) =
+            start_sc_stream(display_id, geometry, fps, hidpi, false, color_range)?;
 
         Ok(Self {
             fps,
@@ -580,7 +445,6 @@ impl ScreenCaptureKitSource {
             scale,
             high_chroma_10bit: is_high_chroma_10bit_format(active_pixel_format),
             active_pixel_format,
-            capture_audio: false,
             geometry,
             active,
             _wake_guard: wake_guard,
@@ -594,7 +458,6 @@ impl ScreenCaptureKitSource {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn start_sc_stream(
     target_display_id: u32,
     geometry: DisplayGeometry,
@@ -602,8 +465,6 @@ fn start_sc_stream(
     hidpi: bool,
     high_chroma_10bit: bool,
     color_range: ColorRange,
-    capture_audio: bool,
-    started_at: Instant,
 ) -> Result<(ActiveStream, u32), CaptureError> {
     let (tx, rx) = mpsc::sync_channel::<Result<Retained<SCDisplay>, String>>(1);
     let completion = RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
@@ -676,12 +537,6 @@ fn start_sc_stream(
                 config.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
             }
             config.setShowsCursor(true);
-            config.setCapturesAudio(capture_audio);
-            if capture_audio {
-                config.setSampleRate(AUDIO_SAMPLE_RATE as isize);
-                config.setChannelCount(AUDIO_CHANNELS as isize);
-                config.setExcludesCurrentProcessAudio(true);
-            }
             config.setQueueDepth(3);
             config.setCaptureResolution(if hidpi {
                 SCCaptureResolutionType::Best
@@ -693,10 +548,8 @@ fn start_sc_stream(
         let state = Arc::new((
             Mutex::new(SharedCaptureState {
                 latest: None,
-                audio_chunks: VecDeque::new(),
                 stopped_error: None,
                 closed: false,
-                started_at,
                 last_screen_status: None,
             }),
             Condvar::new(),
@@ -737,36 +590,6 @@ fn start_sc_stream(
             return Err(err);
         }
 
-        let audio_queue = if capture_audio {
-            let q = DispatchQueue::new("dev.mirror.screencapture.audio", DispatchQueueAttr::SERIAL);
-            let add_audio_res = unsafe {
-                stream
-                    .addStreamOutput_type_sampleHandlerQueue_error(
-                        stream_output,
-                        SCStreamOutputType::Audio,
-                        Some(&q),
-                    )
-                    .map_err(|err| {
-                        CaptureError::StreamFailed(err.localizedDescription().to_string())
-                    })
-            };
-            if let Err(err) = add_audio_res {
-                if idx + 1 < candidates.len() {
-                    warn!(
-                        pixel_format = %fourcc_to_string(pixel_format),
-                        error = %err,
-                        "ScreenCaptureKit rejected audio output for pixel format; trying fallback"
-                    );
-                    last_error = Some(err);
-                    continue;
-                }
-                return Err(err);
-            }
-            Some(q)
-        } else {
-            None
-        };
-
         let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), (isize, String)>>(1);
         let start_block = RcBlock::new(move |err: *mut NSError| {
             if err.is_null() {
@@ -800,7 +623,6 @@ fn start_sc_stream(
                     pixel_format = %fourcc_to_string(pixel_format),
                     color_range = ?color_range,
                     high_chroma_10bit = active_high_chroma,
-                    capture_audio,
                     fps,
                     "ScreenCaptureKit capture started"
                 );
@@ -809,7 +631,6 @@ fn start_sc_stream(
                         stream,
                         _delegate: delegate,
                         _video_queue: video_queue,
-                        _audio_queue: audio_queue,
                         state,
                     },
                     pixel_format,
@@ -846,19 +667,12 @@ impl CaptureSource for ScreenCaptureKitSource {
         list_active_displays(self.hidpi)
     }
 
-    fn drain_audio(&mut self) -> Vec<CapturedAudioPcm> {
-        let (lock, _cv) = &*self.active.state;
-        let mut guard = lock.lock().expect("capture state lock poisoned");
-        guard.audio_chunks.drain(..).collect()
-    }
-
     fn reconfigure(&mut self, req: CaptureReconfigure) -> Result<DisplayGeometry, CaptureError> {
         let next_display = req.display_id.unwrap_or(self.geometry.display_id);
         let next_geometry = query_display_geometry(next_display, self.hidpi, req.scale);
         if next_geometry == self.geometry
             && req.scale == self.scale
             && req.high_chroma_10bit == self.high_chroma_10bit
-            && req.capture_audio == self.capture_audio
         {
             return Ok(self.geometry);
         }
@@ -870,7 +684,6 @@ impl CaptureSource for ScreenCaptureKitSource {
             scale = ?req.scale,
             high_chroma_10bit = req.high_chroma_10bit,
             color_range = ?self.color_range,
-            capture_audio = req.capture_audio,
             "reconfiguring ScreenCaptureKit stream"
         );
 
@@ -882,8 +695,6 @@ impl CaptureSource for ScreenCaptureKitSource {
             self.hidpi,
             req.high_chroma_10bit,
             self.color_range,
-            req.capture_audio,
-            self.started_at,
         ) {
             Ok(started) => started,
             Err(err) => {
@@ -897,7 +708,6 @@ impl CaptureSource for ScreenCaptureKitSource {
         self.geometry = next_geometry;
         self.scale = req.scale;
         self.high_chroma_10bit = is_high_chroma_10bit_format(active_pixel_format);
-        self.capture_audio = req.capture_audio;
         self.last_sent_buffer = None;
         self.still_refresh_pending = false;
         Ok(self.geometry)

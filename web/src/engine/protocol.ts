@@ -1,7 +1,6 @@
 export const PROTOCOL_VERSION = 1;
 export const COMMON_HEADER_LEN = 4;
 export const VIDEO_FRAME_HEADER_LEN = 16;
-export const AUDIO_FRAME_HEADER_LEN = 16;
 export const DECODE_ACK_LEN = 16;
 export const HEARTBEAT_LEN = 12;
 export const SELECT_DISPLAY_LEN = 8;
@@ -13,7 +12,6 @@ export const FLAG_CODEC_CONFIG = 0x02;
 
 export const CAP_FLAG_HEVC_420 = 0x01;
 export const CAP_FLAG_HEVC_422 = 0x02;
-export const CAP_FLAG_OPUS_AUDIO = 0x04;
 
 const INPUT_SUBTYPE_MOUSE_MOVE = 0x01;
 const INPUT_SUBTYPE_MOUSE_BUTTON = 0x02;
@@ -36,8 +34,6 @@ export const MessageType = {
   SetResolutionScale: 0x07,
   DisplayList: 0x08,
   SelectDisplay: 0x09,
-  SetAudioEnabled: 0x0a,
-  AudioFrame: 0x0b,
   ClipboardText: 0x0c,
   ClipboardImageReady: 0x0d,
   InputEvent: 0x10,
@@ -55,14 +51,6 @@ export interface VideoFramePacket {
   timestampUs: bigint;
   keyframe: boolean;
   codecConfig: boolean;
-  payload: Uint8Array;
-}
-
-export interface AudioFramePacket {
-  seq: number;
-  timestampUs: bigint;
-  channels: number;
-  sampleRateKhz: number;
   payload: Uint8Array;
 }
 
@@ -96,13 +84,11 @@ export interface DisplayListPacket {
 export interface ClientCapabilitiesPacket {
   hevc420: boolean;
   hevc422: boolean;
-  opusAudio: boolean;
   preferredCodec: CodecPreferenceWire;
 }
 
 export type ServerMessage =
   | { type: "video_frame"; packet: VideoFramePacket }
-  | { type: "audio_frame"; packet: AudioFramePacket }
   | { type: "stream_info"; info: StreamInfoPacket }
   | { type: "display_list"; list: DisplayListPacket }
   | { type: "clipboard_text"; text: string }
@@ -145,34 +131,6 @@ export function decodeVideoFramePacket(buffer: ArrayBuffer): VideoFramePacket {
   };
 }
 
-export function decodeAudioFramePacket(buffer: ArrayBuffer): AudioFramePacket {
-  if (buffer.byteLength < AUDIO_FRAME_HEADER_LEN) {
-    throw new Error(`Truncated audio packet: ${buffer.byteLength} bytes`);
-  }
-  const view = new DataView(buffer);
-  const version = view.getUint8(0);
-  if (version !== PROTOCOL_VERSION) {
-    throw new Error(`Unsupported protocol version: ${version}`);
-  }
-  const msgType = view.getUint8(1);
-  if (msgType !== MessageType.AudioFrame) {
-    throw new Error(`Unexpected message type: 0x${msgType.toString(16)}`);
-  }
-  const channels = view.getUint8(2);
-  const sampleRateKhz = view.getUint8(3);
-  const seq = view.getUint32(4, false);
-  const timestampUs = view.getBigUint64(8, false);
-  const payload = new Uint8Array(buffer, AUDIO_FRAME_HEADER_LEN);
-
-  return {
-    seq,
-    timestampUs,
-    channels,
-    sampleRateKhz,
-    payload,
-  };
-}
-
 export function decodeServerMessage(buffer: ArrayBuffer): ServerMessage {
   if (buffer.byteLength < COMMON_HEADER_LEN) {
     throw new Error(`Truncated packet: ${buffer.byteLength} bytes`);
@@ -187,9 +145,6 @@ export function decodeServerMessage(buffer: ArrayBuffer): ServerMessage {
   switch (msgType) {
     case MessageType.VideoFrame:
       return { type: "video_frame", packet: decodeVideoFramePacket(buffer) };
-
-    case MessageType.AudioFrame:
-      return { type: "audio_frame", packet: decodeAudioFramePacket(buffer) };
 
     case MessageType.StreamInfo: {
       if (buffer.byteLength < STREAM_INFO_HEADER_LEN) {
@@ -303,7 +258,6 @@ export function encodeClientCapabilities(caps: ClientCapabilitiesPacket): ArrayB
   let flags = 0;
   if (caps.hevc420) flags |= CAP_FLAG_HEVC_420;
   if (caps.hevc422) flags |= CAP_FLAG_HEVC_422;
-  if (caps.opusAudio) flags |= CAP_FLAG_OPUS_AUDIO;
   const prefWire =
     caps.preferredCodec === "h264"
       ? 1
@@ -337,16 +291,6 @@ export function encodeSelectDisplay(displayId: number): ArrayBuffer {
   view.setUint8(2, 0);
   view.setUint8(3, 0);
   view.setUint32(4, displayId >>> 0, false);
-  return buf;
-}
-
-export function encodeSetAudioEnabled(enabled: boolean): ArrayBuffer {
-  const buf = new ArrayBuffer(COMMON_HEADER_LEN);
-  const view = new DataView(buf);
-  view.setUint8(0, PROTOCOL_VERSION);
-  view.setUint8(1, MessageType.SetAudioEnabled);
-  view.setUint8(2, enabled ? 1 : 0);
-  view.setUint8(3, 0);
   return buf;
 }
 

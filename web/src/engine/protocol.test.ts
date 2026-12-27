@@ -1,10 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  AUDIO_FRAME_HEADER_LEN,
   CAP_FLAG_HEVC_420,
   CAP_FLAG_HEVC_422,
-  CAP_FLAG_OPUS_AUDIO,
-  decodeAudioFramePacket,
   decodeServerMessage,
   decodeVideoFramePacket,
   encodeClientCapabilities,
@@ -16,7 +13,6 @@ import {
   encodeInputEvent,
   encodeKeyFrameRequest,
   encodeSelectDisplay,
-  encodeSetAudioEnabled,
   encodeSetQualityPreset,
   encodeSetResolutionScale,
   FLAG_KEYFRAME,
@@ -50,7 +46,7 @@ describe("mirror engine protocol", () => {
     expect(Array.from(decoded.payload)).toEqual([0x00, 0x00, 0x00, 0x01, 0x65]);
   });
 
-  it("decodes StreamInfo, DisplayList, AudioFrame, ClipboardText, and Heartbeat messages", () => {
+  it("decodes stream info, display lists, clipboard updates, and heartbeats", () => {
     const codec = new TextEncoder().encode("hvc1.4.10.L120.90");
     const buf = new ArrayBuffer(STREAM_INFO_HEADER_LEN + codec.byteLength);
     const view = new DataView(buf);
@@ -79,24 +75,6 @@ describe("mirror engine protocol", () => {
         codecString: "hvc1.4.10.L120.90",
       },
     });
-
-    // AudioFrame
-    const opusPayload = new Uint8Array([0xfc, 0x01, 0x02, 0x03]);
-    const audioBuf = new ArrayBuffer(AUDIO_FRAME_HEADER_LEN + opusPayload.length);
-    const audioView = new DataView(audioBuf);
-    audioView.setUint8(0, PROTOCOL_VERSION);
-    audioView.setUint8(1, MessageType.AudioFrame);
-    audioView.setUint8(2, 2);
-    audioView.setUint8(3, 48);
-    audioView.setUint32(4, 9, false);
-    audioView.setBigUint64(8, 20_000n, false);
-    new Uint8Array(audioBuf, AUDIO_FRAME_HEADER_LEN).set(opusPayload);
-    const decodedAudio = decodeAudioFramePacket(audioBuf);
-    expect(decodedAudio.channels).toBe(2);
-    expect(decodedAudio.sampleRateKhz).toBe(48);
-    expect(decodedAudio.seq).toBe(9);
-    expect(decodedAudio.timestampUs).toBe(20_000n);
-    expect(Array.from(decodedAudio.payload)).toEqual([0xfc, 0x01, 0x02, 0x03]);
 
     // DisplayList
     const displaysJson = new TextEncoder().encode(
@@ -146,7 +124,7 @@ describe("mirror engine protocol", () => {
     expect(pong).toEqual({ type: "heartbeat_pong", timestampMs: 999_123n });
   });
 
-  it("encodes control, capability, scaling, display, audio, and input packets", () => {
+  it("encodes control, capability, scaling, display, and input packets", () => {
     const ack = new DataView(encodeDecodeAck(77, 888_888n));
     expect(ack.getUint8(0)).toBe(PROTOCOL_VERSION);
     expect(ack.getUint8(1)).toBe(MessageType.DecodeAck);
@@ -163,14 +141,13 @@ describe("mirror engine protocol", () => {
       encodeClientCapabilities({
         hevc420: true,
         hevc422: true,
-        opusAudio: true,
         preferredCodec: "hevc_422",
       }),
     );
     expect(Array.from(caps)).toEqual([
       PROTOCOL_VERSION,
       MessageType.ClientCapabilities,
-      CAP_FLAG_HEVC_420 | CAP_FLAG_HEVC_422 | CAP_FLAG_OPUS_AUDIO,
+      CAP_FLAG_HEVC_420 | CAP_FLAG_HEVC_422,
       3,
     ]);
 
@@ -180,9 +157,6 @@ describe("mirror engine protocol", () => {
     const selDisp = new DataView(encodeSelectDisplay(42));
     expect(selDisp.getUint8(1)).toBe(MessageType.SelectDisplay);
     expect(selDisp.getUint32(4, false)).toBe(42);
-
-    const audioOn = new Uint8Array(encodeSetAudioEnabled(true));
-    expect(Array.from(audioOn)).toEqual([PROTOCOL_VERSION, MessageType.SetAudioEnabled, 1, 0]);
 
     const move = new DataView(encodeInputEvent({ type: "mouse_move", x: 0.25, y: 0.75 }));
     expect(move.getUint8(1)).toBe(MessageType.InputEvent);

@@ -1,4 +1,3 @@
-export * from "./audio";
 export * from "./client";
 export * from "./decoder";
 export * from "./input";

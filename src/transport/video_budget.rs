@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 const WINDOW: Duration = Duration::from_secs(1);
-// Leave nominal headroom for audio, control traffic, and transport framing on a 24 Mbps link.
+// Leave nominal headroom for control traffic and transport framing on a 24 Mbps link.
 const MAX_BYTES: usize = 23_000_000 / 8;
 
 pub(super) struct VideoBudget {

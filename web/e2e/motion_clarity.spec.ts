@@ -26,8 +26,8 @@ test("synthetic 4K stream at 75% retains coded pixels and fits viewport", async 
       override send(data: string | ArrayBufferLike | Blob | ArrayBufferView) {
         if (data instanceof ArrayBuffer) {
           const bytes = new Uint8Array(data);
-          // Explicitly prohibit remote input, clipboard and audio controls in this fixture.
-          if (bytes[1] === 0x10 || bytes[1] === 0x0c || bytes[1] === 0x0a) return;
+          // Keep remote input and clipboard updates out of this fixture.
+          if (bytes[1] === 0x10 || bytes[1] === 0x0c) return;
           if (bytes[1] === 2) metrics.acks++;
           if (bytes[1] === 3) metrics.keyRequests++;
         }

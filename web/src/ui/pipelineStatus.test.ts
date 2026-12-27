@@ -9,7 +9,6 @@ const BASE_STATS: StreamStats = {
   targetBitrateKbps: 9000,
   rxKbps: 9000,
   txKbps: 120,
-  audioBitrateKbps: 0,
   totalRxBytes: 0,
   totalTxBytes: 0,
   rttMs: 12,

@@ -328,7 +328,7 @@ describe("useMirrorStore session lifecycle", () => {
     store.setResolutionScale(75);
     store.setQualityPreset("high");
     store.setSettingsOpen(true);
-    store.setAudioEnabled(true);
+    store.setCapabilities({ hevc420: true, hevc422: true });
     store.setRemoteClipboard({ kind: "text", text: "private text" });
     store.recordStatsSnapshot({ width: 1920, height: 1080, fps: 60, totalRxBytes: 2048 });
 
@@ -337,7 +337,7 @@ describe("useMirrorStore session lifecycle", () => {
       status: "disconnected",
       lastError: "Another connection took over",
       settingsOpen: false,
-      audioEnabled: false,
+      capabilities: { hevc420: false, hevc422: false },
       remoteClipboard: null,
       stats: useMirrorStore.getInitialState().stats,
       trafficHistory: [],
@@ -355,7 +355,6 @@ describe("useMirrorStore session lifecycle", () => {
           rxKbps: 1000 + i * 10,
           txKbps: 15 + i,
           bitrateKbps: 950 + i * 10,
-          audioBitrateKbps: 64,
           targetBitrateKbps: 9000,
           totalRxBytes: (i + 1) * 100_000,
           totalTxBytes: (i + 1) * 1_000,

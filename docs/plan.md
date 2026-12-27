@@ -9,14 +9,13 @@ It is purpose-built for **coding and office workflows** in restricted remote env
 - **macOS-native, zero bloat**: Call Apple's native frameworks (`ScreenCaptureKit`, `VideoToolbox`, `CoreGraphics`) directly via Rust FFI—no FFmpeg, no Qt, no external runtime dependencies.
 - **Text-first clarity**: Optimize for sharp native-resolution rendering (native 2x HiDPI 4:2:0 @ 60 fps baseline tuned for ~24 Mbps tunnels, negotiated HEVC / 4:2:2 10-bit upgrade, plus static-frame quality convergence) and reliable keyboard/mouse control over game-streaming extras.
 - **Tunnel-friendly by default**: Serve the static web UI, auth, control messages, and video stream over a **single HTTPS/WSS port**, engineered to avoid TCP/tunnel bufferbloat.
-- **Clean boundaries**: Isolate capture, encoding, input, and transport behind small Rust traits so WebRTC (`str0m`) or audio (Opus) can be added later without rewriting the core pipeline.
+- **Capture and input** use small Rust traits so tests can stream synthetic video and record input without controlling a real desktop.
 
 ## 3. Explicit Non-Goals (v1)
 - Windows or Linux host support
 - GameStream / Sunshine / Moonlight protocol compatibility
 - Virtual gamepad, steering wheel, or WebHID passthrough
 - Safari / Firefox / mobile browser workarounds
-- System audio streaming (deferred to Phase 2)
 - Virtual display / clamshell headless hacks (assumes an active, unlocked single main display—an Aqua `LaunchAgent` cannot capture or unlock the macOS lock screen / FileVault loginwindow; prefer macOS display sleep over physically powering off an external monitor so EDID stays connected and `IOPMAssertion` can wake it)
 - Multi-user session sharing or custom DNS/rendezvous infrastructure (single active session; new authenticated clients preempt stale sessions)
 
@@ -55,7 +54,7 @@ It is purpose-built for **coding and office workflows** in restricted remote env
 
 ### Key Rust Crates
 - **Async & HTTP/WS**: `tokio`, `axum` (with `ws`), `axum-server` (`tls-rustls`), `rcgen`, `rust-embed`
-- **macOS Native FFI (unified `objc2` ecosystem)**: `objc2`, `objc2-foundation`, `objc2-screen-capture-kit`, `objc2-core-foundation`, `objc2-core-graphics`, `objc2-core-media`, `objc2-core-video`, `objc2-video-toolbox`, `objc2-io-kit` (for `IOPMAssertion`), `objc2-app-kit` (`NSPasteboard`), `objc2-audio-toolbox` & `objc2-core-audio-types` (native Opus audio)—avoids mixing incompatible legacy Servo `core-*` crates and reduces manual `CFRetain`/`CFRelease` boilerplate
+- **macOS frameworks** use `objc2`, `objc2-foundation`, `objc2-screen-capture-kit`, `objc2-core-foundation`, `objc2-core-graphics`, `objc2-core-media`, `objc2-core-video`, `objc2-video-toolbox`, `objc2-io-kit` (for `IOPMAssertion`), and `objc2-app-kit` (for `NSPasteboard`).
 - **CLI, Auth & Config**: `clap`, `dotenvy`, `serde`, `argon2` (or HMAC token for session cookie), `tracing`
 
 ### Repository Layout
@@ -73,22 +72,21 @@ mirror/
 │   ├── lib.rs
 │   ├── main.rs
 │   ├── config.rs
-│   ├── audio/        # AudioEncoder trait + native AudioToolbox Opus encoder
 │   ├── capture/      # CaptureSource trait + ScreenCaptureKit / IOPMAssertion / SyntheticFrameSource
 │   ├── clipboard/    # ClipboardProvider trait + macOS NSPasteboard / InMemoryClipboard
 │   ├── encode/       # VideoToolbox VTCompressionSession wrapper (H.264 / HEVC / HEVC 4:2:2 10-bit)
 │   ├── input/        # InputInjector trait + CGEvent (normalized coords, IME) / RecordingInputSink
-│   ├── protocol.rs   # Binary WSS wire format (video + audio + decode-ACK + input + control)
+│   ├── protocol.rs   # Binary WSS framing for video, decode ACKs, input, clipboard, and controls
 │   ├── transport/    # Transport trait + WSS pipeline (drop-until-IDR, AIMD ABR, heartbeat)
 │   └── server/       # Axum router, persisted TLS cert gen, auth, Origin check, single-session manager
 ├── tests/
-│   ├── e2e_stream.rs # Synthetic WSS pipeline & Phase 2 negotiation integration tests
+│   ├── e2e_stream.rs # Synthetic streaming, codec negotiation, input, and clipboard tests
 │   └── host_smoke.rs # Local macOS TCC hardware capture/encode & IOPMAssertion smoke tests
 └── web/              # Vite + React 19 + TS + Tailwind v4 + Zustand + Radix UI
     ├── e2e/          # Playwright Chrome WebCodecs + input round-trip browser E2E tests
     └── src/
-        ├── engine/   # Hot path: WSS client, codec probing, WebCodecs video/audio decoder, canvas, input/IME
-        ├── store/    # Zustand state (connection status, presets, codec/display/audio, throttled stats)
+        ├── engine/   # WSS client, codec probing, WebCodecs video decoding, canvas, input/IME
+        ├── store/    # Zustand state (connection status, presets, codec, display, throttled stats)
         └── ui/       # Login, fullscreen floating toolbar, settings dialogs (Radix UI)
 ```
 
@@ -130,7 +128,6 @@ Hardware/TCC-dependent modules are abstracted behind `CaptureSource` and `InputI
 - [x] Client-probed (`VideoDecoder.isConfigSupported()`) HEVC and HEVC 4:2:2 10-bit negotiation (native VideoToolbox, zero external deps) with automatic fallback to native 2x HiDPI H.264 / 4:2:0
 - [x] Windows/Linux ↔ macOS modifier remapping (`Ctrl`/`Win`/`Alt` ↔ `Cmd`/`Option`), 1-click fullscreen `Keyboard Lock`, and IME (`compositionend`) Unicode input
 - [x] Bidirectional clipboard sync and optional multi-display picker
-- [x] Optional system audio streaming (ScreenCaptureKit audio → native AudioToolbox Opus → WebCodecs `AudioDecoder`)
 
 ### Phase 3 — Optional Enhancements
 - [ ] Pluggable `str0m` WebRTC transport for lower-latency LAN/UDP sessions (with automatic WSS fallback)

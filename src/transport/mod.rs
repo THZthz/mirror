@@ -11,7 +11,6 @@ use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
-use crate::audio::{AudioEncoder, create_platform_opus_encoder};
 use crate::capture::{CaptureReconfigure, CaptureSource, DisplayGeometry};
 use crate::clipboard::{
     ClipboardContent, ClipboardImageStore, ClipboardProvider, PreparedImage, read_snapshot,
@@ -22,8 +21,7 @@ use crate::encode::{
 };
 use crate::input::SessionInput;
 use crate::protocol::{
-    AudioFramePacket, ClientCapabilitiesPacket, DisplayListPacket, StreamInfoPacket,
-    VideoFramePacket, WireMessage,
+    ClientCapabilitiesPacket, DisplayListPacket, StreamInfoPacket, VideoFramePacket, WireMessage,
 };
 
 pub mod abr;
@@ -39,9 +37,6 @@ const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(400);
 
 /// Bounded video frame queue between the encoder thread and the WSS writer task.
 const VIDEO_QUEUE_CAPACITY: usize = 4;
-
-/// Bounded audio packet queue between the pipeline thread and the WSS writer task.
-const AUDIO_QUEUE_CAPACITY: usize = 16;
 
 /// Bounded control message queue between the reader/pipeline tasks and the WSS writer task.
 const CONTROL_QUEUE_CAPACITY: usize = 64;
@@ -255,7 +250,6 @@ enum PipelineCommand {
     UpdateCapabilities(ClientCapabilitiesPacket),
     SetResolutionScale(ResolutionScale),
     SelectDisplay(u32),
-    SetAudioEnabled(bool),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -559,8 +553,8 @@ async fn close_startup(mut socket: WebSocket, input: &SessionInput, error: Optio
 /// Runs a complete live streaming session over an upgraded Axum WebSocket.
 ///
 /// Owns capture, encoding, adaptive bitrate control, drop-until-IDR backpressure, decode-ACK
-/// tracking, heartbeats, clipboard sync, optional Opus audio streaming, input injection, and
-/// input release on exit or preemption.
+/// tracking, heartbeats, clipboard sync, input injection, and input release on exit
+/// or preemption.
 pub(crate) async fn run_wss_session(
     socket: WebSocket,
     capture: Box<dyn CaptureSource>,
@@ -609,7 +603,6 @@ pub(crate) async fn run_wss_session(
     let initial_displays = build_display_list(capture.as_ref(), geometry.display_id);
 
     let (video_tx, video_rx) = mpsc::channel::<QueuedVideoFrame>(VIDEO_QUEUE_CAPACITY);
-    let (audio_tx, audio_rx) = mpsc::channel::<AudioFramePacket>(AUDIO_QUEUE_CAPACITY);
     let (control_tx, control_rx) = mpsc::channel::<WireMessage>(CONTROL_QUEUE_CAPACITY);
     let (ws_pong_tx, ws_pong_rx) = mpsc::channel::<Bytes>(8);
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<PipelineCommand>();
@@ -646,7 +639,6 @@ pub(crate) async fn run_wss_session(
                 geometry,
                 params,
                 video_tx,
-                audio_tx,
                 pipeline_control_tx,
                 cmd_rx,
                 pipeline_failed_tx,
@@ -679,7 +671,6 @@ pub(crate) async fn run_wss_session(
                 &mut sink,
                 control_rx,
                 clipboard_control,
-                audio_rx,
                 video_rx,
                 ws_pong_rx,
                 writer_generation,
@@ -865,7 +856,6 @@ async fn run_ws_writer(
     ws_sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     mut control_rx: mpsc::Receiver<WireMessage>,
     mut clipboard: ClipboardControl,
-    mut audio_rx: mpsc::Receiver<AudioFramePacket>,
     mut video_rx: mpsc::Receiver<QueuedVideoFrame>,
     mut ws_pong_rx: mpsc::Receiver<Bytes>,
     current_generation: Arc<AtomicU64>,
@@ -895,12 +885,6 @@ async fn run_ws_writer(
             Ok(()) = clipboard.changed() => {
                 if let Err(err) = clipboard.send_pending(ws_sink).await {
                     break ("send_error", Some(err.to_string()));
-                }
-            }
-
-            Some(audio_pkt) = audio_rx.recv() => {
-                if let Err(err) = send_ws_frame(ws_sink, Message::Binary(audio_pkt.encode()), "audio", &mut slow_send_log).await {
-                    break ("send_error", Some(err));
                 }
             }
 
@@ -1013,7 +997,7 @@ async fn handle_client_binary(
             let _ = cmd_tx.send(PipelineCommand::SetQualityPreset(preset));
         }
         WireMessage::ClientCapabilities(caps) => {
-            info!(?caps, "received client media capabilities");
+            info!(?caps, "received client video capabilities");
             let _ = cmd_tx.send(PipelineCommand::UpdateCapabilities(caps));
         }
         WireMessage::SetResolutionScale(scale) => {
@@ -1025,10 +1009,6 @@ async fn handle_client_binary(
                 info!(display_id, "switching active display");
                 let _ = cmd_tx.send(PipelineCommand::SelectDisplay(display_id));
             });
-        }
-        WireMessage::SetAudioEnabled(enabled) => {
-            info!(enabled, "toggling system audio stream");
-            let _ = cmd_tx.send(PipelineCommand::SetAudioEnabled(enabled));
         }
         WireMessage::ClipboardText(text) => {
             debug!(bytes = text.len(), "applying clipboard text from client");
@@ -1043,7 +1023,6 @@ async fn handle_client_binary(
         }
         WireMessage::HeartbeatPong { .. } => {}
         WireMessage::VideoFrame(_)
-        | WireMessage::AudioFrame(_)
         | WireMessage::StreamInfo(_)
         | WireMessage::DisplayList(_)
         | WireMessage::ClipboardImageReady { .. } => {}
@@ -1091,7 +1070,6 @@ fn run_capture_encode_loop(
     mut geometry: DisplayGeometry,
     params: SessionParams,
     video_tx: mpsc::Sender<QueuedVideoFrame>,
-    audio_tx: mpsc::Sender<AudioFramePacket>,
     control_tx: mpsc::Sender<WireMessage>,
     cmd_rx: std::sync::mpsc::Receiver<PipelineCommand>,
     pipeline_failed_tx: oneshot::Sender<String>,
@@ -1104,16 +1082,12 @@ fn run_capture_encode_loop(
     let mut idr_pending = false;
 
     let mut next_seq: u32 = 1;
-    let mut next_audio_seq: u32 = 1;
     let mut active_generation: u64 = stream_generation.load(Ordering::Acquire);
     let mut announced_codec = encoder.codec_string();
     let mut desired_codec = encoder.codec();
     let mut resolution_scale = ResolutionScale::Native100;
     let mut active_preset: Option<QualityPreset> = None;
     let mut selected_display_id = geometry.display_id;
-    let mut audio_enabled = false;
-    let mut audio_encoder: Option<Box<dyn AudioEncoder>> = None;
-    let mut client_supports_opus = true;
     let mut last_captured: Option<crate::capture::CapturedFrame> = None;
 
     let poll_timeout = Duration::from_millis(50);
@@ -1121,12 +1095,8 @@ fn run_capture_encode_loop(
     while !input.is_cancelled() {
         let prev_scale = resolution_scale;
         let prev_display_id = geometry.display_id;
-        let prev_audio_enabled = audio_enabled;
-        let mut prev_audio_encoder: Option<Box<dyn AudioEncoder>> = None;
-        let mut audio_encoder_changed = false;
         let prev_codec = encoder.codec();
-        let mut needs_capture_reconfigure = false;
-        let mut needs_video_encoder_reconfigure = false;
+        let mut needs_reconfigure = false;
         let mut display_changed = false;
 
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -1163,7 +1133,6 @@ fn run_capture_encode_loop(
                     }
                 }
                 PipelineCommand::UpdateCapabilities(caps) => {
-                    client_supports_opus = caps.opus_audio;
                     let negotiated = caps.negotiate_video_codec();
                     if negotiated != desired_codec || negotiated != encoder.codec() {
                         desired_codec = negotiated;
@@ -1171,95 +1140,35 @@ fn run_capture_encode_loop(
                             let (avg_kbps, max_kbps) = preset.bitrates_for_codec(desired_codec);
                             abr.set_target(avg_kbps, max_kbps);
                         }
-                        needs_capture_reconfigure = true;
-                        needs_video_encoder_reconfigure = true;
-                    }
-                    if audio_enabled && !client_supports_opus {
-                        info!("client does not support Opus; disabling audio without resetting video encoder");
-                        audio_enabled = false;
-                        let old = audio_encoder.take();
-                        if !audio_encoder_changed {
-                            prev_audio_encoder = old;
-                            audio_encoder_changed = true;
-                        }
-                        needs_capture_reconfigure = true;
+                        needs_reconfigure = true;
                     }
                 }
                 PipelineCommand::SetResolutionScale(scale) => {
                     if scale != resolution_scale {
                         resolution_scale = scale;
-                        needs_capture_reconfigure = true;
-                        needs_video_encoder_reconfigure = true;
+                        needs_reconfigure = true;
                     }
                 }
                 PipelineCommand::SelectDisplay(display_id) => {
                     if display_id != selected_display_id {
                         selected_display_id = display_id;
                         display_changed = true;
-                        needs_capture_reconfigure = true;
-                        needs_video_encoder_reconfigure = true;
-                    }
-                }
-                PipelineCommand::SetAudioEnabled(enabled) => {
-                    let next_enabled = enabled && client_supports_opus;
-                    if next_enabled != audio_enabled {
-                        audio_enabled = next_enabled;
-                        if audio_enabled {
-                            match create_platform_opus_encoder() {
-                                Ok(enc) => {
-                                    let old = audio_encoder.replace(enc);
-                                    if !audio_encoder_changed {
-                                        prev_audio_encoder = old;
-                                        audio_encoder_changed = true;
-                                    }
-                                }
-                                Err(err) => {
-                                    warn!(error = %err, "failed to initialize Opus encoder");
-                                    audio_enabled = false;
-                                    let old = audio_encoder.take();
-                                    if !audio_encoder_changed {
-                                        prev_audio_encoder = old;
-                                        audio_encoder_changed = true;
-                                    }
-                                }
-                            }
-                        } else {
-                            let old = audio_encoder.take();
-                            if !audio_encoder_changed {
-                                prev_audio_encoder = old;
-                                audio_encoder_changed = true;
-                            }
-                        }
-                        needs_capture_reconfigure = true;
-                        info!(
-                            audio_enabled,
-                            "audio toggle requested capture-only reconfigure; preserving video encoder and ABR"
-                        );
-                    } else {
-                        debug!(
-                            requested = enabled,
-                            client_supports_opus,
-                            audio_enabled,
-                            "skipping audio reconfigure because effective state is unchanged"
-                        );
+                        needs_reconfigure = true;
                     }
                 }
             }
         }
 
-        if needs_capture_reconfigure {
-            let prev_geometry = geometry;
+        if needs_reconfigure {
             let prev_reconf = CaptureReconfigure {
                 display_id: Some(prev_display_id),
                 scale: prev_scale,
                 high_chroma_10bit: prev_codec == VideoCodec::Hevc422,
-                capture_audio: prev_audio_enabled,
             };
             let reconf = CaptureReconfigure {
                 display_id: Some(selected_display_id),
                 scale: resolution_scale,
                 high_chroma_10bit: desired_codec == VideoCodec::Hevc422,
-                capture_audio: audio_enabled,
             };
             match capture.reconfigure(reconf) {
                 Ok(next_geom) => {
@@ -1273,27 +1182,13 @@ fn run_capture_encode_loop(
                         display_id = selected_display_id,
                         scale = ?resolution_scale,
                         desired_codec = ?desired_codec,
-                        audio_enabled,
                         "capture reconfigure failed; skipping encoder rebuild and keeping current StreamInfo"
                     );
                     desired_codec = prev_codec;
-                    selected_display_id = prev_geometry.display_id;
+                    selected_display_id = prev_display_id;
                     resolution_scale = prev_scale;
-                    audio_enabled = prev_audio_enabled;
-                    if audio_encoder_changed {
-                        audio_encoder = prev_audio_encoder.take();
-                    }
                     continue;
                 }
-            }
-
-            if !needs_video_encoder_reconfigure {
-                info!(
-                    audio_enabled,
-                    display_id = geometry.display_id,
-                    "reconfigured capture audio state without rebuilding video encoder or resetting ABR"
-                );
-                continue;
             }
 
             // Read preset target bitrates for the new encoder so a previous codec's congestion
@@ -1326,7 +1221,6 @@ fn run_capture_encode_loop(
                             display_id: Some(selected_display_id),
                             scale: resolution_scale,
                             high_chroma_10bit: false,
-                            capture_audio: audio_enabled,
                         }) {
                             Ok(fallback_geom) => {
                                 geometry = fallback_geom;
@@ -1358,7 +1252,6 @@ fn run_capture_encode_loop(
                         bitrate_kbps = cur_avg,
                         max_bitrate_kbps = cur_max,
                         display_id = geometry.display_id,
-                        audio_enabled,
                         "reconfigured capture/encode pipeline"
                     );
                     active_generation = active_generation.saturating_add(1);
@@ -1397,10 +1290,6 @@ fn run_capture_encode_loop(
                             selected_display_id = geometry.display_id;
                             resolution_scale = prev_scale;
                             desired_codec = prev_codec;
-                            audio_enabled = prev_audio_enabled;
-                            if audio_encoder_changed {
-                                audio_encoder = prev_audio_encoder.take();
-                            }
                             input.set_display(geometry.display_id);
                         }
                         Err(rollback_err) => {
@@ -1415,33 +1304,6 @@ fn run_capture_encode_loop(
                             let _ = pipeline_failed_tx.send(reason);
                             break;
                         }
-                    }
-                }
-            }
-        }
-
-        // Drain and encode any captured system audio chunks before waiting on video.
-        if audio_enabled
-            && let Some(ref mut aenc) = audio_encoder
-        {
-            for pcm in capture.drain_audio() {
-                match aenc.encode_interleaved_f32(&pcm.samples, pcm.timestamp_us) {
-                    Ok(frames) => {
-                        for frame in frames {
-                            let seq = next_audio_seq;
-                            next_audio_seq = next_audio_seq.wrapping_add(1).max(1);
-                            let pkt = AudioFramePacket {
-                                seq,
-                                timestamp_us: frame.timestamp_us,
-                                channels: frame.channels,
-                                sample_rate_khz: frame.sample_rate_khz,
-                                payload: frame.data,
-                            };
-                            let _ = audio_tx.try_send(pkt);
-                        }
-                    }
-                    Err(err) => {
-                        debug!(error = %err, "Opus audio encode error");
                     }
                 }
             }

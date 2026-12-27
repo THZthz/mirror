@@ -1,4 +1,3 @@
-import { MirrorAudioPlayer } from "./audio";
 import { MirrorVideoDecoder, type ProbedVideoCapabilities } from "./decoder";
 import { InputCaptureController } from "./input";
 import type { EffectiveModifierMode } from "./keymap";
@@ -13,7 +12,6 @@ import {
   encodeInputEvent,
   encodeKeyFrameRequest,
   encodeSelectDisplay,
-  encodeSetAudioEnabled,
   encodeSetQualityPreset,
   encodeSetResolutionScale,
   type CodecPreferenceWire,
@@ -39,7 +37,6 @@ export interface ClientStatsSnapshot {
   targetBitrateKbps: number;
   rxKbps: number;
   txKbps: number;
-  audioBitrateKbps: number;
   totalRxBytes: number;
   totalTxBytes: number;
   rttMs: number;
@@ -50,9 +47,7 @@ export interface ClientStatsSnapshot {
   videoCodec: VideoCodecWire;
 }
 
-export interface ClientCapabilitiesSnapshot extends ProbedVideoCapabilities {
-  opusAudio: boolean;
-}
+export type ClientCapabilitiesSnapshot = ProbedVideoCapabilities;
 
 export interface MirrorClientOptions {
   canvas: HTMLCanvasElement;
@@ -110,7 +105,7 @@ export function shouldAutoReconnect(code: number, reason: string, userClosed: bo
 }
 
 /**
- * Framework-free streaming session client driving Binary WSS, WebCodecs video/audio decode,
+ * Framework-free streaming session client driving binary WSS, WebCodecs video decoding,
  * WebGPU/Canvas2D rendering with physical-pixel alignment, capability negotiation,
  * clipboard sync, and raw input/IME capture.
  */
@@ -125,7 +120,6 @@ export class MirrorClient {
   private lastEmittedDiagnostics: RenderDiagnostics | null = null;
 
   private readonly decoder: MirrorVideoDecoder;
-  private readonly audioPlayer: MirrorAudioPlayer;
   private readonly inputCapture: InputCaptureController;
   private ws: WebSocket | null = null;
   // Async clipboard and codec work belongs to a single WebSocket connection.
@@ -152,7 +146,6 @@ export class MirrorClient {
   private bytesInWindow = 0;
   private rxBytesInWindow = 0;
   private txBytesInWindow = 0;
-  private audioBytesInWindow = 0;
   private totalRxBytes = 0;
   private totalTxBytes = 0;
   private droppedFrames = 0;
@@ -168,10 +161,8 @@ export class MirrorClient {
     h264: true,
     hevc420: false,
     hevc422: false,
-    opusAudio: false,
   };
   private hasAnnouncedCapabilities = false;
-  private opusSupportPromise: Promise<boolean> | null = null;
   private readonly videoProbeCache = new Map<string, Promise<ProbedVideoCapabilities>>();
   private lastProbedResolutionKey: string | null = null;
   private probeGeneration = 0;
@@ -199,7 +190,6 @@ export class MirrorClient {
       ...DEFAULT_RENDERER_OPTIONS,
       ...options.initialRendererOptions,
     };
-    this.audioPlayer = new MirrorAudioPlayer();
 
     if (WebGpuVideoRenderer.isSupported()) {
       this.renderer = new WebGpuVideoRenderer(this.canvas, {
@@ -340,7 +330,6 @@ export class MirrorClient {
       this.bytesInWindow = 0;
       this.rxBytesInWindow = 0;
       this.txBytesInWindow = 0;
-      this.audioBytesInWindow = 0;
       this.lastStatsAt = performance.now();
       this.inputCapture.attach();
       this.startTimers();
@@ -374,7 +363,6 @@ export class MirrorClient {
       this.inputCapture.detach();
       this.decoder.close();
       this.pendingStreamInfo = null;
-      this.audioPlayer.disable();
       if (!this.closed) {
         const displayReason = event.reason
           ? `${event.reason} (code ${event.code})`
@@ -488,21 +476,6 @@ export class MirrorClient {
     } else if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.requestKeyframe();
     }
-  }
-
-  async setAudioEnabled(enabled: boolean): Promise<boolean> {
-    if (enabled) {
-      const ok = await this.audioPlayer.enable();
-      if (!ok) {
-        this.sendBinary(encodeSetAudioEnabled(false));
-        return false;
-      }
-      this.sendBinary(encodeSetAudioEnabled(true));
-      return true;
-    }
-    this.audioPlayer.disable();
-    this.sendBinary(encodeSetAudioEnabled(false));
-    return false;
   }
 
   private abortConnection(): void {
@@ -867,12 +840,10 @@ export class MirrorClient {
     this.bytesInWindow = 0;
     this.rxBytesInWindow = 0;
     this.txBytesInWindow = 0;
-    this.audioBytesInWindow = 0;
     this.totalRxBytes = 0;
     this.totalTxBytes = 0;
     this.decoder.close();
     this.renderer.dispose();
-    this.audioPlayer.close();
   }
 
   private ensureRendererInitialized(): Promise<void> {
@@ -1117,11 +1088,8 @@ export class MirrorClient {
       videoPromise = MirrorVideoDecoder.probeVideoCapabilities(safeWidth, safeHeight);
       this.videoProbeCache.set(key, videoPromise);
     }
-    if (!this.opusSupportPromise) {
-      this.opusSupportPromise = MirrorAudioPlayer.probeOpusSupport();
-    }
 
-    const [video, opusAudio] = await Promise.all([videoPromise, this.opusSupportPromise]);
+    const video = await videoPromise;
     if (signal.aborted || generation !== this.probeGeneration) {
       return;
     }
@@ -1130,14 +1098,12 @@ export class MirrorClient {
       h264: video.h264,
       hevc420: video.hevc420 && !this.permanentlyDisabledCodecs.has("hevc_420"),
       hevc422: video.hevc422 && !this.permanentlyDisabledCodecs.has("hevc_422"),
-      opusAudio,
     };
     const changed =
       !this.hasAnnouncedCapabilities ||
       nextCaps.h264 !== this.probedCaps.h264 ||
       nextCaps.hevc420 !== this.probedCaps.hevc420 ||
-      nextCaps.hevc422 !== this.probedCaps.hevc422 ||
-      nextCaps.opusAudio !== this.probedCaps.opusAudio;
+      nextCaps.hevc422 !== this.probedCaps.hevc422;
 
     this.lastProbedResolutionKey = key;
     if (changed) {
@@ -1153,7 +1119,6 @@ export class MirrorClient {
       encodeClientCapabilities({
         hevc420: this.probedCaps.hevc420,
         hevc422: this.probedCaps.hevc422,
-        opusAudio: this.probedCaps.opusAudio,
         preferredCodec: this.preferredCodec,
       }),
     );
@@ -1229,12 +1194,6 @@ export class MirrorClient {
           imageId: msg.imageId.toString(),
           byteLen: msg.byteLen,
         });
-        break;
-      }
-
-      case "audio_frame": {
-        this.audioBytesInWindow += msg.packet.payload.byteLength;
-        this.audioPlayer.decode(msg.packet);
         break;
       }
 
@@ -1369,12 +1328,10 @@ export class MirrorClient {
       const bitrateKbps = Math.round((this.bytesInWindow * 8) / elapsedSec / 1000);
       const rxKbps = Math.round((this.rxBytesInWindow * 8) / elapsedSec / 1000);
       const txKbps = Math.round((this.txBytesInWindow * 8) / elapsedSec / 1000);
-      const audioBitrateKbps = Math.round((this.audioBytesInWindow * 8) / elapsedSec / 1000);
       this.framesInWindow = 0;
       this.bytesInWindow = 0;
       this.rxBytesInWindow = 0;
       this.txBytesInWindow = 0;
-      this.audioBytesInWindow = 0;
       this.lastStatsAt = now;
 
       this.options.onStats?.({
@@ -1383,7 +1340,6 @@ export class MirrorClient {
         targetBitrateKbps: this.targetBitrateKbps,
         rxKbps,
         txKbps,
-        audioBitrateKbps,
         totalRxBytes: this.totalRxBytes,
         totalTxBytes: this.totalTxBytes,
         rttMs: this.rttMs,

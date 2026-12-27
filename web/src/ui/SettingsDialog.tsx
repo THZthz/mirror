@@ -7,8 +7,6 @@ import {
   Monitor,
   SlidersHorizontal,
   Sparkles,
-  Volume2,
-  VolumeX,
   X,
 } from "lucide-react";
 import {
@@ -76,7 +74,6 @@ interface SettingsDialogProps {
   onScalingModeChange: (mode: ScalingMode) => void;
   onCasSharpnessChange: (sharpness: number) => void;
   onDisplaySelect: (displayId: number) => void;
-  onToggleAudio: () => void;
   onSyncClipboardToHost: () => void;
   onCopyRemoteClipboard: () => void;
 }
@@ -89,7 +86,6 @@ export function SettingsDialog({
   onScalingModeChange,
   onCasSharpnessChange,
   onDisplaySelect,
-  onToggleAudio,
   onSyncClipboardToHost,
   onCopyRemoteClipboard,
 }: SettingsDialogProps) {
@@ -113,7 +109,6 @@ export function SettingsDialog({
   const setConfirmBeforeUnload = useMirrorStore((s) => s.setConfirmBeforeUnload);
   const displays = useMirrorStore((s) => s.displays);
   const activeDisplayIndex = useMirrorStore((s) => s.activeDisplayIndex);
-  const audioEnabled = useMirrorStore((s) => s.audioEnabled);
   const capabilities = useMirrorStore((s) => s.capabilities);
   const remoteClipboard = useMirrorStore((s) => s.remoteClipboard);
 
@@ -170,7 +165,7 @@ export function SettingsDialog({
                   Stream Settings
                 </Dialog.Title>
                 <Dialog.Description className="mt-0.5 text-xs text-[#C4C7C5]">
-                  Configure bitrate, scaling, codec, WebGPU enhancement, display, input, and audio.
+                  Configure video quality, scaling, display, and keyboard input.
                 </Dialog.Description>
               </div>
             </div>
@@ -577,28 +572,8 @@ export function SettingsDialog({
               </p>
             </section>
 
-            {/* Audio & Clipboard */}
+            {/* Clipboard */}
             <section className="flex flex-wrap items-center gap-2 rounded-2xl bg-[#282A2C] p-4">
-              <button
-                type="button"
-                disabled={!capabilities.opusAudio}
-                onClick={onToggleAudio}
-                className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA] ${
-                  audioEnabled
-                    ? "border-[#A8C7FA] bg-[#004A77] text-[#C2E7FF]"
-                    : capabilities.opusAudio
-                      ? "border-[#444746] bg-[#1E1F20] text-[#E3E3E3] hover:bg-[#333537]"
-                      : "cursor-not-allowed border-[#333537] bg-[#1E1F20]/60 text-[#5F6368]"
-                }`}
-              >
-                {audioEnabled ? (
-                  <Volume2 className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
-                ) : (
-                  <VolumeX className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
-                )}
-                <span>{audioEnabled ? "System Audio: On" : "System Audio: Off"}</span>
-              </button>
-
               <button
                 type="button"
                 onClick={onSyncClipboardToHost}

@@ -475,7 +475,7 @@ async fn end_to_end_synthetic_stream_input_and_session_preemption() {
 }
 
 #[tokio::test]
-async fn end_to_end_hevc_scaling_multidisplay_clipboard_and_opus_audio() {
+async fn end_to_end_hevc_scaling_multidisplay_and_clipboard() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -499,12 +499,11 @@ async fn end_to_end_hevc_scaling_multidisplay_clipboard_and_opus_audio() {
     let cookie = login_and_get_cookie(addr, "integration-secret-password").await;
     let mut ws = connect_ws(addr, &cookie).await;
 
-    // Request HEVC 4:2:0, 50% resolution scaling, secondary display, Opus audio, and clipboard write.
+    // Request HEVC 4:2:0 at 50% scale on the secondary display and write to the clipboard.
     ws.send(WsMessage::Binary(
         WireMessage::ClientCapabilities(ClientCapabilitiesPacket {
             hevc_420: true,
             hevc_422: false,
-            opus_audio: true,
             preferred_codec: CodecPreference::Hevc420,
         })
         .encode(),
@@ -522,11 +521,6 @@ async fn end_to_end_hevc_scaling_multidisplay_clipboard_and_opus_audio() {
     .await
     .unwrap();
     ws.send(WsMessage::Binary(
-        WireMessage::SetAudioEnabled(true).encode(),
-    ))
-    .await
-    .unwrap();
-    ws.send(WsMessage::Binary(
         WireMessage::ClipboardText("copied-from-client".into()).encode(),
     ))
     .await
@@ -534,12 +528,12 @@ async fn end_to_end_hevc_scaling_multidisplay_clipboard_and_opus_audio() {
 
     let mut saw_hevc_scaled_stream = false;
     let mut saw_display_two = false;
-    let mut saw_opus_audio = false;
+    let mut saw_scaled_frame = false;
     let mut saw_host_clipboard = false;
     let mut host_clipboard_triggered = false;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-    while !(saw_hevc_scaled_stream && saw_display_two && saw_opus_audio && saw_host_clipboard) {
+    while !(saw_scaled_frame && saw_host_clipboard) {
         if !host_clipboard_triggered && clipboard.read_text().as_deref() == Some("copied-from-client")
         {
             host_clipboard_triggered = true;
@@ -549,7 +543,7 @@ async fn end_to_end_hevc_scaling_multidisplay_clipboard_and_opus_audio() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(
             !remaining.is_zero(),
-            "timed out: hevc_scaled={saw_hevc_scaled_stream}, display_two={saw_display_two}, opus={saw_opus_audio}, host_clip={saw_host_clipboard}"
+            "timed out: hevc_scaled={saw_hevc_scaled_stream}, display_two={saw_display_two}, frame={saw_scaled_frame}, host_clip={saw_host_clipboard}"
         );
 
         let msg = timeout(remaining, ws.next())
@@ -574,18 +568,16 @@ async fn end_to_end_hevc_scaling_multidisplay_clipboard_and_opus_audio() {
                         saw_display_two = true;
                     }
                 }
-                WireMessage::AudioFrame(audio) => {
-                    assert_eq!(audio.channels, 2);
-                    assert_eq!(audio.sample_rate_khz, 48);
-                    assert!(!audio.payload.is_empty());
-                    saw_opus_audio = true;
-                }
                 WireMessage::ClipboardText(text) => {
                     if text == "copied-from-mac-host" {
                         saw_host_clipboard = true;
                     }
                 }
                 WireMessage::VideoFrame(pkt) => {
+                    if saw_hevc_scaled_stream && saw_display_two {
+                        assert!(!pkt.payload.is_empty());
+                        saw_scaled_frame = true;
+                    }
                     ws.send(WsMessage::Binary(
                         WireMessage::DecodeAck(DecodeAckPacket {
                             seq: pkt.seq,

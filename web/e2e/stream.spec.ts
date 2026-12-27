@@ -389,7 +389,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await expect(page.getByTestId("host-input-status")).toContainText("123456789012/123456789012");
     for (const width of [320, 360]) {
       await page.setViewportSize({ width, height: 640 });
-      for (const name of ["Audio Off", "Copy Mac Clipboard", "Keyboard", "Fullscreen", "Settings", "Pin status bar", "Disconnect"]) {
+      for (const name of ["Copy Mac Clipboard", "Keyboard", "Fullscreen", "Settings", "Pin status bar", "Disconnect"]) {
         await expect(page.getByRole("button", { name, exact: true })).toBeInViewport({ ratio: 1 });
       }
     }

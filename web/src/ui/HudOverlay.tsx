@@ -12,8 +12,6 @@ import {
   PinOff,
   Power,
   Settings,
-  Volume2,
-  VolumeX,
 } from "lucide-react";
 import { useMirrorStore } from "../store/useMirrorStore";
 import { observeFullscreen } from "./fullscreen";
@@ -30,7 +28,6 @@ export interface HostInputStatus {
 interface HudOverlayProps {
   hostInputStatus: HostInputStatus | null;
   onDisconnect: () => void;
-  onToggleAudio: () => void;
   onCopyRemoteClipboard: () => void;
   onReleaseAllKeys: () => void;
   onSendShortcut: (modifiers: readonly string[], key: string) => void;
@@ -64,7 +61,6 @@ const iconButtonBase =
 export function HudOverlay({
   hostInputStatus,
   onDisconnect,
-  onToggleAudio,
   onCopyRemoteClipboard,
   onReleaseAllKeys,
   onSendShortcut,
@@ -77,8 +73,6 @@ export function HudOverlay({
   const [pageFullscreen, setPageFullscreen] = useState(false);
   const keyboardLocked = useMirrorStore((s) => s.keyboardLocked);
   const keyboardMenuOpen = useMirrorStore((s) => s.keyboardMenuOpen);
-  const audioEnabled = useMirrorStore((s) => s.audioEnabled);
-  const opusSupported = useMirrorStore((s) => s.capabilities.opusAudio);
   const remoteClipboard = useMirrorStore((s) => s.remoteClipboard);
   const settingsOpen = useMirrorStore((s) => s.settingsOpen);
   const setFullscreen = useMirrorStore((s) => s.setFullscreen);
@@ -314,27 +308,6 @@ export function HudOverlay({
           <span className="mx-0.5 hidden h-4 w-px bg-[#444746] sm:inline" aria-hidden="true" />
 
           <div className="flex shrink-0 items-center gap-0.5">
-            {opusSupported && (
-              <button
-                type="button"
-                onMouseDown={preventPointerFocus}
-                onClick={onToggleAudio}
-                aria-label={audioEnabled ? "Audio On" : "Audio Off"}
-                title={audioEnabled ? "Mute audio" : "Enable audio"}
-                className={`${iconButtonBase} ${
-                  audioEnabled
-                    ? "bg-[#004A77] text-[#C2E7FF] hover:bg-[#005B91] hover:text-white"
-                    : ""
-                }`}
-              >
-                {audioEnabled ? (
-                  <Volume2 className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                ) : (
-                  <VolumeX className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                )}
-              </button>
-            )}
-
             {remoteClipboard && (
               <button
                 type="button"

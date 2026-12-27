@@ -122,7 +122,6 @@ export interface TrafficSample {
   rxKbps: number;
   txKbps: number;
   videoBitrateKbps: number;
-  audioBitrateKbps: number;
   targetBitrateKbps: number;
   rttMs: number;
   fps: number;
@@ -134,7 +133,6 @@ export interface StreamStats {
   targetBitrateKbps: number;
   rxKbps: number;
   txKbps: number;
-  audioBitrateKbps: number;
   totalRxBytes: number;
   totalTxBytes: number;
   rttMs: number;
@@ -152,7 +150,6 @@ export type RemoteClipboardItem =
 export interface ProbedCapabilities {
   hevc420: boolean;
   hevc422: boolean;
-  opusAudio: boolean;
 }
 
 interface MirrorState {
@@ -172,7 +169,6 @@ interface MirrorState {
   fullscreen: boolean;
   keyboardLockState: KeyboardLockState;
   keyboardLocked: boolean;
-  audioEnabled: boolean;
   displays: DisplayInfo[];
   activeDisplayIndex: number;
   remoteClipboard: RemoteClipboardItem | null;
@@ -196,7 +192,6 @@ interface MirrorState {
   setFullscreen: (fullscreen: boolean) => void;
   setKeyboardLockState: (state: KeyboardLockState) => void;
   setKeyboardLocked: (locked: boolean) => void;
-  setAudioEnabled: (enabled: boolean) => void;
   setDisplayList: (displays: DisplayInfo[], activeIndex: number) => void;
   setRemoteClipboard: (item: RemoteClipboardItem | null) => void;
   setCapabilities: (caps: ProbedCapabilities) => void;
@@ -216,14 +211,12 @@ const initialSessionState = {
   keyboardMenuOpen: false,
   fullscreen: false,
   ...keyboardLockStatus("inactive"),
-  audioEnabled: false,
   displays: [],
   activeDisplayIndex: 0,
   remoteClipboard: null,
   capabilities: {
     hevc420: false,
     hevc422: false,
-    opusAudio: false,
   },
   stats: {
     fps: 0,
@@ -231,7 +224,6 @@ const initialSessionState = {
     targetBitrateKbps: 9000,
     rxKbps: 0,
     txKbps: 0,
-    audioBitrateKbps: 0,
     totalRxBytes: 0,
     totalTxBytes: 0,
     rttMs: 0,
@@ -309,7 +301,6 @@ export const useMirrorStore = create<MirrorState>((set) => ({
     set(fullscreen ? { fullscreen } : { fullscreen, ...keyboardLockStatus("inactive") }),
   setKeyboardLockState: (state) => set(keyboardLockStatus(state)),
   setKeyboardLocked: (locked) => set(keyboardLockStatus(locked ? "locked" : "inactive")),
-  setAudioEnabled: (audioEnabled) => set({ audioEnabled }),
   setDisplayList: (displays, activeDisplayIndex) => set({ displays, activeDisplayIndex }),
   setRemoteClipboard: (remoteClipboard) => set({ remoteClipboard }),
   setCapabilities: (capabilities) => set({ capabilities }),
@@ -322,7 +313,6 @@ export const useMirrorStore = create<MirrorState>((set) => ({
         rxKbps: nextStats.rxKbps,
         txKbps: nextStats.txKbps,
         videoBitrateKbps: nextStats.bitrateKbps,
-        audioBitrateKbps: nextStats.audioBitrateKbps,
         targetBitrateKbps: nextStats.targetBitrateKbps,
         rttMs: nextStats.rttMs,
         fps: nextStats.fps,

@@ -32,7 +32,6 @@ export function App() {
   const setStatus = useMirrorStore((s) => s.setStatus);
   const endSession = useMirrorStore((s) => s.endSession);
   const setLastError = useMirrorStore((s) => s.setLastError);
-  const setAudioEnabled = useMirrorStore((s) => s.setAudioEnabled);
   const setDisplayList = useMirrorStore((s) => s.setDisplayList);
   const setRemoteClipboard = useMirrorStore((s) => s.setRemoteClipboard);
   const setCapabilities = useMirrorStore((s) => s.setCapabilities);
@@ -137,7 +136,6 @@ export function App() {
         clientRef.current?.setResolutionScale(sync.resolutionScale);
       },
       onReconnecting: (attempt, _delayMs, reason) => {
-        setAudioEnabled(false);
         setLastError(`Connection lost (${reason}). Reconnecting (attempt ${attempt})…`);
         setStatus("connecting");
       },
@@ -160,7 +158,6 @@ export function App() {
         setCapabilities({
           hevc420: caps.hevc420,
           hevc422: caps.hevc422,
-          opusAudio: caps.opusAudio,
         });
       },
       onRenderDiagnostics: (diagnostics) => {
@@ -203,7 +200,6 @@ export function App() {
     };
   }, [
     sessionActive,
-    setAudioEnabled,
     setCapabilities,
     setDisplayList,
     setLastError,
@@ -272,16 +268,6 @@ export function App() {
     }
   }, []);
 
-  const handleToggleAudio = useCallback(async () => {
-    const client = clientRef.current;
-    if (!client) return;
-    const next = !useMirrorStore.getState().audioEnabled;
-    const active = await client.setAudioEnabled(next);
-    if (clientRef.current !== client) return;
-    setAudioEnabled(active);
-    focusInput(client);
-  }, [focusInput, setAudioEnabled]);
-
   const handleSyncClipboardToHost = useCallback(async () => {
     const client = clientRef.current;
     if (!client) return;
@@ -320,7 +306,6 @@ export function App() {
       <HudOverlay
         hostInputStatus={hostInputStatus}
         onDisconnect={handleDisconnect}
-        onToggleAudio={() => void handleToggleAudio()}
         onCopyRemoteClipboard={() => void handleCopyRemoteClipboard()}
         onReleaseAllKeys={handleReleaseAllKeys}
         onSendShortcut={handleRemoteShortcut}
@@ -334,7 +319,6 @@ export function App() {
         onScalingModeChange={handleScalingModeChange}
         onCasSharpnessChange={handleCasSharpnessChange}
         onDisplaySelect={handleDisplaySelect}
-        onToggleAudio={() => void handleToggleAudio()}
         onSyncClipboardToHost={() => void handleSyncClipboardToHost()}
         onCopyRemoteClipboard={() => void handleCopyRemoteClipboard()}
       />
