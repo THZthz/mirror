@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
 use serde::{Deserialize, Serialize};
+use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout};
 use webrtc::peer_connection::{PeerConnection, RTCIceCandidateInit, RTCSessionDescription};
 
 use crate::config::Config;
@@ -14,6 +15,8 @@ use crate::transport::{Session, SessionEnd, ws::close_frame};
 
 const MAX_CANDIDATES: usize = 128;
 const MAX_SIGNAL_BYTES: usize = 64 * 1024;
+/// Keep the signaling WebSocket alive through idle proxies/tunnels while media flows over WebRTC.
+const SIGNAL_PING_INTERVAL: Duration = Duration::from_secs(25);
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -157,14 +160,26 @@ async fn exchange(
     let mut first = None;
     let mut ready = Some(ready);
     let mut complete = false;
+    let mut ping = interval_at(Instant::now() + SIGNAL_PING_INTERVAL, SIGNAL_PING_INTERVAL);
+    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            _ = ping.tick() => {
+                socket
+                    .send(Message::Ping(Bytes::new()))
+                    .await
+                    .map_err(|_| SessionEnd::Closed)?;
+            }
             event = events.recv() => match event {
-                Some(PeerEvent::Candidate(ice)) => {
-                    if udp_host(&ice.candidate)? {
+                Some(PeerEvent::Candidate(ice)) => match udp_host(&ice.candidate) {
+                    Ok(true) => {
                         send(socket, Signal::IceCandidate {
                             candidate: ice.candidate, sdp_mid: mid.clone(), sdp_mline_index: Some(0),
                         }).await?;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        tracing::debug!(candidate = %ice.candidate, "ignoring non-host local ICE candidate");
                     }
                 }
                 Some(PeerEvent::Complete) => send(socket, Signal::IceComplete).await?,

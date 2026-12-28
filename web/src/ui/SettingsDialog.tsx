@@ -104,7 +104,8 @@ export function SettingsDialog({
   const transport = useMirrorStore((s) => s.transportPreference);
   const setTransport = useMirrorStore((s) => s.setTransportPreference);
   const webrtcEnabled = useMirrorStore((s) => s.webrtcEnabled);
-  const rtcAvailable = webrtcEnabled && typeof RTCPeerConnection !== "undefined";
+  const browserSupportsRtc = typeof RTCPeerConnection !== "undefined";
+  const rtcAvailable = webrtcEnabled && browserSupportsRtc;
   const profileOverride = useMirrorStore((s) => s.connectionProfileOverride);
   const fpsOverride = useMirrorStore((s) => s.targetFpsOverride);
   const setConnectionProfile = useMirrorStore((s) => s.setConnectionProfile);
@@ -185,7 +186,7 @@ export function SettingsDialog({
                   Stream Settings
                 </Dialog.Title>
                 <Dialog.Description className="mt-0.5 text-xs text-[#C4C7C5]">
-                  Configure video quality, scaling, display, cursor, and keyboard input.
+                  Configure video quality, transport, scaling, display, cursor, and keyboard input.
                 </Dialog.Description>
               </div>
             </div>
@@ -294,10 +295,14 @@ export function SettingsDialog({
                   </select>
                 </label>
                 <p id="transport-help" className="col-span-full text-[11px] font-normal text-[#C4C7C5]">
-                  {rtcAvailable
-                    ? "Auto tries WebRTC first, then WSS."
-                    : "WebRTC is unavailable. Auto uses WSS."}
-                  {" "}Changing transport reconnects the stream.
+                  {!webrtcEnabled
+                    ? "WebRTC is disabled on this host. Auto uses WSS."
+                    : !browserSupportsRtc
+                      ? "WebRTC is unavailable in this browser. Auto uses WSS."
+                      : transport === "auto" && (stats.transportMode === "dual-ws" || stats.transportMode === "single-ws")
+                        ? "Auto fell back to WSS for this session (host-only WebRTC requires direct LAN or IPv6 UDP)."
+                        : "Auto tries host-only WebRTC (direct LAN / IPv6 UDP) first, then WSS."}
+                  {" "}Switching to a different active transport reconnects the stream.
                 </p>
               </div>
 

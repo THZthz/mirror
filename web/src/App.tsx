@@ -129,6 +129,7 @@ export function App() {
       isInputPaused: () => isInputPaused(useMirrorStore.getState()),
       getModifierMode: () => resolveModifierMode(useMirrorStore.getState().modifierMode),
       onToggleKeyboardMenu: () => useMirrorStore.getState().setKeyboardMenuOpen(true),
+      onWebrtcEnabledChange: (enabled) => setWebrtcEnabled(enabled),
       onConnecting: () => setStatus("connecting"),
       onConnected: () => {
         setLastError(null);

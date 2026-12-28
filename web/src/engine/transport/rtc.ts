@@ -3,10 +3,12 @@ import type { IpFamily, Transport, TransportEvents } from "./types";
 
 const CONTROL_LIMIT = 2 * 1024 * 1024;
 const SIGNAL_CLOSE_GRACE_MS = 500;
+const FIRST_FRAME_TIMEOUT_MS = 60_000;
 const STATS_INTERVAL_MS = 5_000;
 
 interface RtcEvents extends TransportEvents {
   onStats(family: IpFamily | null, rttMs: number | null): void;
+  onHostWebrtcDisabled?(): void;
 }
 
 type Signal =
@@ -128,6 +130,10 @@ export class RtcTransport implements Transport {
           this.control.readyState !== "open" || this.video.readyState !== "open") return;
       this.opened = true;
       this.clearDeadline();
+      this.deadline = window.setTimeout(
+        () => this.finish(1011, "Timed out waiting for the first frame"),
+        FIRST_FRAME_TIMEOUT_MS,
+      );
       this.events.onOpen();
       void this.sampleStats();
     };
@@ -141,7 +147,9 @@ export class RtcTransport implements Transport {
         this.peerFailed(`Invalid WebRTC ${label} chunk`);
         return;
       }
-      if (packet) this.events.onMessage(packet, label);
+      if (!packet) return;
+      const message = this.events.onMessage(packet, label);
+      if (label === "video" && message?.type === "video_frame") this.clearDeadline();
     };
     channel.onerror = channel.onclose = () => this.peerFailed(`WebRTC ${label} channel closed`);
     return channel;
@@ -209,16 +217,27 @@ export class RtcTransport implements Transport {
     }
   }
 
-  // Browsers hide the HTTP status of a rejected WebSocket upgrade, including 401.
+  // Browsers hide the HTTP status of a rejected WebSocket upgrade, including 401 and 404.
   private async checkUpgrade(): Promise<void> {
     try {
       const response = await fetch("/api/session", {
         credentials: "same-origin", cache: "no-store", signal: this.lifetime.signal,
       });
-      if (response.status === 401 || response.status === 403 ||
-          (response.ok && (await response.json()).authenticated === false)) {
+      if (response.status === 401 || response.status === 403) {
         this.finish(1008, "Authentication required");
         return;
+      }
+      if (response.ok) {
+        const body = await response.json();
+        if (body?.authenticated === false) {
+          this.finish(1008, "Authentication required");
+          return;
+        }
+        if (body?.webrtcEnabled === false) {
+          this.events.onHostWebrtcDisabled?.();
+          this.finish(1008, "WebRTC is disabled on this host");
+          return;
+        }
       }
     } catch {
       // An unreachable host is eligible for normal transport recovery.

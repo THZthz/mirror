@@ -31,12 +31,22 @@ describe("transport controls", () => {
     expect(html.match(/WebRTC IPv6/g)).toHaveLength(2);
   });
 
-  it.each(["host", "browser"])("disables WebRTC when the %s lacks support", (missing) => {
+  it.each([
+    ["host", "WebRTC is disabled on this host. Auto uses WSS."],
+    ["browser", "WebRTC is unavailable in this browser. Auto uses WSS."],
+  ] as const)("disables WebRTC when the %s lacks support", (missing, helpText) => {
     if (missing === "host") useMirrorStore.getState().setWebrtcEnabled(false);
     else vi.stubGlobal("RTCPeerConnection", undefined);
     useMirrorStore.getState().updateStats({ transportMode: "dual-ws" });
     const html = renderToStaticMarkup(<App />);
     expect(html).toContain('value="webrtc" disabled="">WebRTC</option>');
+    expect(html).toContain(helpText);
     expect(html).toContain("WSS (dual)");
+  });
+
+  it("explains when Auto fell back to WSS for the active session", () => {
+    useMirrorStore.getState().updateStats({ transportMode: "dual-ws" });
+    const html = renderToStaticMarkup(<App />);
+    expect(html).toContain("Auto fell back to WSS for this session");
   });
 });

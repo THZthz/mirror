@@ -113,6 +113,7 @@ export interface MirrorClientOptions {
   isInputPaused: () => boolean;
   getModifierMode?: () => EffectiveModifierMode;
   onToggleKeyboardMenu?: () => void;
+  onWebrtcEnabledChange?: (enabled: boolean) => void;
   onConnecting?: () => void;
   onConnected?: () => void;
   onReconnecting?: (attempt: number, delayMs: number, reason: string) => void;
@@ -179,6 +180,9 @@ export class MirrorClient {
   private readonly decoder: MirrorVideoDecoder;
   private readonly inputCapture: InputCaptureController;
   private transport: Transport | null = null;
+  private activeMode: TransportMode | null = null;
+  private receivedVideoFrame = false;
+  private hostWebrtcDisabled: boolean;
   private transportPreference: TransportPreference;
   private previousViewer: string | null = null;
   private cursorMode: CursorMode;
@@ -245,6 +249,7 @@ export class MirrorClient {
 
   constructor(options: MirrorClientOptions) {
     this.options = options;
+    this.hostWebrtcDisabled = options.webrtcEnabled === false;
     this.transportPreference = options.transportPreference ?? "auto";
     this.canvas = options.canvas;
     this.preferredCodec = options.initialCodecPreference ?? "auto";
@@ -368,16 +373,24 @@ export class MirrorClient {
   setTransportPreference(preference: TransportPreference): void {
     if (this.transportPreference === preference) return;
     this.transportPreference = preference;
+    const nextMode = this.preferredMode();
+    if (this.transport !== null &&
+        (this.activeMode === nextMode ||
+          (preference === "wss" && (this.activeMode === "dual-ws" || this.activeMode === "single-ws")))) {
+      return;
+    }
     if (this.transport || this.reconnectTimer !== null) {
       this.reconnectAttempt = 0;
-      this.openSession(this.preferredMode());
+      this.openSession(nextMode);
     }
   }
 
   private preferredMode(): TransportMode {
     if (this.transportPreference === "webrtc") return "webrtc";
     if (this.transportPreference === "wss") return "dual-ws";
-    return this.options.webrtcEnabled && typeof RTCPeerConnection !== "undefined" ? "webrtc" : "dual-ws";
+    return !this.hostWebrtcDisabled && this.options.webrtcEnabled && typeof RTCPeerConnection !== "undefined"
+      ? "webrtc"
+      : "dual-ws";
   }
 
   private endpoint(mode: TransportMode): string {
@@ -401,6 +414,8 @@ export class MirrorClient {
     }
     this.connection = new AbortController();
     this.viewerId = crypto.randomUUID();
+    this.activeMode = mode;
+    this.receivedVideoFrame = false;
     this.closed = false;
     this.options.onConnecting?.();
     if (!this.rendererReady) {
@@ -414,8 +429,9 @@ export class MirrorClient {
       onOpen: () => this.sessionOpened(mode),
       onMessage: (packet, source) => this.handleBinaryMessage(packet, source),
       onClose: (code, reason) => {
-        if (mode === "webrtc" && this.transportPreference === "auto" &&
-            shouldAutoReconnect(code, reason, this.closed)) {
+        if (mode === "webrtc" && this.transportPreference === "auto" && !this.closed &&
+            (reason === "WebRTC is disabled on this host" ||
+              (!this.receivedVideoFrame && shouldAutoReconnect(code, reason, this.closed)))) {
           this.openSession("dual-ws");
           return;
         }
@@ -423,7 +439,7 @@ export class MirrorClient {
       },
     };
 
-    if (mode === "webrtc" && this.options.webrtcEnabled === false) {
+    if (mode === "webrtc" && this.hostWebrtcDisabled) {
       this.sessionClosed(1008, "WebRTC is disabled on this host");
       return;
     }
@@ -436,6 +452,10 @@ export class MirrorClient {
             this.pipeline.ipFamily = ipFamily;
             this.pipeline.rtcRttMs = rtcRttMs;
             this.options.onPipelineMetrics?.({ ...this.pipeline });
+          },
+          onHostWebrtcDisabled: () => {
+            this.hostWebrtcDisabled = true;
+            this.options.onWebrtcEnabledChange?.(false);
           },
         }, this.options.rtcTimeoutMs);
       } else {
@@ -488,6 +508,7 @@ export class MirrorClient {
   private closeTransport(reason: string): void {
     this.transport?.close(reason);
     this.transport = null;
+    this.activeMode = null;
   }
 
   private sessionClosed(code: number, reason: string): void {
@@ -1353,6 +1374,7 @@ export class MirrorClient {
       }
 
       case "video_frame": {
+        this.receivedVideoFrame = true;
         const pkt = msg.packet;
         this.bytesInWindow += pkt.payload.byteLength;
         if (!this.rendererReady || !this.decoder.isConfigured()) {

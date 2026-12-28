@@ -1715,6 +1715,69 @@ describe("MirrorClient reconnect behavior", () => {
     client.disconnect();
   });
 
+  it("retries WebRTC with backoff after a mid-stream drop instead of immediately downgrading to WSS", async () => {
+    const { client, peer, open, signaling, sockets, onReconnecting } = rtcSession();
+    await open();
+    peer.video.receive(0, makeStreamInfoBuffer());
+    peer.video.receive(1, makeVideoFramePacket(1, 1000n, true));
+    signaling.triggerClose(1006, "network hiccup");
+    expect(sockets).toHaveLength(1);
+    expect(onReconnecting).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(RECONNECT_BACKOFF_MS[0]);
+    expect(sockets.map((s) => new URL(s.url).pathname)).toEqual(["/ws/rtc", "/ws/rtc"]);
+    client.disconnect();
+  });
+
+  it("handles host-disabled WebRTC discovered during an opaque upgrade failure", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ authenticated: true, webrtcEnabled: false }),
+    }));
+    const onWebrtcEnabledChange = vi.fn();
+    const forced = rtcSession({ transportPreference: "webrtc", onWebrtcEnabledChange });
+    forced.signaling.triggerClose(1006, "");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(onWebrtcEnabledChange).toHaveBeenCalledWith(false);
+    expect(forced.sockets).toHaveLength(1);
+    expect(forced.onReconnecting).not.toHaveBeenCalled();
+    expect(forced.onDisconnected).toHaveBeenCalledWith(expect.stringContaining("disabled"));
+    forced.client.disconnect();
+
+    const onAutoChange = vi.fn();
+    const auto = rtcSession({ transportPreference: "auto", onWebrtcEnabledChange: onAutoChange });
+    auto.signaling.triggerClose(1006, "");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onAutoChange).toHaveBeenCalledWith(false);
+    expect(auto.sockets.map((s) => new URL(s.url).pathname)).toEqual(["/ws/rtc", "/ws/control"]);
+    auto.client.disconnect();
+  });
+
+  it("avoids reconnecting when the new transport preference matches the active link", async () => {
+    const { client, open, sockets } = rtcSession({ transportPreference: "auto" });
+    await open();
+    client.setTransportPreference("webrtc");
+    expect(sockets).toHaveLength(1);
+    client.setTransportPreference("auto");
+    expect(sockets).toHaveLength(1);
+    client.disconnect();
+  });
+
+  it("times out WebRTC if no first video frame arrives within 60 seconds and clears once video starts", async () => {
+    const stalled = rtcSession({ transportPreference: "webrtc" });
+    await stalled.open();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(stalled.onReconnecting).toHaveBeenCalledWith(1, RECONNECT_BACKOFF_MS[0], expect.stringContaining("first frame"));
+    stalled.client.disconnect();
+
+    const healthy = rtcSession({ transportPreference: "webrtc" });
+    await healthy.open();
+    healthy.peer.video.receive(0, makeStreamInfoBuffer());
+    healthy.peer.video.receive(1, makeVideoFramePacket(1, 1000n, true));
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(healthy.onReconnecting).not.toHaveBeenCalled();
+    healthy.client.disconnect();
+  });
+
   it("switches transports without reusing a viewer or accepting events from retired peers", async () => {
     const { client, peers, sockets, onDisconnected, onStreamInfo } = rtcSession({ transportPreference: "wss" });
     expect(peers).toHaveLength(0);
