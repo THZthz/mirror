@@ -86,10 +86,12 @@ pub(super) async fn sync(
             }
             _ = ticks.tick(), if local => {
                 let provider = provider.clone();
-                let result = tokio::task::spawn_blocking(move || provider.snapshot()).await;
+                let Ok(snapshot) = tokio::task::spawn_blocking(move || provider.snapshot()).await else {
+                    continue;
+                };
                 // Discard results from a different mode, including a rapid switch away and back.
                 if matches!(mode.has_changed(), Ok(false)) {
-                    sync.publish(result.unwrap_or_default(), &control);
+                    sync.publish(snapshot, &control);
                 }
             }
         }
@@ -174,6 +176,41 @@ mod tests {
         sync.publish(second.clone(), &tx);
         assert_eq!(sync.shapes.front(), Some(&second.shape_id()));
         assert_eq!(rx.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn failed_sample_does_not_interrupt_native_cursor_updates() {
+        struct IntermittentProvider(AtomicUsize);
+        impl CursorProvider for IntermittentProvider {
+            fn snapshot(&self) -> CursorSnapshot {
+                let kind = match self.0.fetch_add(1, Ordering::Relaxed) {
+                    0 | 2 => CursorKind::Text,
+                    1 => panic!("cursor sampling task failed"),
+                    3 => CursorKind::Pointer,
+                    _ => CursorKind::Default,
+                };
+                CursorSnapshot::new(true, kind)
+            }
+        }
+
+        let provider = Arc::new(IntermittentProvider(AtomicUsize::new(0)));
+        let (mode, rx) = watch::channel(CursorMode::Local);
+        let (control, mut messages) = mpsc::channel(8);
+        let task = tokio::spawn(sync(provider, rx, control));
+        for css_kind in [1, 2, 0] {
+            assert_eq!(
+                timeout(Duration::from_secs(2), messages.recv())
+                    .await
+                    .unwrap(),
+                Some(WireMessage::CursorState {
+                    visible: true,
+                    css_kind,
+                    shape_id: 0
+                })
+            );
+        }
+        drop(mode);
+        task.await.unwrap();
     }
 
     #[tokio::test]
