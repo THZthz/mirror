@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MirrorClient, RECONNECT_BACKOFF_MS, shouldAutoReconnect, type MirrorClientOptions } from "./client";
+import { chunkMessage, ChunkReassembler } from "./transport/chunk";
 import { MirrorVideoDecoder, selectHevcProbeCodecs } from "./decoder";
 import { selectActiveFilter, WebGpuVideoRenderer } from "./renderer";
 import {
@@ -55,8 +56,10 @@ function clipboardSession(
   const packets: ArrayBuffer[] = [];
   const send = vi.fn((packet: ArrayBuffer) => { packets.push(packet); });
   const socket = { readyState: 1 };
+  let currentSocket: WebSocket;
   vi.stubGlobal("WebSocket", class {
     static OPEN = 1;
+    constructor() { currentSocket = this as unknown as WebSocket; }
     get readyState() { return socket.readyState; }
     send = send;
     close() {}
@@ -70,7 +73,7 @@ function clipboardSession(
   const announce = (text: string) => client["handleBinaryMessage"](encodeClipboardText(text));
   const announceImage = () => client["handleBinaryMessage"](encodeClipboardImageReady(5n, 123));
   const paste = () => client["prepareForPaste"]();
-  return { client, win, send, socket, packets, announce, announceImage, paste };
+  return { client, win, send, socket, packets, announce, announceImage, paste, getSocket: () => currentSocket };
 }
 
 function clipboardItem(type: string, contents: string): ClipboardItem {
@@ -88,7 +91,7 @@ describe("MirrorClient canvas input and cursor transport", () => {
     const session = clipboardSession({}, { canvas, ...options });
     Object.assign(session.win, { setInterval: globalThis.setInterval });
     const open = () => {
-      const ws = session.client["ws"]!;
+      const ws = session.getSocket();
       ws.onopen?.(new Event("open"));
       return ws;
     };
@@ -1322,7 +1325,7 @@ describe("MirrorClient reconnect behavior", () => {
     expect(shouldAutoReconnect(1006, "", false)).toBe(true);
   });
 
-  function socketSession() {
+  function socketSession(options: Partial<MirrorClientOptions> = {}) {
     vi.useFakeTimers();
     vi.spyOn(console, "info").mockImplementation(() => {});
     vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -1335,7 +1338,7 @@ describe("MirrorClient reconnect behavior", () => {
       binaryType = "";
       bufferedAmount = 0;
       onopen: (() => void) | null = null;
-      onmessage: ((event: { data: ArrayBuffer }) => void) | null = null;
+      onmessage: ((event: { data: ArrayBuffer | string }) => void) | null = null;
       onerror: (() => void) | null = null;
       onclose: ((event: { code: number; reason: string; wasClean: boolean }) => void) | null =
         null;
@@ -1387,6 +1390,7 @@ describe("MirrorClient reconnect behavior", () => {
       onDisconnected,
       onStreamInfo,
       onPipelineMetrics,
+      ...options,
     });
     vi.spyOn(
       client as unknown as { configureDecoderWithFallback: () => void },
@@ -1395,6 +1399,351 @@ describe("MirrorClient reconnect behavior", () => {
 
     return { client, sockets, canvas, onReconnecting, onDisconnected, onStreamInfo, onPipelineMetrics };
   }
+
+  function rtcSession(options: Partial<MirrorClientOptions> = {}) {
+    const onConnected = vi.fn();
+    const onStats = vi.fn();
+    const onRemoteClipboard = vi.fn();
+    const session = socketSession({ webrtcEnabled: true, onConnected, onStats, onRemoteClipboard, ...options });
+    class Channel {
+      binaryType = "blob";
+      readyState = "connecting";
+      bufferedAmount = 0;
+      onopen?: () => void;
+      onclose?: () => void;
+      onerror?: () => void;
+      onmessage?: (event: { data: ArrayBuffer | string }) => void;
+      send = vi.fn<(packet: ArrayBuffer) => void>();
+      close = vi.fn(() => { this.readyState = "closed"; });
+      open() {
+        this.readyState = "open";
+        this.onopen?.();
+      }
+      receive(id: number, packet: ArrayBuffer) {
+        for (const data of chunkMessage(id, packet)) this.onmessage?.({ data });
+      }
+    }
+
+    const peers: Peer[] = [];
+    class Peer {
+      control = new Channel();
+      video = new Channel();
+      iceConnectionState = "new";
+      connectionState = "new";
+      oniceconnectionstatechange?: () => void;
+      onconnectionstatechange?: () => void;
+      onicecandidate?: (event: { candidate: RTCIceCandidateInit | null }) => void;
+      createDataChannel = vi.fn((label: "control" | "video", _init: RTCDataChannelInit) => this[label]);
+      createOffer = vi.fn(async () => ({ type: "offer", sdp: "local" }));
+      setLocalDescription = vi.fn(async () => {});
+      setRemoteDescription = vi.fn(async () => {});
+      addIceCandidate = vi.fn(async () => {});
+      getStats = vi.fn(async (): Promise<RTCStatsReport> => new Map());
+      close = vi.fn();
+      constructor(readonly config: RTCConfiguration) {
+        peers.push(this);
+      }
+    }
+    vi.stubGlobal("RTCPeerConnection", Peer);
+    session.client.connect();
+    const signaling = session.sockets[0];
+    function signal(message: unknown) {
+      signaling.onmessage?.({ data: JSON.stringify(message) });
+    }
+    async function open() {
+      signaling.open();
+      await vi.advanceTimersByTimeAsync(0);
+      signal({ type: "answer", sdp: "remote" });
+      await vi.advanceTimersByTimeAsync(0);
+      peers[0].control.open();
+      peers[0].video.open();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    return { ...session, peers, peer: peers[0], signaling, signal, open, onConnected, onStats, onRemoteClipboard };
+  }
+
+  it("offers only ordered reliable data channels and trickles ICE in signaling order", async () => {
+    const { client, peer, signaling, signal, onConnected, onPipelineMetrics } = rtcSession();
+    expect(signaling.url).toMatch(/^wss:\/\/127\.0\.0\.1:8443\/ws\/rtc\?viewer=[\da-f-]+$/);
+    expect(peer.config).toEqual({ iceServers: [] });
+    expect(peer.createDataChannel.mock.calls).toEqual([
+      ["control", { ordered: true }], ["video", { ordered: true }],
+    ]);
+    expect([peer.control.binaryType, peer.video.binaryType]).toEqual(["arraybuffer", "arraybuffer"]);
+    const candidate = { candidate: "candidate:1 1 udp 1 192.168.1.1 1234 typ host", sdpMid: "0", sdpMLineIndex: 0 };
+    peer.setLocalDescription.mockImplementation(async () => { peer.onicecandidate?.({ candidate }); });
+    signaling.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(peer.setLocalDescription).toHaveBeenCalledWith({ type: "offer", sdp: "local" });
+    peer.onicecandidate?.({ candidate: { candidate: "" } });
+    peer.onicecandidate?.({ candidate: null });
+    expect(signaling.send.mock.calls.map(([json]) => JSON.parse(json))).toEqual([
+      { type: "offer", sdp: "local" }, { type: "ice_candidate", ...candidate }, { type: "ice_complete" },
+    ]);
+    const answer = deferred<void>();
+    peer.setRemoteDescription.mockReturnValue(answer.promise);
+    signal({ type: "answer", sdp: "remote" });
+    signal({ type: "ice_candidate", ...candidate });
+    signal({ type: "ice_candidate", candidate: candidate.candidate, sdpMid: null });
+    signal({ type: "ice_complete" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(peer.setRemoteDescription).toHaveBeenCalledWith({ type: "answer", sdp: "remote" });
+    expect(peer.addIceCandidate).not.toHaveBeenCalled();
+    answer.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(peer.addIceCandidate.mock.calls).toEqual([[candidate], [{ ...candidate, sdpMid: null }], [null]]);
+    peer.video.open();
+    expect(onConnected).not.toHaveBeenCalled();
+    peer.control.open();
+    expect(onConnected).toHaveBeenCalledOnce();
+    expect(onPipelineMetrics).toHaveBeenCalledWith(expect.objectContaining({ transportMode: "webrtc" }));
+    expect(peer.control.send.mock.calls[0]).toEqual(chunkMessage(0, encodeSetCursorMode("local")));
+    expect(signaling.close).not.toHaveBeenCalled();
+    client.disconnect();
+    for (const resource of [peer.control, peer.video, peer, signaling]) expect(resource.close).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps channel counters independent and delivers complete frames and full clipboard packets", async () => {
+    const { client, peer, open, sockets, onStreamInfo, onRemoteClipboard } = rtcSession();
+    await open();
+    const { control, video } = peer;
+    const text = "A".repeat(1024 * 1024);
+    const clipboard = encodeClipboardText(text);
+    const chunks = chunkMessage(0, clipboard);
+    control.onmessage?.({ data: chunks[0] });
+    expect(onRemoteClipboard).not.toHaveBeenCalled();
+    video.receive(0, makeStreamInfoBuffer());
+    expect(onStreamInfo).toHaveBeenCalledOnce();
+    const packet = new Uint8Array(300 * 1024);
+    packet.set(new Uint8Array(makeVideoFramePacket(23, 111n, true)));
+    const frames = chunkMessage(1, packet);
+    const nextId = control.send.mock.calls.length;
+    for (const data of frames.slice(0, -1)) video.onmessage?.({ data });
+    expect(control.send).toHaveBeenCalledTimes(nextId);
+    video.onmessage?.({ data: frames.at(-1)! });
+    const ack = new ChunkReassembler().push(control.send.mock.calls[nextId][0]);
+    expect(acknowledgements([ack!])).toEqual([[23, 1, 111n]]);
+    for (const data of chunks.slice(1)) control.onmessage?.({ data });
+    expect(onRemoteClipboard).toHaveBeenCalledExactlyOnceWith(text);
+    control.receive(1, encodeVideoChannelOffer(offerToken));
+    expect(sockets).toHaveLength(1);
+    video.receive(2, encodeHeartbeatPing(50n));
+    expect(control.send).toHaveBeenCalledTimes(nextId + 1);
+    control.receive(2, encodeHeartbeatPing(50n));
+    expect(control.send.mock.calls.at(-1)).toEqual(chunkMessage(nextId + 1, encodeHeartbeatPong(50n)));
+    expect(client.sendClipboardText(text)).toBe(true);
+    expect(control.send.mock.calls.slice(nextId + 2).map(([data]) => data)).toEqual(chunkMessage(nextId + 2, clipboard));
+    expect(video.send).not.toHaveBeenCalled();
+    client.disconnect();
+  });
+
+  it("uses control pressure for pointer moves and samples only the selected ICE pair", async () => {
+    const { client, canvas, peer, open, onStats } = rtcSession();
+    peer.getStats.mockResolvedValueOnce(new Map<string, unknown>([
+      ["other", { type: "candidate-pair", state: "succeeded", nominated: true, currentRoundTripTime: 1 }],
+      ["transport", { type: "transport", selectedCandidatePairId: "pair" }],
+      ["pair", { type: "candidate-pair", remoteCandidateId: "host", currentRoundTripTime: 0.0035 }],
+      ["host", { type: "remote-candidate", address: "2001:db8::1" }],
+    ])).mockRejectedValueOnce(new Error("redacted"));
+    await open();
+    peer.control.send.mockClear();
+    peer.video.bufferedAmount = 1_000_000;
+    peer.control.bufferedAmount = 65537;
+    canvas.dispatchEvent(Object.assign(new Event("pointermove"), { clientX: 25, clientY: 50 }));
+    vi.advanceTimersByTime(32);
+    expect(peer.control.send).not.toHaveBeenCalled();
+    peer.control.bufferedAmount = 0;
+    vi.advanceTimersByTime(468);
+    expect(peer.control.send).toHaveBeenCalledOnce();
+    expect(onStats).toHaveBeenLastCalledWith(expect.objectContaining({
+      transportMode: "webrtc", ipFamily: "IPv6", rtcRttMs: 3.5, rttMs: 3.5,
+    }));
+    await vi.advanceTimersByTimeAsync(4500);
+    expect(peer.getStats).toHaveBeenCalledTimes(2);
+    expect(peer.close).not.toHaveBeenCalled();
+    client.disconnect();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(["timeout", "offer", "error", "ICE", "channel", "bad chunk", "signaling", "partial send"])(
+    "falls back once from RTC to dual then single WSS on %s failure", async (failure) => {
+      const { client, peer, sockets, signaling, signal, onConnected, onReconnecting, onPipelineMetrics } = rtcSession();
+      if (failure === "offer") peer.createOffer.mockRejectedValueOnce(new Error("unavailable"));
+      signaling.open();
+      await vi.advanceTimersByTimeAsync(0);
+      if (failure === "timeout") {
+        peer.control.open();
+        vi.advanceTimersByTime(4999);
+        expect(sockets).toHaveLength(1);
+        expect(onConnected).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(1);
+      } else if (failure === "error") {
+        signal({ type: "error", message: "WebRTC negotiation failed" });
+      } else if (failure === "ICE") {
+        peer.iceConnectionState = "failed";
+        peer.oniceconnectionstatechange?.();
+      } else if (failure === "signaling") {
+        signaling.triggerClose(1011, "WebRTC peer failed");
+      } else if (failure === "channel" || failure === "bad chunk" || failure === "partial send") {
+        peer.control.open();
+        peer.video.open();
+        if (failure === "partial send") {
+          peer.control.send.mockImplementationOnce(() => {}).mockImplementationOnce(() => {
+            throw new Error("SCTP buffer full");
+          });
+          expect(client.sendClipboardText("x".repeat(64 * 1024))).toBe(false);
+          expect(client.sendClipboardText("retry")).toBe(false);
+        } else if (failure === "channel") {
+          peer.video.onerror?.();
+        } else {
+          peer.control.onmessage?.({ data: new ArrayBuffer(10) });
+        }
+      }
+      await vi.advanceTimersByTimeAsync(500);
+      expect(sockets).toHaveLength(2);
+      expect(peer.close).toHaveBeenCalledOnce();
+      const fallback = new URL(sockets[1].url);
+      expect(fallback.pathname).toBe("/ws/control");
+      expect(fallback.searchParams.get("previous")).toBe(new URL(signaling.url).searchParams.get("viewer"));
+      expect(fallback.searchParams.get("viewer")).not.toBe(fallback.searchParams.get("previous"));
+      signaling.triggerClose(1000, "late");
+      peer.video.onclose?.();
+      sockets[1].triggerClose(1006, "");
+      expect(new URL(sockets[2].url).pathname).toBe("/ws");
+      expect(new URL(sockets[2].url).searchParams.get("previous")).toBe(fallback.searchParams.get("previous"));
+      sockets[2].open();
+      vi.advanceTimersByTime(6000);
+      expect(sockets).toHaveLength(3);
+      expect(onPipelineMetrics).toHaveBeenLastCalledWith(expect.objectContaining({
+        transportMode: "single-ws", ipFamily: null, rtcRttMs: null,
+      }));
+      expect(onReconnecting).not.toHaveBeenCalled();
+      client.disconnect();
+    },
+  );
+
+  it.each([
+    [1000, "Another connection took over this session"],
+    [1008, "Invalid session"],
+    [4001, "Session expired"],
+    [1011, "Authentication required"],
+  ] as const)("stops on signaling close %i even when the channel closes first", async (code, reason) => {
+    const { client, peer, open, signaling, sockets, onReconnecting, onDisconnected } = rtcSession();
+    await open();
+    peer.video.onclose?.();
+    vi.advanceTimersByTime(250);
+    signaling.triggerClose(code, reason);
+    vi.advanceTimersByTime(65_000);
+    expect(sockets).toHaveLength(1);
+    expect(onReconnecting).not.toHaveBeenCalled();
+    expect(onDisconnected).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(reason));
+    client.disconnect();
+  });
+
+  it("checks an opaque upgrade failure for an expired session before falling back", async () => {
+    const { client, signaling, sockets, onDisconnected } = rtcSession();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({ authenticated: false }) }));
+    signaling.triggerClose(1006, "");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sockets).toHaveLength(1);
+    expect(onDisconnected).toHaveBeenCalledWith(expect.stringContaining("Authentication required"));
+    client.disconnect();
+  });
+
+  it("stops negotiating on takeover and ignores pending ICE and SDP work", async () => {
+    const { client, peer, signaling, signal, sockets, onConnected, onDisconnected } = rtcSession();
+    const answer = deferred<void>();
+    peer.setRemoteDescription.mockReturnValue(answer.promise);
+    signaling.open();
+    await vi.advanceTimersByTimeAsync(0);
+    signal({ type: "answer", sdp: "remote" });
+    signal({ type: "ice_complete" });
+    await vi.advanceTimersByTimeAsync(0);
+    signaling.triggerClose(1000, "Another connection took over this session");
+    answer.resolve();
+    peer.control.open();
+    peer.video.open();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(peer.addIceCandidate).not.toHaveBeenCalled();
+    expect(onConnected).not.toHaveBeenCalled();
+    expect(sockets).toHaveLength(1);
+    expect(onDisconnected).toHaveBeenCalledOnce();
+    client.disconnect();
+  });
+
+  it("uses WSS in Auto on a browser without WebRTC, but keeps forced WebRTC exclusive", () => {
+    vi.stubGlobal("RTCPeerConnection", undefined);
+    const { client, sockets, onDisconnected } = socketSession({ webrtcEnabled: true });
+    client.connect();
+    expect(new URL(sockets[0].url).pathname).toBe("/ws/control");
+    client.setTransportPreference("webrtc");
+    expect(onDisconnected).toHaveBeenCalledWith(expect.stringContaining("unavailable"));
+    expect(sockets).toHaveLength(1);
+    client.disconnect();
+  });
+
+  it("retries forced WebRTC only and cancels the pending negotiation on disconnect", async () => {
+    const { client, sockets, signaling, peers, onReconnecting } = rtcSession({
+      transportPreference: "webrtc", rtcTimeoutMs: 100,
+    });
+    signaling.open();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(onReconnecting).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sockets.map((s) => new URL(s.url).pathname)).toEqual(["/ws/rtc", "/ws/rtc"]);
+    const pending = deferred<{ type: string; sdp: string }>();
+    peers[1].createOffer.mockReturnValue(pending.promise);
+    sockets[1].open();
+    client.disconnect();
+    pending.resolve({ type: "offer", sdp: "late" });
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(sockets[1].send).not.toHaveBeenCalled();
+    expect(peers[1].setLocalDescription).not.toHaveBeenCalled();
+    expect(sockets).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("uses WSS directly when disabled and reports a forced, unavailable transport", () => {
+    const { client, peers, sockets, onDisconnected } = rtcSession({ webrtcEnabled: false });
+    expect(peers).toHaveLength(0);
+    expect(new URL(sockets[0].url).pathname).toBe("/ws/control");
+    sockets[0].open();
+    client.setTransportPreference("webrtc");
+    expect(onDisconnected).toHaveBeenCalledWith(expect.stringContaining("disabled"));
+    expect(sockets).toHaveLength(1);
+    client.disconnect();
+  });
+
+  it("switches transports without reusing a viewer or accepting events from retired peers", async () => {
+    const { client, peers, sockets, onDisconnected, onStreamInfo } = rtcSession({ transportPreference: "wss" });
+    expect(peers).toHaveLength(0);
+    sockets[0].open();
+    const video = openVideo(sockets);
+    client.setTransportPreference("auto");
+    client.setTransportPreference("auto");
+    expect(sockets).toHaveLength(3);
+    expect(video.close).toHaveBeenCalledOnce();
+    const rtc = new URL(sockets[2].url);
+    expect(rtc.pathname).toBe("/ws/rtc");
+    expect(rtc.searchParams.get("previous")).toBe(new URL(sockets[0].url).searchParams.get("viewer"));
+    sockets[2].open();
+    await vi.advanceTimersByTimeAsync(0);
+    peers[0].control.open();
+    peers[0].video.open();
+    client.setTransportPreference("wss");
+    expect(peers[0].close).toHaveBeenCalledOnce();
+    expect(sockets[2].close).toHaveBeenCalledOnce();
+    const ws = new URL(sockets[3].url);
+    expect(ws.pathname).toBe("/ws/control");
+    expect(ws.searchParams.get("previous")).toBe(rtc.searchParams.get("viewer"));
+    sockets[2].triggerClose(1000, "stale");
+    peers[0].video.receive(0, makeStreamInfoBuffer());
+    expect(onStreamInfo).not.toHaveBeenCalled();
+    expect(onDisconnected).not.toHaveBeenCalled();
+    client.disconnect();
+    expect(vi.getTimerCount()).toBe(0);
+  });
 
   it("attaches on the same origin and keeps decoding, control and pointer pressure independent", () => {
     const { client, sockets, canvas, onStreamInfo, onPipelineMetrics, onDisconnected } = socketSession();

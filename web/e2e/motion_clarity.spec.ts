@@ -5,6 +5,8 @@ test("synthetic 4K stream at 75% retains coded pixels and fits viewport", async 
   test.skip(!process.env.MIRROR_MOTION_TOKEN || !process.env.MIRROR_MOTION_PORT || baseURL !== `http://127.0.0.1:${process.env.MIRROR_MOTION_PORT}`, "Use the dedicated synthetic-only motion configuration");
   const token = process.env.MIRROR_MOTION_TOKEN!;
   await page.addInitScript(() => {
+    // The frame and acknowledgement counters observe binary WebSocket packets.
+    localStorage.setItem("mirror.transportPreference.v1", "wss");
     // Synthetic session must never read or write the machine clipboard.
     Object.defineProperty(navigator, "clipboard", {
       value: { readText: async () => "", writeText: async () => {} },

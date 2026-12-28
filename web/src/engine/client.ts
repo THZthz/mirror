@@ -4,7 +4,6 @@ import type { EffectiveModifierMode } from "./keymap";
 import {
   COMMON_HEADER_LEN,
   decodeServerMessage,
-  encodeAttachVideoChannel,
   encodeClientCapabilities,
   encodeClipboardText,
   encodeDecodeAck,
@@ -25,6 +24,7 @@ import {
   type DisplayListPacket,
   type QualityPresetWire,
   type ResolutionScaleWire,
+  type ServerMessage,
   type StreamInfoPacket,
   type VideoCodecWire,
 } from "./protocol";
@@ -37,11 +37,24 @@ import {
   type RendererOptions,
   type VideoRenderer,
 } from "./renderer";
+import { RtcTransport } from "./transport/rtc";
+import {
+  shouldAutoReconnect,
+  type Channel,
+  type IpFamily,
+  type Transport,
+  type TransportEvents,
+  type TransportMode,
+  type TransportPreference,
+} from "./transport/types";
+import { WebSocketTransport } from "./transport/ws";
 
-export type TransportMode = "dual-ws" | "single-ws";
+export { TRANSPORT_PREFERENCES, shouldAutoReconnect, type TransportMode, type TransportPreference } from "./transport/types";
 
 export interface PipelineStats {
   transportMode: TransportMode | null;
+  ipFamily: IpFamily | null;
+  rtcRttMs: number | null;
   connectionProfile: ConnectionProfile;
   targetFps: number;
   capturePixelFormat: string;
@@ -56,6 +69,8 @@ export interface PipelineStats {
 
 export const DEFAULT_PIPELINE_STATS: Readonly<PipelineStats> = {
   transportMode: null,
+  ipFamily: null,
+  rtcRttMs: null,
   connectionProfile: "tunnel",
   targetFps: 60,
   capturePixelFormat: "pending",
@@ -89,12 +104,16 @@ export type ClientCapabilitiesSnapshot = ProbedVideoCapabilities;
 export interface MirrorClientOptions {
   canvas: HTMLCanvasElement;
   wsUrl?: string;
+  webrtcEnabled?: boolean;
+  transportPreference?: TransportPreference;
+  rtcTimeoutMs?: number;
   initialCodecPreference?: CodecPreferenceWire;
   initialCursorMode?: CursorMode;
   initialRendererOptions?: Partial<RendererOptions>;
   isInputPaused: () => boolean;
   getModifierMode?: () => EffectiveModifierMode;
   onToggleKeyboardMenu?: () => void;
+  onConnecting?: () => void;
   onConnected?: () => void;
   onReconnecting?: (attempt: number, delayMs: number, reason: string) => void;
   onDisconnected?: (reason: string) => void;
@@ -113,13 +132,6 @@ type ClipboardSyncResult = "sent" | "skipped" | "failed";
 
 const STATS_INTERVAL_MS = 500;
 const HEARTBEAT_PING_INTERVAL_MS = 2_000;
-const VIDEO_DEADLINES_MS = {
-  offer: 6_000,
-  attach: 5_000,
-  // Content discovery plus startup attempts for the available capture pixel formats.
-  firstFrame: 60_000,
-} as const;
-const CONTROL_CLOSE_GRACE_MS = 500;
 const MOVE_BACKPRESSURE_BYTES = 64 * 1024;
 
 const PASTE_SYNC_TIMEOUT_MS = 1500;
@@ -149,27 +161,8 @@ function codecFormat(codec: string): string {
     .replace(/^(avc1\.[\da-f]{4})[\da-f]{2}$/, "$1");
 }
 
-export function shouldAutoReconnect(code: number, reason: string, userClosed: boolean): boolean {
-  if (userClosed || code === 1000) return false;
-  const lower = reason.toLowerCase();
-  if (
-    code === 1008 ||
-    code === 4001 ||
-    code === 4003 ||
-    lower.includes("auth") ||
-    lower.includes("unauthorized") ||
-    lower.includes("forbidden") ||
-    lower.includes("permission") ||
-    lower.includes("declined") ||
-    lower.includes("screen recording")
-  ) {
-    return false;
-  }
-  return true;
-}
-
 /**
- * Framework-free streaming session client driving binary WSS, WebCodecs video decoding,
+ * Framework-free streaming session client driving binary WSS or WebRTC, WebCodecs video decoding,
  * WebGPU/Canvas2D rendering with physical-pixel alignment, capability negotiation,
  * clipboard sync, and keyboard and pointer capture.
  */
@@ -185,12 +178,8 @@ export class MirrorClient {
 
   private readonly decoder: MirrorVideoDecoder;
   private readonly inputCapture: InputCaptureController;
-  // All client traffic except the video attachment uses the control (or shared) socket.
-  private ws: WebSocket | null = null;
-  private videoWs: WebSocket | null = null;
-  private videoTimer: number | null = null;
-  private videoDeadline: keyof typeof VIDEO_DEADLINES_MS | null = null;
-  private offerRevoked = false;
+  private transport: Transport | null = null;
+  private transportPreference: TransportPreference;
   private previousViewer: string | null = null;
   private cursorMode: CursorMode;
   // Async clipboard and codec work belongs to one viewer registration.
@@ -256,6 +245,7 @@ export class MirrorClient {
 
   constructor(options: MirrorClientOptions) {
     this.options = options;
+    this.transportPreference = options.transportPreference ?? "auto";
     this.canvas = options.canvas;
     this.preferredCodec = options.initialCodecPreference ?? "auto";
     this.cursorMode = options.initialCursorMode ?? "local";
@@ -327,7 +317,7 @@ export class MirrorClient {
     this.inputCapture = new InputCaptureController({
       canvas: this.canvas,
       isPaused: options.isInputPaused,
-      isMoveBackpressured: () => (this.ws?.bufferedAmount ?? 0) > MOVE_BACKPRESSURE_BYTES,
+      isMoveBackpressured: () => (this.transport?.bufferedAmount ?? 0) > MOVE_BACKPRESSURE_BYTES,
       getModifierMode: options.getModifierMode,
       onToggleKeyboardMenu: options.onToggleKeyboardMenu,
       onEvent: (event) => {
@@ -372,201 +362,136 @@ export class MirrorClient {
       this.decoder.setRenderer(this.renderer);
     }
     this.previousViewer = null;
-    this.openSession("dual-ws");
+    this.openSession(this.preferredMode());
   }
 
-  private endpoint(channel: "control" | "video" | "single"): string {
-    const url = new URL(this.options.wsUrl ?? defaultWebSocketUrl(), globalThis.location?.href);
-    const base = url.pathname.replace(/\/control\/?$/, "").replace(/\/$/, "");
-    url.pathname = channel === "single" ? base : `${base}/${channel}`;
-    if (channel === "video") url.search = "";
-    else {
-      url.searchParams.set("viewer", this.viewerId);
-      if (this.previousViewer) url.searchParams.set("previous", this.previousViewer);
+  setTransportPreference(preference: TransportPreference): void {
+    if (this.transportPreference === preference) return;
+    this.transportPreference = preference;
+    if (this.transport || this.reconnectTimer !== null) {
+      this.reconnectAttempt = 0;
+      this.openSession(this.preferredMode());
     }
+  }
+
+  private preferredMode(): TransportMode {
+    if (this.transportPreference === "webrtc") return "webrtc";
+    if (this.transportPreference === "wss") return "dual-ws";
+    return this.options.webrtcEnabled && typeof RTCPeerConnection !== "undefined" ? "webrtc" : "dual-ws";
+  }
+
+  private endpoint(mode: TransportMode): string {
+    const url = new URL(this.options.wsUrl ?? defaultWebSocketUrl(), globalThis.location?.href);
+    const base = url.pathname.replace(/\/(control|rtc)\/?$/, "").replace(/\/$/, "");
+    url.pathname = base + (mode === "webrtc" ? "/rtc" : mode === "dual-ws" ? "/control" : "");
+    url.searchParams.set("viewer", this.viewerId);
+    if (this.previousViewer) url.searchParams.set("previous", this.previousViewer);
     return url.href;
   }
 
   private openSession(mode: TransportMode): void {
     this.clearReconnectTimer();
     this.abortConnection();
-    if (this.ws) {
+    if (this.transport) {
       this.stopTimers();
       this.inputCapture.detach();
-      this.closeSockets("client reconnect");
+      this.closeTransport("client reconnect");
       this.decoder.close();
       this.pendingStreamInfo = null;
     }
     this.connection = new AbortController();
     this.viewerId = crypto.randomUUID();
-    this.offerRevoked = false;
     this.closed = false;
+    this.options.onConnecting?.();
     if (!this.rendererReady) {
       void this.ensureRendererInitialized();
     }
     this.attachCanvasObservers();
     this.syncCanvasLayout();
 
-    const dual = mode === "dual-ws";
-    let ws: WebSocket;
-    try {
-      ws = new WebSocket(this.endpoint(dual ? "control" : "single"));
-    } catch {
-      if (dual) return this.openSession("single-ws");
-      this.sessionClosed(1006, "WebSocket unavailable");
-      return;
-    }
-    ws.binaryType = "arraybuffer";
-    this.ws = ws;
-    let opened = false;
-
-    ws.onopen = () => {
-      if (this.ws !== ws) return;
-      opened = true;
-      this.previousViewer = this.viewerId;
-      console.info("[mirror-engine] WebSocket connected", { mode });
-      this.clearReconnectTimer();
-      this.hasAnnouncedCapabilities = false;
-      this.lastProbedResolutionKey = null;
-      this.pendingStreamInfo = null;
-      this.hevc422BackpressureTimestamps = [];
-      this.framesInWindow = 0;
-      this.bytesInWindow = 0;
-      this.rxBytesInWindow = 0;
-      this.txBytesInWindow = 0;
-      this.rttMs = 0;
-      this.pendingAckSeqs.clear();
-      this.pipeline = { ...DEFAULT_PIPELINE_STATS, transportMode: dual ? null : mode };
-      this.decoder.setConnectionProfile(this.pipeline.connectionProfile);
-      this.lastStatsAt = performance.now();
-      this.sendBinary(encodeSetCursorMode(this.cursorMode));
-      this.inputCapture.attach();
-      this.startTimers();
-      void this.ensureCapabilitiesProbedForResolution(this.width, this.height);
-      this.emitDiagnosticsIfChanged();
-      if (dual) this.waitForVideo("offer");
-      this.options.onPipelineMetrics?.({ ...this.pipeline });
-      this.options.onConnected?.();
-    };
-
-    ws.onmessage = (event) => {
-      if (this.ws === ws && event.data instanceof ArrayBuffer) {
-        this.handleBinaryMessage(event.data, dual ? "control" : "single");
-      }
-    };
-
-    ws.onclose = (event) => {
-      if (this.ws !== ws) return;
-      // Browsers hide HTTP upgrade status and report a failed handshake as an abnormal close.
-      if (this.offerRevoked && event.code !== 1000) {
-        this.sessionClosed(1008, "Video offer revoked");
-        return;
-      }
-      if (dual && (!opened || this.videoDeadline === "attach") &&
-          shouldAutoReconnect(event.code, event.reason, this.closed)) {
-        this.openSession("single-ws");
-        return;
-      }
-      this.sessionClosed(event.code, event.reason);
-    };
-  }
-
-  private waitForVideo(deadline: keyof typeof VIDEO_DEADLINES_MS): void {
-    this.clearVideoTimer();
-    this.videoDeadline = deadline;
-    const control = this.ws;
-    const timer = window.setTimeout(() => {
-      if (this.ws !== control || this.videoTimer !== timer) return;
-      if (deadline === "firstFrame") {
-        this.sessionClosed(1011, "Timed out waiting for the first frame");
-      } else {
-        this.openSession("single-ws");
-      }
-    }, VIDEO_DEADLINES_MS[deadline]);
-    this.videoTimer = timer;
-  }
-
-  private videoFailed(code: number, reason: string): void {
-    const control = this.ws;
-    if (!control) return;
-    const attaching = this.videoDeadline === "attach";
-    this.offerRevoked = code === 1008 && /revoked|superseded|video attachment rejected/i.test(reason);
-    // Keep the control handler installed while the supervisor reports ownership or failure.
-    this.clearVideoTimer();
-    if (attaching) this.videoDeadline = "attach";
-    const timer = window.setTimeout(() => {
-      if (this.ws !== control || this.videoTimer !== timer) return;
-      if (attaching && !this.offerRevoked && (code === 1008 || shouldAutoReconnect(code, reason, this.closed))) {
-        this.openSession("single-ws");
-      } else {
+    const events: TransportEvents = {
+      onRegistered: () => { this.previousViewer = this.viewerId; },
+      onOpen: () => this.sessionOpened(mode),
+      onMessage: (packet, source) => this.handleBinaryMessage(packet, source),
+      onClose: (code, reason) => {
+        if (mode === "webrtc" && this.transportPreference === "auto" &&
+            shouldAutoReconnect(code, reason, this.closed)) {
+          this.openSession("dual-ws");
+          return;
+        }
         this.sessionClosed(code, reason);
-      }
-    }, CONTROL_CLOSE_GRACE_MS);
-    this.videoTimer = timer;
-  }
+      },
+    };
 
-  private clearVideoTimer(): void {
-    this.videoDeadline = null;
-    if (this.videoTimer !== null) {
-      window.clearTimeout(this.videoTimer);
-      this.videoTimer = null;
-    }
-  }
-
-  private attachVideo(token: Uint8Array): void {
-    if (!this.ws || this.videoWs || this.videoDeadline !== "offer") return;
-    this.waitForVideo("attach");
-    let video: WebSocket;
-    try {
-      video = new WebSocket(this.endpoint("video"));
-    } catch {
-      this.videoFailed(1006, "Video socket unavailable");
+    if (mode === "webrtc" && this.options.webrtcEnabled === false) {
+      this.sessionClosed(1008, "WebRTC is disabled on this host");
       return;
     }
-    video.binaryType = "arraybuffer";
-    this.videoWs = video;
-    video.onopen = () => {
-      if (this.videoWs !== video) return;
-      video.onopen = null;
-      const packet = encodeAttachVideoChannel(token);
-      try {
-        video.send(packet);
-        this.txBytesInWindow += packet.byteLength;
-        this.totalTxBytes += packet.byteLength;
-      } catch {
-        this.videoFailed(1006, "Video attachment failed");
-      }
-    };
-    video.onmessage = (event) => {
-      if (this.videoWs === video && event.data instanceof ArrayBuffer) {
-        this.handleBinaryMessage(event.data, "video");
-      }
-    };
-    video.onclose = (event) => {
-      if (this.videoWs !== video) return;
-      this.videoWs = null;
-      if (event.code === 1000) {
-        this.sessionClosed(event.code, event.reason);
+    try {
+      const url = this.endpoint(mode);
+      if (mode === "webrtc") {
+        this.transport = new RtcTransport(url, {
+          ...events,
+          onStats: (ipFamily, rtcRttMs) => {
+            this.pipeline.ipFamily = ipFamily;
+            this.pipeline.rtcRttMs = rtcRttMs;
+            this.options.onPipelineMetrics?.({ ...this.pipeline });
+          },
+        }, this.options.rtcTimeoutMs);
       } else {
-        this.videoFailed(event.code, event.reason);
+        this.transport = new WebSocketTransport(mode, url, {
+          ...events,
+          onFallback: () => this.openSession("single-ws"),
+          onAttachSent: (bytes) => this.recordSent(bytes),
+          onVideoAttached: () => {
+            this.pipeline.transportMode = "dual-ws";
+            this.options.onPipelineMetrics?.({ ...this.pipeline });
+          },
+        });
       }
-    };
-  }
-
-  private closeSockets(reason: string): void {
-    this.clearVideoTimer();
-    const sockets = [this.ws, this.videoWs];
-    this.ws = null;
-    this.videoWs = null;
-    for (const socket of sockets) {
-      if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
-        socket.close(1000, reason);
+    } catch {
+      if (mode === "dual-ws") return this.openSession("single-ws");
+      if (mode === "webrtc") {
+        if (this.transportPreference === "auto") return this.openSession("dual-ws");
+        this.sessionClosed(1008, "WebRTC unavailable in this browser");
+      } else {
+        this.sessionClosed(1006, "WebSocket unavailable");
       }
     }
+  }
+
+  private sessionOpened(mode: TransportMode): void {
+    console.info("[mirror-engine] Transport connected", { mode });
+    this.clearReconnectTimer();
+    this.hasAnnouncedCapabilities = false;
+    this.lastProbedResolutionKey = null;
+    this.pendingStreamInfo = null;
+    this.hevc422BackpressureTimestamps = [];
+    this.framesInWindow = 0;
+    this.bytesInWindow = 0;
+    this.rxBytesInWindow = 0;
+    this.txBytesInWindow = 0;
+    this.rttMs = 0;
+    this.pendingAckSeqs.clear();
+    this.pipeline = { ...DEFAULT_PIPELINE_STATS, transportMode: mode === "dual-ws" ? null : mode };
+    this.decoder.setConnectionProfile(this.pipeline.connectionProfile);
+    this.lastStatsAt = performance.now();
+    this.sendBinary(encodeSetCursorMode(this.cursorMode));
+    this.inputCapture.attach();
+    this.startTimers();
+    void this.ensureCapabilitiesProbedForResolution(this.width, this.height);
+    this.emitDiagnosticsIfChanged();
+    this.options.onPipelineMetrics?.({ ...this.pipeline });
+    this.options.onConnected?.();
+  }
+
+  private closeTransport(reason: string): void {
+    this.transport?.close(reason);
+    this.transport = null;
   }
 
   private sessionClosed(code: number, reason: string): void {
-    this.closeSockets("peer disconnected");
+    this.closeTransport("peer disconnected");
     this.abortConnection();
     this.stopTimers();
     this.detachCanvasObservers();
@@ -580,7 +505,7 @@ export class MirrorClient {
       this.clearReconnectTimer();
       this.reconnectTimer = window.setTimeout(() => {
         this.reconnectTimer = null;
-        if (!this.closed) this.openSession("dual-ws");
+        if (!this.closed) this.openSession(this.preferredMode());
       }, delayMs);
       this.options.onReconnecting?.(this.reconnectAttempt, delayMs, displayReason);
       return;
@@ -642,8 +567,7 @@ export class MirrorClient {
       this.renderer.backend === "webgpu" &&
       this.rendererReady &&
       !this.closed &&
-      this.ws &&
-      this.ws.readyState === WebSocket.OPEN
+      this.transport?.isOpen
     ) {
       this.requestKeyframe();
     }
@@ -659,7 +583,7 @@ export class MirrorClient {
 
   /**
    * Rebinds the rendering pipeline, ResizeObserver, and input listeners to a fresh <canvas>
-   * (using Canvas2D fallback) without tearing down the active WebSocket session.
+   * (using Canvas2D fallback) without tearing down the active streaming session.
    */
   rebindCanvas(nextCanvas: HTMLCanvasElement): void {
     if (this.closed) return;
@@ -681,7 +605,7 @@ export class MirrorClient {
 
     if (this.pendingStreamInfo) {
       this.flushPendingStreamInfo();
-    } else if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    } else if (this.transport?.isOpen) {
       this.requestKeyframe();
     }
   }
@@ -990,7 +914,7 @@ export class MirrorClient {
 
   /** Send macOS codes directly, independent of the viewer's physical keyboard layout. */
   sendRemoteShortcut(modifiers: readonly string[], key: string): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.transport?.isOpen) return;
     this.inputCapture.releaseIfActive();
     const chord = [...modifiers, key];
     for (const pressed of [true, false]) {
@@ -1036,7 +960,7 @@ export class MirrorClient {
     this.stopTimers();
     this.detachCanvasObservers();
     this.inputCapture.detach();
-    this.closeSockets("client disconnect");
+    this.closeTransport("client disconnect");
     this.pendingStreamInfo = null;
     this.framesInWindow = 0;
     this.bytesInWindow = 0;
@@ -1110,7 +1034,7 @@ export class MirrorClient {
     this.consecutiveDecodeErrors = 0;
     this.hevc422BackpressureTimestamps = [];
     this.configureDecoderWithFallback(info);
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.transport?.isOpen) {
       this.requestKeyframe();
     }
   }
@@ -1250,8 +1174,7 @@ export class MirrorClient {
         if (
           !this.closed &&
           this.rendererReady &&
-          this.ws &&
-          this.ws.readyState === WebSocket.OPEN
+          this.transport?.isOpen
         ) {
           this.requestKeyframe();
         }
@@ -1329,8 +1252,8 @@ export class MirrorClient {
 
   private handleBinaryMessage(
     buffer: ArrayBuffer,
-    source: "control" | "video" | "single" = "single",
-  ): void {
+    source: Channel = "single",
+  ): ServerMessage | undefined {
     this.rxBytesInWindow += buffer.byteLength;
     this.totalRxBytes += buffer.byteLength;
     let msg;
@@ -1344,17 +1267,9 @@ export class MirrorClient {
     const video = msg.type === "stream_info" || msg.type === "video_frame" ||
       msg.type === "video_channel_attached";
     if (source !== "single" && video !== (source === "video")) return;
-    if (source === "video" && this.videoDeadline === "attach") {
-      this.waitForVideo("firstFrame");
-      this.pipeline.transportMode = "dual-ws";
-      this.options.onPipelineMetrics?.({ ...this.pipeline });
-    }
     switch (msg.type) {
       case "video_channel_attached":
-        break;
-
       case "video_channel_offer":
-        if (source === "control") this.attachVideo(msg.token);
         break;
 
       case "stream_info": {
@@ -1438,7 +1353,6 @@ export class MirrorClient {
       }
 
       case "video_frame": {
-        if (source === "video") this.clearVideoTimer();
         const pkt = msg.packet;
         this.bytesInWindow += pkt.payload.byteLength;
         if (!this.rendererReady || !this.decoder.isConfigured()) {
@@ -1484,6 +1398,7 @@ export class MirrorClient {
         break;
       }
     }
+    return msg;
   }
 
   private retireFrame(timestamp: number): void {
@@ -1581,16 +1496,14 @@ export class MirrorClient {
   }
 
   private sendBinary(buf: ArrayBuffer): boolean {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
-    try {
-      this.ws.send(buf);
-    } catch (err) {
-      console.warn("[mirror-engine] WebSocket send failed", err);
-      return false;
-    }
-    this.txBytesInWindow += buf.byteLength;
-    this.totalTxBytes += buf.byteLength;
+    if (!this.transport?.send(buf)) return false;
+    this.recordSent(buf.byteLength);
     return true;
+  }
+
+  private recordSent(bytes: number): void {
+    this.txBytesInWindow += bytes;
+    this.totalTxBytes += bytes;
   }
 
   private startTimers(): void {
@@ -1617,7 +1530,7 @@ export class MirrorClient {
         txKbps,
         totalRxBytes: this.totalRxBytes,
         totalTxBytes: this.totalTxBytes,
-        rttMs: this.rttMs,
+        rttMs: this.rttMs || this.pipeline.rtcRttMs || 0,
         droppedFrames: this.droppedFrames,
         width: this.width,
         height: this.height,

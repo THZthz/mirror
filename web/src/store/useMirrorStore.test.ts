@@ -5,10 +5,12 @@ import {
   CONNECTION_PROFILE_STORAGE_KEY,
   CURSOR_MODE_STORAGE_KEY,
   TARGET_FPS_STORAGE_KEY,
+  TRANSPORT_PREFERENCE_STORAGE_KEY,
   getReconnectSyncPreferences,
   loadConnectionProfile,
   loadCursorMode,
   loadTargetFps,
+  loadTransportPreference,
   IMAGE_ENHANCEMENT_STORAGE_KEY,
   MAX_TRAFFIC_SAMPLES,
   MODIFIER_MODE_STORAGE_KEY,
@@ -77,6 +79,27 @@ describe("stream overrides", () => {
     storage.setItem(TARGET_FPS_STORAGE_KEY, "360");
     expect(loadConnectionProfile()).toBeNull();
     expect(loadTargetFps()).toBeNull();
+  });
+
+  it("persists valid transport preferences separately from host availability and the active link", () => {
+    const storage = createMemoryStorage();
+    vi.stubGlobal("localStorage", storage);
+    const store = useMirrorStore.getState();
+    expect(loadTransportPreference()).toBe("auto");
+    storage.setItem(TRANSPORT_PREFERENCE_STORAGE_KEY, "dual-ws");
+    expect(loadTransportPreference()).toBe("auto");
+    store.setWebrtcEnabled(true);
+    store.updateStats({ transportMode: "webrtc", ipFamily: "IPv6", rtcRttMs: 2 });
+    store.setStatus("connecting");
+    expect(useMirrorStore.getState().stats).toMatchObject({ transportMode: null, ipFamily: null, rtcRttMs: null });
+    for (const preference of ["webrtc", "wss", "auto"] as const) {
+      store.setTransportPreference(preference);
+      store.setTransportPreference("invalid" as "webrtc");
+      store.endSession();
+      expect(loadTransportPreference()).toBe(preference);
+      expect(useMirrorStore.getState()).toMatchObject({ transportPreference: preference, webrtcEnabled: true });
+    }
+    expect(storage.length).toBe(1);
   });
 
   it("defaults to local and remembers valid cursor preferences across sessions", () => {

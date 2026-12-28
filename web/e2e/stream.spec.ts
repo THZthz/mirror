@@ -76,8 +76,9 @@ function trackSockets(page: Page) {
   return { opened, closed };
 }
 
-async function prepareSyntheticViewer(page: Page): Promise<void> {
-  await page.addInitScript(() => {
+async function prepareSyntheticViewer(page: Page, transport: "wss" | "auto" = "wss"): Promise<void> {
+  await page.addInitScript((mode) => {
+    if (mode === "wss") localStorage.setItem("mirror.transportPreference.v1", mode);
     // Switching tabs can trigger clipboard sync. Keep the machine clipboard out of traces.
     Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
 
@@ -111,7 +112,7 @@ async function prepareSyntheticViewer(page: Page): Promise<void> {
       }
     }
     window.VideoDecoder = TrackedVideoDecoder as typeof VideoDecoder;
-  });
+  }, transport);
 }
 
 async function readFrameLeakMetrics(page: Page): Promise<FrameLeakMetrics> {
@@ -197,6 +198,54 @@ async function fetchSyntheticTelemetry(page: Page): Promise<SyntheticTelemetry> 
 async function closeGuardActive(page: Page): Promise<boolean> {
   return page.evaluate(() => !window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
 }
+
+test("streams over WebRTC in Auto and switches transports without logging out", async ({ page }) => {
+  await page.goto("/");
+  const canGather = await page.evaluate(async () => {
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    pc.createDataChannel("probe");
+    let found = false;
+    await new Promise<void>((resolve) => {
+      const timer = window.setTimeout(resolve, 1000);
+      pc.onicecandidate = (e) => {
+        if (e.candidate?.candidate) found = true;
+        if (!e.candidate) { window.clearTimeout(timer); resolve(); }
+      };
+      void pc.createOffer().then((o) => pc.setLocalDescription(o)).catch(() => resolve());
+    });
+    pc.close();
+    return found;
+  });
+  test.skip(!canGather, "Browser gathered no host ICE candidates in this environment");
+  const sockets = trackSockets(page);
+  await prepareSyntheticViewer(page, "auto");
+  await login(page);
+  const decoded = async () => (await readFrameLeakMetrics(page)).decodedFrames;
+  await expect.poll(decoded).toBeGreaterThan(5);
+  expect(sockets.opened).toEqual(["/ws/rtc"]);
+  expect(sockets.closed).toEqual([]);
+  await page.keyboard.press("KeyJ");
+  await expect.poll(async () => (await fetchSyntheticTelemetry(page)).input_events)
+    .toContainEqual({ type: "key", code: "KeyJ", pressed: true });
+
+  await ensureHudExpanded(page);
+  await page.getByRole("button", { name: "Settings" }).click();
+  const transport = page.getByRole("combobox", { name: "Transport" });
+  const pipeline = page.getByTestId("pipeline-status");
+  await expect(transport).toHaveValue("auto");
+  await expect(pipeline).toContainText("WebRTC");
+  await transport.selectOption("wss");
+  await expect(pipeline).toContainText("WSS (dual)");
+  await expect.poll(() => sockets.closed).toEqual(["/ws/rtc"]);
+  const wssFrames = await decoded();
+  await expect.poll(decoded).toBeGreaterThan(wssFrames + 5);
+  await transport.selectOption("webrtc");
+  await expect(pipeline).toContainText("WebRTC");
+  const rtcFrames = await decoded();
+  await expect.poll(decoded).toBeGreaterThan(rtcFrames + 5);
+  expect(sockets.opened).toEqual(["/ws/rtc", "/ws/control", "/ws/video", "/ws/rtc"]);
+  expect(await page.evaluate(() => localStorage.getItem("mirror.transportPreference.v1"))).toBe("webrtc");
+});
 
 test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
   test("logs in, decodes non-blank frames without VideoFrame leaks, and round-trips input", async ({
@@ -715,7 +764,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     expect(sockets.opened).toEqual(["/ws/unavailable", "/ws"]);
     await ensureHudExpanded(page);
     await page.getByRole("button", { name: "Settings" }).click();
-    await expect(page.getByTestId("pipeline-status")).toContainText("single-ws");
+    await expect(page.getByTestId("pipeline-status")).toContainText("WSS (single)");
   });
 
   test("streams over one socket when the video upgrade is rejected", async ({ page }) => {
@@ -725,7 +774,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await expect.poll(async () => (await readFrameLeakMetrics(page)).decodedFrames).toBeGreaterThan(5);
     await ensureHudExpanded(page);
     await page.getByRole("button", { name: "Settings" }).click();
-    await expect(page.getByTestId("pipeline-status")).toContainText("single-ws");
+    await expect(page.getByTestId("pipeline-status")).toContainText("WSS (single)");
   });
 
   for (const videoCode of [1008, 1006]) {
@@ -797,7 +846,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await ensureHudExpanded(page);
     await page.getByRole("button", { name: "Settings" }).click();
     await expect(page.getByRole("dialog")).toBeVisible();
-    await expect(page.getByTestId("pipeline-status")).toContainText("dual-ws");
+    await expect(page.getByTestId("pipeline-status")).toContainText("WSS (dual)");
     expect(firstSockets.opened).toEqual(["/ws/control", "/ws/video"]);
 
     // Opening the same host in a new tab reuses the authenticated session cookie.

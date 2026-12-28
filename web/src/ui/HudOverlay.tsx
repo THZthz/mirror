@@ -16,7 +16,7 @@ import {
 import { useMirrorStore } from "../store/useMirrorStore";
 import { observeFullscreen } from "./fullscreen";
 import { KeyboardMenu } from "./KeyboardMenu";
-import { PROFILE_LABELS, codecLabel, formatLatency, stageLatencies } from "./pipelineStatus";
+import { PROFILE_LABELS, codecLabel, formatLatency, stageLatencies, transportLabel } from "./pipelineStatus";
 
 export interface HostInputStatus {
   post_event_access: boolean | null;
@@ -183,6 +183,7 @@ export function HudOverlay({
   const mbps = (stats.bitrateKbps / 1000).toFixed(1);
   const targetMbps = (stats.activeBitrateKbps / 1000).toFixed(1);
   const profile = PROFILE_LABELS[stats.connectionProfile];
+  const transport = transportLabel(stats);
   const latency = stageLatencies(stats).map(({ label, value }) => `${label} ${value}`).join(" · ");
   const staleFrameSec =
     hostInputStatus?.capture?.last_fresh_age_ms !== null &&
@@ -243,6 +244,7 @@ export function HudOverlay({
             title={`${profile} · ${stats.targetFps} Hz · ${stats.capturePixelFormat} · ${mbps} / ${targetMbps} Mbps\n${latency} ms`}
           >
             {resolution}
+            {transport && <span className="text-[#A8C7FA]"> · {transport}</span>}
             <span className="hidden sm:inline">
               {" "}· {codecLabel(stats.videoCodec)}
               {isWebGpu && (

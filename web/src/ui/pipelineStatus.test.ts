@@ -24,9 +24,15 @@ const BASE_STATS: StreamStats = {
 };
 
 describe("buildPipelineStatus", () => {
-  it.each(["dual-ws", "single-ws"] as const)("shows the active %s transport", (transportMode) => {
-    const model = buildPipelineStatus(null, { ...BASE_STATS, transportMode });
-    expect(model.connection).toBe(`Wired LAN · 90 Hz · ${transportMode}`);
+  it.each([
+    ["dual-ws", null, "WSS (dual)"],
+    ["single-ws", null, "WSS (single)"],
+    ["webrtc", null, "WebRTC"],
+    ["webrtc", "IPv6", "WebRTC IPv6"],
+    ["webrtc", "IPv4", "WebRTC IPv4"],
+  ] as const)("shows the active %s transport with family %s", (transportMode, ipFamily, label) => {
+    const model = buildPipelineStatus(null, { ...BASE_STATS, transportMode, ipFamily });
+    expect(model.connection).toBe(`Wired LAN · 90 Hz · ${label}`);
   });
 
   it("uses the active codec and link for average and peak labels", () => {

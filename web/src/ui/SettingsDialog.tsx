@@ -14,6 +14,7 @@ import {
   CONNECTION_PROFILES,
   MODIFIER_MAP_SETTINGS,
   TARGET_FPS_OPTIONS,
+  TRANSPORT_PREFERENCES,
   resolveModifierMode,
   type CodecPreferenceWire,
   type ResolutionScaleWire,
@@ -100,6 +101,10 @@ export function SettingsDialog({
 }: SettingsDialogProps) {
   const open = useMirrorStore((s) => s.settingsOpen);
   const setOpen = useMirrorStore((s) => s.setSettingsOpen);
+  const transport = useMirrorStore((s) => s.transportPreference);
+  const setTransport = useMirrorStore((s) => s.setTransportPreference);
+  const webrtcEnabled = useMirrorStore((s) => s.webrtcEnabled);
+  const rtcAvailable = webrtcEnabled && typeof RTCPeerConnection !== "undefined";
   const profileOverride = useMirrorStore((s) => s.connectionProfileOverride);
   const fpsOverride = useMirrorStore((s) => s.targetFpsOverride);
   const setConnectionProfile = useMirrorStore((s) => s.setConnectionProfile);
@@ -238,7 +243,7 @@ export function SettingsDialog({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3 text-xs font-medium">
+              <div className="grid grid-cols-2 gap-3 text-xs font-medium sm:grid-cols-3">
                 <label>
                   Connection Profile
                   <select
@@ -272,6 +277,28 @@ export function SettingsDialog({
                     ))}
                   </select>
                 </label>
+                <label className="col-span-2 sm:col-span-1">
+                  Transport
+                  <select
+                    className={selectClass}
+                    value={transport}
+                    aria-describedby="transport-help"
+                    onChange={(event) => {
+                      const preference = TRANSPORT_PREFERENCES.find((p) => p === event.target.value);
+                      if (preference) setTransport(preference);
+                    }}
+                  >
+                    <option value="auto">Auto</option>
+                    <option value="webrtc" disabled={!rtcAvailable}>WebRTC</option>
+                    <option value="wss">WSS</option>
+                  </select>
+                </label>
+                <p id="transport-help" className="col-span-full text-[11px] font-normal text-[#C4C7C5]">
+                  {rtcAvailable
+                    ? "Auto tries WebRTC first, then WSS."
+                    : "WebRTC is unavailable. Auto uses WSS."}
+                  {" "}Changing transport reconnects the stream.
+                </p>
               </div>
 
               {/* Resolution Scale (Material 3 Segmented Button) */}

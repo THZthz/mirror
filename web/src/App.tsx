@@ -30,6 +30,7 @@ export function App() {
   const confirmBeforeUnload = useMirrorStore((s) => s.confirmBeforeUnload);
   const keyboardLocked = useMirrorStore((s) => s.keyboardLocked);
   const setStatus = useMirrorStore((s) => s.setStatus);
+  const setWebrtcEnabled = useMirrorStore((s) => s.setWebrtcEnabled);
   const endSession = useMirrorStore((s) => s.endSession);
   const setLastError = useMirrorStore((s) => s.setLastError);
   const setDisplayList = useMirrorStore((s) => s.setDisplayList);
@@ -54,9 +55,11 @@ export function App() {
         if (!resp.ok || cancelled) return;
         const body = (await resp.json()) as {
           authenticated?: boolean;
+          webrtcEnabled?: boolean;
           totp_required?: boolean;
         };
         if (!cancelled) {
+          setWebrtcEnabled(body.webrtcEnabled === true);
           setTotpRequired(Boolean(body.totp_required));
           if (body.authenticated) {
             setStatus("connecting");
@@ -70,7 +73,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [setStatus]);
+  }, [setStatus, setWebrtcEnabled]);
 
   const sessionActive = status === "connecting" || status === "connected";
 
@@ -115,6 +118,8 @@ export function App() {
     const initialState = useMirrorStore.getState();
     const client = new MirrorClient({
       canvas,
+      webrtcEnabled: initialState.webrtcEnabled,
+      transportPreference: initialState.transportPreference,
       initialCodecPreference: initialState.codecPreference,
       initialCursorMode: initialState.cursorMode,
       initialRendererOptions: {
@@ -124,6 +129,7 @@ export function App() {
       isInputPaused: () => isInputPaused(useMirrorStore.getState()),
       getModifierMode: () => resolveModifierMode(useMirrorStore.getState().modifierMode),
       onToggleKeyboardMenu: () => useMirrorStore.getState().setKeyboardMenuOpen(true),
+      onConnecting: () => setStatus("connecting"),
       onConnected: () => {
         setLastError(null);
         setStatus("connected");
@@ -188,6 +194,9 @@ export function App() {
     clientRef.current = client;
     // Release remote input before local controls take focus or the mapping changes.
     const unsubscribe = useMirrorStore.subscribe((state, previous) => {
+      if (state.transportPreference !== previous.transportPreference) {
+        client.setTransportPreference(state.transportPreference);
+      }
       if (state.cursorMode !== previous.cursorMode) {
         client.setCursorMode(state.cursorMode);
       }

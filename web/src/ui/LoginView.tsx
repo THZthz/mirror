@@ -33,6 +33,9 @@ export function LoginView({ totpRequired = false }: LoginViewProps) {
   const lastError = useMirrorStore((s) => s.lastError);
   const setStatus = useMirrorStore((s) => s.setStatus);
   const setLastError = useMirrorStore((s) => s.setLastError);
+  const transportPreference = useMirrorStore((s) => s.transportPreference);
+  const setTransportPreference = useMirrorStore((s) => s.setTransportPreference);
+  const setWebrtcEnabled = useMirrorStore((s) => s.setWebrtcEnabled);
 
   const canSubmit = Boolean(password.trim()) && (!totpRequired || totpCode.length === 6);
 
@@ -65,6 +68,8 @@ export function LoginView({ totpRequired = false }: LoginViewProps) {
         return;
       }
 
+      const session = await resp.json().catch(() => null);
+      if (typeof session?.webrtcEnabled === "boolean") setWebrtcEnabled(session.webrtcEnabled);
       setPassword("");
       setTotpCode("");
       setStatus("connecting");
@@ -162,7 +167,18 @@ export function LoginView({ totpRequired = false }: LoginViewProps) {
                 strokeWidth={2}
                 aria-hidden="true"
               />
-              <span>{lastError}</span>
+              <div>
+                {lastError}
+                {transportPreference === "webrtc" && (
+                  <button
+                    type="button"
+                    className="mt-1 block font-medium underline"
+                    onClick={() => setTransportPreference("auto")}
+                  >
+                    Switch from WebRTC to Auto
+                  </button>
+                )}
+              </div>
             </div>
           )}
 

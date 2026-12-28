@@ -5,6 +5,7 @@ import {
   DEFAULT_PIPELINE_STATS,
   DEFAULT_RENDERER_OPTIONS,
   TARGET_FPS_OPTIONS,
+  TRANSPORT_PREFERENCES,
   MODIFIER_MAP_SETTINGS,
   renderDiagnosticsEqual,
   type ClientStatsSnapshot,
@@ -17,6 +18,7 @@ import {
   type ResolutionScaleWire,
   type ScalingMode,
   type TargetFps,
+  type TransportPreference,
 } from "../engine";
 
 export type ConnectionStatus = "disconnected" | "authenticating" | "connecting" | "connected";
@@ -24,6 +26,7 @@ export type QualityPreset = "low" | "medium" | "high";
 export type KeyboardLockState = "inactive" | "locked" | "unsupported" | "failed";
 
 export const CONNECTION_PROFILE_STORAGE_KEY = "mirror.connectionProfile.v1";
+export const TRANSPORT_PREFERENCE_STORAGE_KEY = "mirror.transportPreference.v1";
 export const CURSOR_MODE_STORAGE_KEY = "mirror.cursorMode.v1";
 export const TARGET_FPS_STORAGE_KEY = "mirror.targetFps.v1";
 export const IMAGE_ENHANCEMENT_STORAGE_KEY = "mirror.imageEnhancement.v1";
@@ -49,6 +52,11 @@ function savePreference(key: string, value: string | number | boolean): void {
 export function loadConnectionProfile(): ConnectionProfile | null {
   const saved = readPreference(CONNECTION_PROFILE_STORAGE_KEY);
   return CONNECTION_PROFILES.find((profile) => profile === saved) ?? null;
+}
+
+export function loadTransportPreference(): TransportPreference {
+  const saved = readPreference(TRANSPORT_PREFERENCE_STORAGE_KEY);
+  return TRANSPORT_PREFERENCES.find((preference) => preference === saved) ?? "auto";
 }
 
 export function loadCursorMode(): CursorMode {
@@ -168,6 +176,8 @@ export interface ProbedCapabilities {
 interface MirrorState {
   status: ConnectionStatus;
   lastError: string | null;
+  webrtcEnabled: boolean;
+  transportPreference: TransportPreference;
   connectionProfileOverride: ConnectionProfile | null;
   targetFpsOverride: TargetFps | null;
   qualityPreset: QualityPreset;
@@ -195,6 +205,8 @@ interface MirrorState {
   setStatus: (status: ConnectionStatus) => void;
   endSession: (lastError?: string | null) => void;
   setLastError: (error: string | null) => void;
+  setWebrtcEnabled: (enabled: boolean) => void;
+  setTransportPreference: (preference: TransportPreference) => void;
   setConnectionProfile: (profile: ConnectionProfile) => void;
   setTargetFps: (fps: TargetFps) => void;
   setQualityPreset: (preset: QualityPreset) => void;
@@ -261,6 +273,8 @@ const initialSessionState = {
 
 export const useMirrorStore = create<MirrorState>((set) => ({
   ...initialSessionState,
+  webrtcEnabled: false,
+  transportPreference: loadTransportPreference(),
   connectionProfileOverride: loadConnectionProfile(),
   targetFpsOverride: loadTargetFps(),
   qualityPreset: "medium",
@@ -275,10 +289,16 @@ export const useMirrorStore = create<MirrorState>((set) => ({
   setStatus: (status) => set((state) => status === "connected" ? { status } : {
     status,
     keyboardMenuOpen: false,
-    stats: { ...state.stats, transportMode: null },
+    stats: { ...state.stats, transportMode: null, ipFamily: null, rtcRttMs: null },
   }),
   endSession: (lastError = null) => set({ ...initialSessionState, lastError }),
   setLastError: (lastError) => set({ lastError }),
+  setWebrtcEnabled: (webrtcEnabled) => set({ webrtcEnabled }),
+  setTransportPreference: (transportPreference) => {
+    if (!TRANSPORT_PREFERENCES.includes(transportPreference)) return;
+    savePreference(TRANSPORT_PREFERENCE_STORAGE_KEY, transportPreference);
+    set({ transportPreference });
+  },
   setConnectionProfile: (profile) => {
     if (!CONNECTION_PROFILES.includes(profile)) return;
     savePreference(CONNECTION_PROFILE_STORAGE_KEY, profile);

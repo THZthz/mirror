@@ -23,6 +23,12 @@ export function formatLatency(ms: number): string {
   return ms.toFixed(ms < 10 ? 2 : 1);
 }
 
+export function transportLabel({ transportMode, ipFamily }: StreamStats): string | null {
+  if (!transportMode) return null;
+  if (transportMode === "webrtc") return ipFamily ? `WebRTC ${ipFamily}` : "WebRTC";
+  return "WSS";
+}
+
 export function stageLatencies(stats: StreamStats) {
   return [
     { label: "Encode", value: formatLatency(stats.encodeMs) },
@@ -76,9 +82,11 @@ export function buildPipelineStatus(
   const sourceDims = srcW > 0 && srcH > 0 ? `${srcW}×${srcH}` : null;
   const isWebGpu = diagnostics?.backend === "webgpu";
   const cs = diagnostics?.frameColorSpace;
+  const transport = stats.transportMode === "dual-ws" ? "WSS (dual)" :
+    stats.transportMode === "single-ws" ? "WSS (single)" : transportLabel(stats);
 
   return {
-    connection: [PROFILE_LABELS[stats.connectionProfile], `${stats.targetFps} Hz`, stats.transportMode]
+    connection: [PROFILE_LABELS[stats.connectionProfile], `${stats.targetFps} Hz`, transport]
       .filter(Boolean).join(" · "),
     capturePixelFormat: stats.capturePixelFormat,
     activeBitrate: bitratePair(stats.activeBitrateKbps, stats.activeMaxBitrateKbps),
