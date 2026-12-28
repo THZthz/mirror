@@ -521,8 +521,9 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     }
   });
 
-  test("follows cursor shape and visibility, switches capture live and restores the preference", async ({ page }) => {
+  test("keeps the local cursor visible, switches capture live and restores the preference", async ({ page }) => {
     await prepareSyntheticViewer(page);
+    const control = page.waitForEvent("websocket", (socket) => new URL(socket.url()).pathname === "/ws/control");
     await login(page);
     const canvas = page.locator("canvas");
     const settings = page.getByRole("button", { name: "Settings", exact: true });
@@ -540,11 +541,19 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await expect(canvas).toHaveCSS("cursor", "text");
     await move(0.75, 0.5);
     await expect(canvas).toHaveCSS("cursor", "pointer");
-    await move(0.75, 0.95);
-    await expect(canvas).toHaveCSS("cursor", "none");
-    // Stay in the hidden strip so the host has no new cursor state to send.
-    await move(0.7, 0.95);
+    // The lower left reports a hidden text cursor. Wait for that packet before checking the pointer.
+    const hidden = (await control).waitForEvent("framereceived", ({ payload }) =>
+      typeof payload !== "string" && payload[1] === MessageType.CursorState && payload[2] === 0,
+    );
+    await move(0.25, 0.95);
+    await hidden;
+    // Allow a paint after the WebSocket event without moving the mouse again.
+    await page.evaluate(() => new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    }));
     await expect(canvas).toHaveCSS("cursor", "pointer");
+    await move(0.25, 0.5);
+    await expect(canvas).toHaveCSS("cursor", "text");
     await ensureHudExpanded(page);
     await settings.click();
     await expect(local).toHaveAttribute("aria-pressed", "true");

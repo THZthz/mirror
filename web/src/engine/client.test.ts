@@ -125,21 +125,35 @@ describe("MirrorClient cursor and pointer transport", () => {
     client.setCursorMode("local");
     client.setCursorMode("local");
     expect(packets).toEqual([encodeSetCursorMode("embedded"), encodeSetCursorMode("local")]);
-    CSS_CURSORS.forEach((css, cssKind) => {
-      client["handleBinaryMessage"](state(0n, true, cssKind));
-      if (cssKind !== 0) expect(onCursorChange).toHaveBeenLastCalledWith(css);
-    });
+    client["handleBinaryMessage"](state(0n, true, 1));
     client.setCursorMode("embedded");
     expect(packets.at(-1)).toEqual(encodeSetCursorMode("embedded"));
+    client["handleBinaryMessage"](state(0n, true, 2));
     client["handleBinaryMessage"](state(0n, false));
-    expect(onCursorChange).toHaveBeenLastCalledWith("default");
+    expect(onCursorChange.mock.calls).toEqual([["text"], ["default"]]);
     client.connect();
     open();
     expect(packets.at(-1)).toEqual(encodeSetCursorMode("embedded"));
     client.disconnect();
   });
 
-  it("renders custom hotspots, visibility and cache hits and drops image references on close", () => {
+  it("applies visible CSS cursors and ignores hidden states and the none keyword", () => {
+    const { client, onCursorChange } = openSession();
+    client["handleBinaryMessage"](state(0n, false, 1));
+    client["handleBinaryMessage"](state(0n, true, 11));
+    expect(onCursorChange).not.toHaveBeenCalled();
+
+    CSS_CURSORS.forEach((_, cssKind) => {
+      client["handleBinaryMessage"](state(0n, true, cssKind));
+      client["handleBinaryMessage"](state(0n, false));
+    });
+    expect(onCursorChange.mock.calls).toEqual(
+      CSS_CURSORS.filter((css) => css !== "default" && css !== "none").map((css) => [css]),
+    );
+    client.disconnect();
+  });
+
+  it("keeps custom hotspots visible across hidden states and drops image references on close", () => {
     const { client, packets, ws, open, onCursorChange } = openSession();
     expect(packets).toEqual([encodeSetCursorMode("local")]);
     const id = 0xffffffffffffffffn;
@@ -147,8 +161,10 @@ describe("MirrorClient cursor and pointer transport", () => {
     expect(onCursorChange).not.toHaveBeenCalled();
     client["handleBinaryMessage"](state(id));
     client["handleBinaryMessage"](state(id, false));
+    client["handleBinaryMessage"](state(0n, false, 1));
+    client["handleBinaryMessage"](state(0n, true, 11));
     client["handleBinaryMessage"](state(id));
-    expect(onCursorChange.mock.calls).toEqual([[custom], ["none"], [custom]]);
+    expect(onCursorChange.mock.calls).toEqual([[custom]]);
     ws.onclose?.({ code: 1000, reason: "", wasClean: true } as CloseEvent);
     expect(onCursorChange).toHaveBeenLastCalledWith("default");
     client.connect();
@@ -161,11 +177,13 @@ describe("MirrorClient cursor and pointer transport", () => {
     expect(onCursorChange).toHaveBeenLastCalledWith("default");
   });
 
-  it("refreshes recency on hidden references and evicts the least recently used shape", () => {
-    const { client, onCursorChange } = openSession();
+  it.each(["local", "embedded"] as const)("refreshes hidden shape references in %s mode before LRU eviction", (mode) => {
+    const { client, onCursorChange } = openSession({ initialCursorMode: mode });
     for (let i = 1; i <= CURSOR_CACHE_SIZE; i++) client["handleBinaryMessage"](image(BigInt(i)));
     client["handleBinaryMessage"](state(1n, false));
+    expect(onCursorChange).not.toHaveBeenCalled();
     client["handleBinaryMessage"](image(BigInt(CURSOR_CACHE_SIZE + 1)));
+    client.setCursorMode("local");
     client["handleBinaryMessage"](state(1n));
     expect(onCursorChange).toHaveBeenLastCalledWith(custom);
     client["handleBinaryMessage"](state(2n));
@@ -173,72 +191,25 @@ describe("MirrorClient cursor and pointer transport", () => {
     client.disconnect();
   });
 
-  it.each(["pointermove", "pointerrawupdate", "pointerenter", "mouseenter"])(
-    "restores the last visible cursor once on %s without waiting for the socket",
-    (type) => {
-      const canvas = createTestCanvas();
-      if (type === "pointerrawupdate") Object.assign(canvas, { onpointerrawupdate: null });
-      const { client, ws, packets, onCursorChange } = openSession({ canvas });
-      Object.assign(ws, { bufferedAmount: 65537 });
-      const interact = () => canvas.dispatchEvent(Object.assign(new Event(type), { clientX: 25, clientY: 50 }));
-      client["handleBinaryMessage"](image(1n));
-      client["handleBinaryMessage"](state(1n));
-      client["handleBinaryMessage"](state(0n, false, 1));
-      interact();
-      interact();
-      expect(onCursorChange.mock.calls).toEqual([[custom], ["none"], [custom]]);
-      expect(packets).toEqual([encodeSetCursorMode("local")]);
-
-      client["handleBinaryMessage"](state(0n, true, 2));
-      client["handleBinaryMessage"](state(0n, false));
-      expect(onCursorChange).toHaveBeenLastCalledWith("none");
-      interact();
-      expect(onCursorChange).toHaveBeenLastCalledWith("pointer");
-      client.disconnect();
-    },
-  );
-
-  it("restores the cursor on window focus, page visibility and returning from a local dialog", () => {
-    const { client, win, onCursorChange } = openSession();
-    client["handleBinaryMessage"](state(0n, false));
-    win.dispatchEvent(new Event("focus"));
-    expect(onCursorChange.mock.calls).toEqual([["none"], ["default"]]);
-
-    client["handleBinaryMessage"](state(0n, true, 1));
-    client["handleBinaryMessage"](state(0n, false));
-    Object.assign(document, { hidden: true });
-    document.dispatchEvent(new Event("visibilitychange"));
-    expect(onCursorChange).toHaveBeenLastCalledWith("none");
-    Object.assign(document, { hidden: false });
-    document.dispatchEvent(new Event("visibilitychange"));
-    expect(onCursorChange).toHaveBeenLastCalledWith("text");
-    win.dispatchEvent(new Event("focus"));
-    expect(onCursorChange.mock.calls.slice(2)).toEqual([["text"], ["none"], ["text"]]);
-    client["handleBinaryMessage"](state(0n, false));
-    client.focusInput();
-    expect(onCursorChange).toHaveBeenLastCalledWith("text");
-    client.disconnect();
-  });
-
-  it("resets the fallback across mode changes and ignores activity and host updates while embedded", () => {
+  it("keeps the text cursor during typing and waits for a visible shape after switching back to local", () => {
     const { client, canvas, win, onCursorChange } = openSession();
     client["handleBinaryMessage"](state(0n, true, 1));
-    client["handleBinaryMessage"](state(0n, false));
+    client["handleBinaryMessage"](state(0n, false, 2));
+    canvas.dispatchEvent(Object.assign(new Event("pointermove"), { clientX: 25, clientY: 50 }));
+    client["handleBinaryMessage"](state(0n, false, 2));
+    win.dispatchEvent(new Event("focus"));
+    expect(onCursorChange.mock.calls).toEqual([["text"]]);
+
     client.setCursorMode("embedded");
     client["handleBinaryMessage"](state(0n, true, 2));
-    client["handleBinaryMessage"](state(0n, false));
-    canvas.dispatchEvent(new Event("pointerenter"));
-    win.dispatchEvent(new Event("focus"));
-    expect(onCursorChange.mock.calls).toEqual([["text"], ["none"], ["default"]]);
-
     client.setCursorMode("local");
-    client["handleBinaryMessage"](state(0n, false));
-    canvas.dispatchEvent(new Event("pointerenter"));
-    expect(onCursorChange.mock.calls.slice(3)).toEqual([["none"], ["default"]]);
+    client["handleBinaryMessage"](state(0n, false, 1));
+    client["handleBinaryMessage"](state(0n, true, 2));
+    expect(onCursorChange.mock.calls).toEqual([["text"], ["default"], ["pointer"]]);
     client.disconnect();
   });
 
-  it("restores hidden cursors on same-format stream restarts and keeps cached shapes", () => {
+  it("keeps the visible cursor and cached shapes across same-format stream restarts", () => {
     const { client, onCursorChange } = openSession();
     controlledDecoder();
     client["handleBinaryMessage"](makeStreamInfoBuffer(), "video");
@@ -246,30 +217,23 @@ describe("MirrorClient cursor and pointer transport", () => {
     client["handleBinaryMessage"](state(1n), "control");
     client["handleBinaryMessage"](state(0n, false), "control");
     client["handleBinaryMessage"](makeStreamInfoBuffer(), "video");
-    expect(onCursorChange.mock.calls).toEqual([[custom], ["none"], [custom]]);
+    expect(onCursorChange.mock.calls).toEqual([[custom]]);
     client["handleBinaryMessage"](state(0n, true, 1), "control");
     client["handleBinaryMessage"](state(1n), "control");
     expect(onCursorChange).toHaveBeenLastCalledWith(custom);
     client.disconnect();
   });
 
-  it("restores on canvas replacement and listens only for entry on the replacement", () => {
-    const { client, canvas, onCursorChange } = openSession();
-    const next = createTestCanvas();
+  it("keeps the visible cursor when replacing the canvas", () => {
+    const { client, onCursorChange } = openSession();
     client["handleBinaryMessage"](state(0n, true, 2));
     client["handleBinaryMessage"](state(0n, false));
-    client.rebindCanvas(next);
-    expect(onCursorChange).toHaveBeenLastCalledWith("pointer");
-    client["handleBinaryMessage"](state(0n, false));
-    canvas.dispatchEvent(new Event("pointerenter"));
-    canvas.dispatchEvent(new Event("mouseenter"));
-    expect(onCursorChange).toHaveBeenLastCalledWith("none");
-    next.dispatchEvent(new Event("pointerenter"));
-    expect(onCursorChange).toHaveBeenLastCalledWith("pointer");
+    client.rebindCanvas(createTestCanvas());
+    expect(onCursorChange.mock.calls).toEqual([["pointer"]]);
     client.disconnect();
   });
 
-  it("restores on WebGPU fallback that reuses the same canvas", async () => {
+  it("keeps the default cursor on WebGPU fallback that reuses the same canvas", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(WebGpuVideoRenderer, "isSupported").mockReturnValue(true);
     vi.spyOn(WebGpuVideoRenderer.prototype, "init").mockRejectedValue(new Error("no adapter"));
@@ -277,7 +241,7 @@ describe("MirrorClient cursor and pointer transport", () => {
     client["handleBinaryMessage"](state(0n, false));
     await client["rendererInitPromise"];
     expect(client.getRenderDiagnostics().backend).toBe("canvas2d");
-    expect(onCursorChange.mock.calls).toEqual([["none"], ["default"]]);
+    expect(onCursorChange).not.toHaveBeenCalled();
     client.disconnect();
   });
 

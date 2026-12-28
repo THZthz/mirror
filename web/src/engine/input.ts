@@ -86,7 +86,6 @@ export interface InputCaptureOptions {
   onEvent: (event: ClientInputEvent) => void;
   isPaused: () => boolean;
   isMoveBackpressured?: () => boolean;
-  onCursorActivity?: () => void;
   getModifierMode?: () => EffectiveModifierMode;
   /** Reserve Ctrl+Alt+Shift+K for the local keyboard menu. */
   onToggleKeyboardMenu?: () => void;
@@ -106,7 +105,6 @@ export class InputCaptureController {
   private readonly onEvent: (event: ClientInputEvent) => void;
   private readonly isPaused: () => boolean;
   private readonly isMoveBackpressured: () => boolean;
-  private readonly onCursorActivity: () => void;
   private readonly getModifierMode: () => EffectiveModifierMode;
   private readonly onToggleKeyboardMenu?: () => void;
   private readonly onBeforePaste?: () => Promise<boolean | void>;
@@ -140,7 +138,6 @@ export class InputCaptureController {
     this.onEvent = options.onEvent;
     this.isPaused = options.isPaused;
     this.isMoveBackpressured = options.isMoveBackpressured ?? (() => false);
-    this.onCursorActivity = options.onCursorActivity ?? (() => {});
     this.getModifierMode = options.getModifierMode ?? (() => "passthrough");
     this.onToggleKeyboardMenu = options.onToggleKeyboardMenu;
     this.onBeforePaste = options.onBeforePaste;
@@ -189,8 +186,6 @@ export class InputCaptureController {
     this.moveEvent = "onpointerrawupdate" in window || "onpointerrawupdate" in this.canvas
       ? "pointerrawupdate" : "pointermove";
     this.canvas.addEventListener(this.moveEvent, this.handlePointerMove);
-    this.canvas.addEventListener("pointerenter", this.onCursorActivity);
-    this.canvas.addEventListener("mouseenter", this.onCursorActivity);
     if (typeof ResizeObserver !== "undefined") {
       this.rectObserver = new ResizeObserver(this.invalidateCanvasRect);
       this.rectObserver.observe(this.canvas);
@@ -209,8 +204,6 @@ export class InputCaptureController {
     this.rectObserver = null;
     this.invalidateCanvasRect();
     this.canvas.removeEventListener(this.moveEvent, this.handlePointerMove);
-    this.canvas.removeEventListener("pointerenter", this.onCursorActivity);
-    this.canvas.removeEventListener("mouseenter", this.onCursorActivity);
     this.canvas.removeEventListener("pointerdown", this.handlePointerDown);
     this.canvas.removeEventListener("pointerup", this.handlePointerUp);
     this.canvas.removeEventListener("pointercancel", this.handlePointerCancel);
@@ -490,7 +483,6 @@ export class InputCaptureController {
   }
 
   private handlePointerMove = (event: Event): void => {
-    this.onCursorActivity();
     if (this.paused()) return;
     const e = event as PointerEvent;
     const pointer = this.activePointers.get(e.pointerId);
@@ -722,7 +714,6 @@ export class InputCaptureController {
   };
 
   private handleFocus = (): void => {
-    this.onCursorActivity();
     if (!this.paused()) {
       this.focusInputTarget();
       this.onFocusSyncClipboard?.();
@@ -731,6 +722,5 @@ export class InputCaptureController {
 
   private handleVisibilityChange = (): void => {
     if (document.hidden) this.loseKeyboardOwnership();
-    else this.onCursorActivity();
   };
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   MirrorClient,
   resolveModifierMode,
@@ -234,8 +234,8 @@ export function App() {
     endSession,
   ]);
 
-  // Rebind before paint so a replacement canvas never displays stale hidden cursor CSS.
-  useLayoutEffect(() => {
+  // Rebind the replacement canvas for Canvas2D fallback without reconnecting.
+  useEffect(() => {
     if (canvasKey === appliedCanvasKeyRef.current) {
       return;
     }
