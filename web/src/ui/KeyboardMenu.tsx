@@ -1,7 +1,13 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { ChevronDown, Keyboard, Lock, LockOpen, RotateCcw, X } from "lucide-react";
+import { ArrowRight, ChevronDown, Keyboard, Lock, LockOpen, RotateCcw, X } from "lucide-react";
 import { type Ref, useRef } from "react";
-import { MODIFIER_MAP_SETTINGS, type ModifierMapSetting } from "../engine";
+import {
+  MODIFIER_MAP_SETTINGS,
+  remapKeyboardCode,
+  resolveModifierMode,
+  type EffectiveModifierMode,
+  type ModifierMapSetting,
+} from "../engine";
 import { type KeyboardLockState, useMirrorStore } from "../store/useMirrorStore";
 import { MODIFIER_PRESETS } from "./modifierPresets";
 
@@ -19,6 +25,91 @@ const SHORTCUTS = [
   { label: "⌃ ↑", action: "Mission Control", modifiers: ["ControlLeft"], key: "ArrowUp" },
   { label: "Esc", action: "Escape", modifiers: [], key: "Escape" },
 ] as const;
+
+const SPACE_SHORTCUTS = SHORTCUTS.filter((shortcut) => shortcut.key === "Space");
+const MAC_KEY_LABELS: Record<string, string> = {
+  Control: "⌃ Control",
+  Alt: "⌥ Option",
+  Meta: "⌘ Command",
+  CapsLock: "Caps Lock",
+};
+
+function keyFamily(code: string) {
+  return code.replace(/(Left|Right)$/, "");
+}
+
+function modifierRows(mode: EffectiveModifierMode) {
+  const passthrough = mode === "passthrough";
+  const target = (code: string) => keyFamily(remapKeyboardCode(code, mode));
+  // Prefer a physical Ctrl over Win when both can trigger the same shortcut.
+  const rows = [
+    { code: "Control", local: "Ctrl", short: passthrough ? "⌃" : "Ctrl" },
+    { code: "Alt", local: "Alt", short: "Alt" },
+    { code: "Meta", local: passthrough ? MAC_KEY_LABELS.Meta : "Win / Super", short: passthrough ? "⌘" : "Win" },
+  ].flatMap(({ code, local, short }) => {
+    const left = target(`${code}Left`);
+    const right = target(`${code}Right`);
+    if (left === right) return [{ local, short, remote: left }];
+    return [
+      { local: `Left ${local}`, short: `L${short}`, remote: left },
+      { local: `Right ${local}`, short: `R${short}`, remote: right },
+    ];
+  });
+  rows.push({ local: "Caps Lock", short: "Caps Lock", remote: target("CapsLock") });
+  return rows;
+}
+
+function ModifierMapping({ setting }: { setting: ModifierMapSetting }) {
+  const mode = resolveModifierMode(setting);
+  const rows = modifierRows(mode);
+
+  return (
+    <div aria-live="polite" className="rounded-2xl bg-(--md-dark-surface-container-high) px-3 py-2">
+      <table aria-label="Modifier key mapping" className="w-full table-fixed text-left leading-[18px]">
+        {setting === "auto" && (
+          <caption className="pb-1 text-left font-medium text-(--md-dark-primary)">
+            Auto → {mode !== "passthrough" && "Windows / Linux · "}{MODIFIER_PRESETS[mode].label}
+          </caption>
+        )}
+        <thead className="text-[11px] text-(--md-dark-on-surface-variant)">
+          <tr>
+            <th scope="col" className="font-medium">Local Key</th>
+            <th scope="col" className="pl-3 font-medium">Mac Key</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map(({ local, remote }) => (
+            <tr key={local}>
+              <th scope="row" className="font-normal">
+                <span className="flex items-center justify-between">
+                  {local}
+                  <ArrowRight aria-hidden="true" className="h-3 w-3 text-(--md-dark-outline)" />
+                </span>
+              </th>
+              <td className="pl-3 font-medium">{MAC_KEY_LABELS[remote] ?? remote}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <dl className="mt-1.5 grid grid-cols-2 gap-1.5 border-t border-(--md-dark-outline-variant) pt-1.5 text-center text-[11px] leading-4">
+        {SPACE_SHORTCUTS.map(({ action, key, modifiers: [modifier] }) => {
+          const target = keyFamily(modifier);
+          const row = rows.find(({ remote }) => remote === target);
+          if (!row) return null;
+          return (
+            <div key={action} className="flex flex-col items-center gap-0.5">
+              <dt className="text-(--md-dark-on-surface-variant)">{action}</dt>
+              <dd className="rounded-full bg-(--md-light-primary-container) px-2 py-0.5 text-(--md-light-on-primary-container) dark:bg-(--md-dark-primary-container) dark:text-(--md-dark-on-primary-container)">
+                <kbd className="font-sans font-medium">{row.short}+{key}</kbd>
+                {row.short === "Win" && " (Fullscreen)"}
+              </dd>
+            </div>
+          );
+        })}
+      </dl>
+    </div>
+  );
+}
 
 function captureStatus(fullscreen: boolean, pageFullscreen: boolean, state: KeyboardLockState) {
   if (!fullscreen) {
@@ -120,7 +211,7 @@ export function KeyboardMenu({
           event.preventDefault();
           onCloseAutoFocus();
         }}
-        className="md-scroll absolute top-full left-1/2 mt-2 max-h-[calc(100dvh-4rem)] w-[min(380px,calc(100vw-1rem))] -translate-x-1/2 space-y-3 overflow-y-auto rounded-[24px] border border-[#444746] bg-[#1E1F20] p-4 text-xs text-[#E3E3E3] shadow-[0_8px_24px_rgba(0,0,0,0.5)] outline-none"
+        className="md-scroll absolute top-full left-1/2 mt-2 max-h-[calc(100dvh-4rem)] w-[min(380px,calc(100vw-1rem))] -translate-x-1/2 space-y-2.5 overflow-y-auto rounded-[24px] border border-[#444746] bg-[#1E1F20] p-4 text-xs text-[#E3E3E3] shadow-[0_8px_24px_rgba(0,0,0,0.5)] outline-none"
       >
         <div className="flex items-center justify-between">
           <Dialog.Title className="flex items-center gap-2 text-[15px] font-medium">
@@ -167,7 +258,7 @@ export function KeyboardMenu({
                 aria-label={label}
                 aria-description={action}
                 onClick={() => onSendShortcut(modifiers, key)}
-                className={`flex flex-col items-center rounded-xl border border-[#444746] bg-[#282A2C] py-1.5 transition-colors hover:border-[#A8C7FA] hover:bg-[#333537] active:bg-[#004A77] ${focusRing}`}
+                className={`flex flex-col items-center rounded-xl border border-[#444746] bg-[#282A2C] py-1 transition-colors hover:border-[#A8C7FA] hover:bg-[#333537] active:bg-[#004A77] ${focusRing}`}
               >
                 <span className="text-sm font-medium text-[#A8C7FA]">{label}</span>
                 <span className="text-[11px] text-[#C4C7C5]">{action}</span>
@@ -191,6 +282,8 @@ export function KeyboardMenu({
             <ChevronDown aria-hidden="true" className="pointer-events-none absolute top-1/2 right-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#C4C7C5]" />
           </span>
         </label>
+
+        <ModifierMapping setting={modifierMode} />
 
         <Dialog.Close
           onClick={onReleaseAllKeys}

@@ -415,6 +415,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
   });
 
   test("keeps HUD keyboard input local, sends Mac shortcuts and restores remote focus", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
     await prepareSyntheticViewer(page);
     await login(page);
     const canvas = page.locator("canvas");
@@ -442,7 +443,17 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await expect.poll(inputs).toEqual([{ type: "key", code: "ShiftLeft", pressed: true }, release]);
 
     await keyboard.press("Enter");
+    const mapping = menu.getByRole("table", { name: "Modifier key mapping" });
+    await expect(mapping.getByText(/^Auto →/)).toBeVisible();
+    await expect(mapping.getByRole("rowheader", { name: "Ctrl", exact: true })).toBeVisible();
     await menu.getByLabel("Quick Modifier Preset").selectOption("win_left_ctrl_to_cmd");
+    await expect(mapping.getByRole("rowheader")).toHaveText([
+      "Left Ctrl", "Right Ctrl", "Alt", "Win / Super", "Caps Lock",
+    ]);
+    await expect(menu.locator("dl kbd")).toHaveText(["LCtrl+Space", "RCtrl+Space"]);
+    expect(await menu.evaluate((el) =>
+      el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth,
+    )).toBe(true);
     await menu.getByRole("button", { name: "⌘ Space" }).click();
     await expect(menu).toBeHidden();
     await expect(canvas).toBeFocused();
