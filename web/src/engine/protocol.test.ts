@@ -2,9 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   CAP_FLAG_HEVC_420,
   CAP_FLAG_HEVC_422,
-  CSS_CURSORS,
-  CURSOR_SHAPE_HEADER_LEN,
-  MAX_CURSOR_BYTES,
   decodeAttachVideoChannel,
   decodeServerMessage,
   decodeVideoFramePacket,
@@ -13,8 +10,6 @@ import {
   encodeClientCapabilities,
   encodeClipboardImageReady,
   encodeClipboardText,
-  encodeCursorShape,
-  encodeCursorState,
   encodeDecodeAck,
   encodeHeartbeatPing,
   encodeHeartbeatPong,
@@ -77,68 +72,14 @@ describe("video channel handshake", () => {
   });
 });
 
-describe("cursor protocol", () => {
-  const shape = {
-    shapeId: 0xfedcba9876543210n, width: 3, height: 2, hotspotX: 2, hotspotY: 1,
-    pngBytes: Uint8Array.from(atob(
-      "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAE0lEQVR4nGNgYGD4//8/A5wCkgBKyQj40phRjQAAAABJRU5ErkJggg==",
-    ), (c) => c.charCodeAt(0)),
-  };
-
-  it("encodes only known modes and rejects client controls as server messages", () => {
+describe("mirror engine protocol", () => {
+  it("encodes cursor mode as a client-only control", () => {
     expect([...new Uint8Array(encodeSetCursorMode("embedded"))]).toEqual([1, 0x14, 0, 0]);
     expect([...new Uint8Array(encodeSetCursorMode("local"))]).toEqual([1, 0x14, 1, 0]);
     expect(() => encodeSetCursorMode("other" as "local")).toThrow(RangeError);
     expect(() => decodeServerMessage(encodeSetCursorMode("local"))).toThrow();
   });
 
-  it("roundtrips big-endian shape IDs, logical hotspots, visibility and all CSS kinds", () => {
-    const encoded = encodeCursorShape(shape);
-    expect([...new Uint8Array(encoded, 0, CURSOR_SHAPE_HEADER_LEN)]).toEqual([
-      1, 0x15, 0, 0, 254, 220, 186, 152, 118, 84, 50, 16, 0, 3, 0, 2, 0, 2, 0, 1,
-    ]);
-    expect(decodeServerMessage(encoded)).toEqual({ type: "cursor_shape", ...shape });
-    for (const visible of [true, false]) {
-      const state = { visible, shapeId: shape.shapeId, cssKind: 0 };
-      expect([...new Uint8Array(encodeCursorState(state))]).toEqual([
-        1, 0x16, Number(visible), 0, 254, 220, 186, 152, 118, 84, 50, 16,
-      ]);
-      expect(decodeServerMessage(encodeCursorState(state))).toEqual({ type: "cursor_state", ...state });
-      CSS_CURSORS.forEach((_, cssKind) => {
-        const keyword = { visible, cssKind, shapeId: 0n };
-        expect(decodeServerMessage(encodeCursorState(keyword))).toEqual({ type: "cursor_state", ...keyword });
-      });
-    }
-  });
-
-  it("rejects truncated, malformed and oversized packets", () => {
-    const state = encodeCursorState({ visible: true, cssKind: 0, shapeId: 0n });
-    const image = encodeCursorShape({ ...shape, shapeId: 1n });
-    for (const buffer of [state, image]) {
-      for (let len = 0; len < buffer.byteLength; len++) {
-        expect(() => decodeServerMessage(buffer.slice(0, len))).toThrow();
-      }
-      const extra = new Uint8Array([...new Uint8Array(buffer), 0]);
-      expect(() => decodeServerMessage(extra.buffer)).toThrow();
-    }
-    const reject = (buffer: ArrayBuffer, index: number, byte: number) => {
-      const copy = buffer.slice(0);
-      new Uint8Array(copy)[index] = byte;
-      expect(() => decodeServerMessage(copy)).toThrow();
-    };
-    reject(state, 2, 2);
-    reject(state, 3, 12);
-    for (const [index, byte] of [
-      [2, 1], [3, 1], [11, 0], [13, 0], [15, 0], [13, 129], [15, 129],
-      [17, 3], [19, 2], [20, 0], [39, 1], [43, 1],
-    ]) reject(image, index, byte);
-    const oversized = new Uint8Array(CURSOR_SHAPE_HEADER_LEN + MAX_CURSOR_BYTES + 1);
-    oversized.set(new Uint8Array(image));
-    expect(() => decodeServerMessage(oversized.buffer)).toThrow(/length/);
-  });
-});
-
-describe("mirror engine protocol", () => {
   it("encodes profile IDs and big-endian frame rate controls", () => {
     (["tunnel", "wifi-lan", "wired-lan", "direct"] as const).forEach((profile, id) => {
       expect([...new Uint8Array(encodeSetConnectionProfile(profile))]).toEqual([1, 0x11, id, 0]);

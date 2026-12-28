@@ -31,7 +31,6 @@ use crate::clipboard::{
     MAX_CLIPBOARD_IMAGE_BYTES, PreparedImage,
 };
 use crate::config::Config;
-use crate::cursor::{CursorProvider, SyntheticCursorProvider};
 use crate::input::{InputInjector, ObservedInputInjector, RecordingInputSink, SessionInput};
 use crate::protocol::{COMMON_HEADER_LEN, VIDEO_TOKEN_LEN, WireMessage};
 use crate::transport::{SessionParams, SessionSockets, run_wss_session};
@@ -76,9 +75,6 @@ pub trait SessionBackend: Send + Sync {
     }
     fn input_injector(&self) -> Arc<dyn InputInjector>;
     fn clipboard(&self) -> Arc<dyn ClipboardProvider>;
-    fn cursor(&self) -> Arc<dyn CursorProvider> {
-        Arc::new(SyntheticCursorProvider::default())
-    }
     fn allow_software_encoder_fallback(&self) -> bool;
     fn synthetic_telemetry(&self) -> Option<SyntheticTelemetry> {
         None
@@ -118,11 +114,6 @@ impl LiveSessionBackend {
 }
 
 impl SessionBackend for LiveSessionBackend {
-    #[cfg(target_os = "macos")]
-    fn cursor(&self) -> Arc<dyn CursorProvider> {
-        Arc::new(crate::cursor::MacOsCursorProvider::default())
-    }
-
     fn create_capture(&self, config: &Config) -> Result<Box<dyn CaptureSource>, CaptureError> {
         #[cfg(target_os = "macos")]
         {
@@ -174,29 +165,22 @@ pub struct SyntheticSessionBackend {
     height: u32,
     pub input_sink: Arc<RecordingInputSink>,
     pub clipboard: Arc<InMemoryClipboard>,
-    pub cursor: Arc<SyntheticCursorProvider>,
     shows_cursor: Arc<AtomicBool>,
 }
 
 impl SyntheticSessionBackend {
     pub fn new(width: u32, height: u32) -> Self {
-        let cursor = Arc::new(SyntheticCursorProvider::default());
         Self {
             width,
             height,
-            input_sink: Arc::new(RecordingInputSink::with_cursor(cursor.clone())),
+            input_sink: Arc::new(RecordingInputSink::default()),
             clipboard: Arc::new(InMemoryClipboard::new()),
-            cursor,
             shows_cursor: Arc::new(AtomicBool::new(true)),
         }
     }
 }
 
 impl SessionBackend for SyntheticSessionBackend {
-    fn cursor(&self) -> Arc<dyn CursorProvider> {
-        self.cursor.clone()
-    }
-
     fn create_capture(&self, config: &Config) -> Result<Box<dyn CaptureSource>, CaptureError> {
         Ok(Box::new(
             SyntheticFrameSource::new(self.width, self.height, config.fps)
@@ -954,7 +938,6 @@ async fn ws_handler(
             input,
             state.backend.clipboard(),
             Arc::clone(&state.clipboard_images),
-            state.backend.cursor(),
             params,
         )
         .await;

@@ -17,7 +17,6 @@ use mirror::capture::{
 };
 use mirror::clipboard::{ClipboardProvider, InMemoryClipboard};
 use mirror::config::{ColorRange, Config, ConnectionProfile, QualityPreset, ResolutionScale};
-use mirror::cursor::{CursorKind, CursorProvider};
 use mirror::encode::{CodecPreference, VideoCodec};
 use mirror::input::{InputEvent, InputInjector};
 use mirror::protocol::{ClientCapabilitiesPacket, CursorMode, DecodeAckPacket, WireMessage};
@@ -335,16 +334,15 @@ async fn dual_socket_control_and_ordered_video_share_one_session() {
     let mut video = host.attach(token).await;
     initial_video(&mut control, &mut video).await;
     assert_eq!(host.backend.input_sink.session_starts(), 1);
+    assert!(!host.backend.synthetic_telemetry().unwrap().shows_cursor);
     timeout(Duration::from_secs(4), async {
-        let (mut cursor, mut metrics) = (false, false);
-        while !(cursor && metrics) {
+        loop {
             match next_packet(&mut control).await {
-                WireMessage::CursorState { .. } => cursor = true,
                 WireMessage::PipelineMetrics(m) => {
                     assert_eq!(m.profile, ConnectionProfile::Tunnel);
                     assert_eq!(m.target_fps, 60);
                     assert!(m.max_bitrate_kbps <= 24_000);
-                    metrics = true;
+                    break;
                 }
                 WireMessage::VideoFrame(_) | WireMessage::StreamInfo(_) => {
                     panic!("video on control")
@@ -509,110 +507,43 @@ async fn unexpected_disconnect_closes_the_peer_and_releases_input() {
     }
 }
 
-async fn next_cursor_message(ws: &mut ClientSocket) -> WireMessage {
-    loop {
-        if let WsMessage::Binary(data) = ws.next().await.unwrap().unwrap() {
-            match WireMessage::decode(data).unwrap() {
-                cursor @ (WireMessage::CursorShape { .. } | WireMessage::CursorState { .. }) => {
-                    return cursor;
-                }
-                WireMessage::VideoFrame(pkt) => {
-                    let ack = WireMessage::DecodeAck(DecodeAckPacket {
-                        client_pressure: false,
-                        seq: pkt.seq,
-                        timestamp_us: pkt.timestamp_us,
-                    });
-                    ws.send(WsMessage::Binary(ack.encode())).await.unwrap();
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
 #[tokio::test]
-async fn cursor_mode_follows_capture_and_caches_shapes_per_viewer() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let backend = Arc::new(SyntheticSessionBackend::new(320, 180));
-    let app = build_router_with_backend(test_config(addr), backend.clone());
-    let server = tokio::spawn(axum::serve(listener, app).into_future());
-    let cookie = login_and_get_cookie(addr, "integration-secret-password").await;
-    let shows_cursor = || backend.synthetic_telemetry().unwrap().shows_cursor;
-    let mode = |mode| WsMessage::Binary(WireMessage::SetCursorMode { mode }.encode());
-    let custom = CursorKind::CustomPng {
-        width: 1,
-        height: 1,
-        hotspot_x: 0,
-        hotspot_y: 0,
-        // Opaque red pixel.
-        png_bytes: hex::decode(concat!(
-            "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de",
-            "0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082"
-        ))
-        .unwrap()
-        .into(),
-    };
-    backend.cursor.set(true, custom.clone());
-    let id = backend.cursor.snapshot().shape_id();
-    assert_ne!(id, 0);
+async fn cursor_mode_reconfigures_capture_without_restarting_video() {
+    let host = TestHost::start().await;
+    let mut ws = connect_ws(host.addr, &host.cookie).await;
+    let shows_cursor = || host.backend.synthetic_telemetry().unwrap().shows_cursor;
 
     timeout(Duration::from_secs(8), async {
-        for _ in 0..2 {
-            let mut ws = connect_ws(addr, &cookie).await;
+        while !matches!(next_packet(&mut ws).await, WireMessage::VideoFrame(_)) {}
+        assert!(shows_cursor());
+
+        for (mode, expected) in [
+            (CursorMode::Local, false),
+            (CursorMode::Embedded, true),
+            (CursorMode::Local, false),
+        ] {
+            send_packet(&mut ws, WireMessage::SetCursorMode { mode }).await;
             loop {
-                if let WsMessage::Binary(data) = ws.next().await.unwrap().unwrap() {
-                    match WireMessage::decode(data).unwrap() {
-                        WireMessage::CursorState { .. } | WireMessage::CursorShape { .. } => {
-                            panic!("embedded capture must not publish cursor messages")
+                match next_packet(&mut ws).await {
+                    WireMessage::VideoFrame(frame) => {
+                        let ack = WireMessage::DecodeAck(DecodeAckPacket {
+                            client_pressure: false,
+                            seq: frame.seq,
+                            timestamp_us: frame.timestamp_us,
+                        });
+                        send_packet(&mut ws, ack).await;
+                        if shows_cursor() == expected {
+                            break;
                         }
-                        WireMessage::VideoFrame(_) => break,
-                        _ => {}
                     }
+                    WireMessage::StreamInfo(_) => panic!("cursor mode restarted the video stream"),
+                    _ => {}
                 }
             }
-            assert!(shows_cursor());
-            ws.send(mode(CursorMode::Local)).await.unwrap();
-            assert!(matches!(next_cursor_message(&mut ws).await,
-                WireMessage::CursorShape { shape_id, .. } if shape_id == id));
-            let state = WireMessage::CursorState {
-                visible: true,
-                css_kind: 0,
-                shape_id: id,
-            };
-            assert_eq!(next_cursor_message(&mut ws).await, state);
-            assert!(!shows_cursor());
-            backend.cursor.set(false, CursorKind::Text);
-            assert_eq!(
-                next_cursor_message(&mut ws).await,
-                WireMessage::CursorState {
-                    visible: false,
-                    css_kind: 1,
-                    shape_id: 0,
-                }
-            );
-            backend.cursor.set(true, custom.clone());
-            assert_eq!(next_cursor_message(&mut ws).await, state);
-            ws.send(mode(CursorMode::Embedded)).await.unwrap();
-            while !shows_cursor() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            backend.cursor.set(true, CursorKind::Grab);
-            assert!(
-                timeout(Duration::from_millis(100), next_cursor_message(&mut ws))
-                    .await
-                    .is_err()
-            );
-            backend.cursor.set(true, custom.clone());
-            ws.send(mode(CursorMode::Local)).await.unwrap();
-            assert_eq!(next_cursor_message(&mut ws).await, state);
-            assert!(!shows_cursor());
-            ws.close(None).await.unwrap();
         }
     })
     .await
-    .expect("timed out waiting for cursor synchronization");
-    server.abort();
+    .expect("timed out waiting for capture to apply the cursor mode");
 }
 
 /// One fresh desktop frame, then only explicit requests can produce another sample.

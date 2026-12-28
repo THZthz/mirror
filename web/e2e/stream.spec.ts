@@ -521,9 +521,8 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     }
   });
 
-  test("keeps the local cursor visible, switches capture live and restores the preference", async ({ page }) => {
+  test("keeps the default pointer, switches cursor capture live and restores the preference", async ({ page }) => {
     await prepareSyntheticViewer(page);
-    const control = page.waitForEvent("websocket", (socket) => new URL(socket.url()).pathname === "/ws/control");
     await login(page);
     const canvas = page.locator("canvas");
     const settings = page.getByRole("button", { name: "Settings", exact: true });
@@ -531,34 +530,17 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     const embedded = page.getByRole("button", { name: "Embedded (Host)" });
     const ime = page.getByLabel("Remote IME input");
     const showsCursor = async () => (await fetchSyntheticTelemetry(page)).shows_cursor;
+    const savedMode = () => page.evaluate(() => localStorage.getItem("mirror.cursorMode.v1"));
     await expect(ime).toBeFocused();
     await expect.poll(showsCursor).toBe(false);
-    const box = await canvas.boundingBox();
-    if (!box) throw new Error("No canvas bounds");
-    const move = (x: number, y: number) =>
-      page.mouse.move(box.x + box.width * x, box.y + box.height * y);
-    await move(0.25, 0.5);
-    await expect(canvas).toHaveCSS("cursor", "text");
-    await move(0.75, 0.5);
-    await expect(canvas).toHaveCSS("cursor", "pointer");
-    // The lower left reports a hidden text cursor. Wait for that packet before checking the pointer.
-    const hidden = (await control).waitForEvent("framereceived", ({ payload }) =>
-      typeof payload !== "string" && payload[1] === MessageType.CursorState && payload[2] === 0,
-    );
-    await move(0.25, 0.95);
-    await hidden;
-    // Allow a paint after the WebSocket event without moving the mouse again.
-    await page.evaluate(() => new Promise<void>((resolve) => {
-      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-    }));
-    await expect(canvas).toHaveCSS("cursor", "pointer");
-    await move(0.25, 0.5);
-    await expect(canvas).toHaveCSS("cursor", "text");
+    await canvas.hover();
+    await expect(canvas).toHaveCSS("cursor", "default");
     await ensureHudExpanded(page);
     await settings.click();
     await expect(local).toHaveAttribute("aria-pressed", "true");
     await embedded.click();
     await expect.poll(showsCursor).toBe(true);
+    expect(await savedMode()).toBe("embedded");
     await expect(canvas).toHaveCSS("cursor", "default");
     await page.reload();
     await expect(ime).toBeFocused();
@@ -568,10 +550,11 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await expect.poll(showsCursor).toBe(true);
     await local.click();
     await expect.poll(showsCursor).toBe(false);
+    expect(await savedMode()).toBe("local");
     await page.getByRole("button", { name: "Done" }).click();
     await expect(ime).toBeFocused();
-    await move(0.25, 0.5);
-    await expect(canvas).toHaveCSS("cursor", "text");
+    await canvas.hover();
+    await expect(canvas).toHaveCSS("cursor", "default");
   });
 
   test("restores the terminal preset and close preference after reload", async ({ page }) => {

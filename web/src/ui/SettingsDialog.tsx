@@ -600,7 +600,7 @@ export function SettingsDialog({
               </div>
               <p className="text-[11px] leading-4 text-[#C4C7C5]">
                 {cursorMode === "local"
-                  ? "The browser moves the cursor immediately and follows the Mac’s cursor shape."
+                  ? "The browser shows its default pointer. The Mac’s cursor stays out of the video."
                   : "The Mac includes its cursor in the video stream."}
               </p>
             </section>

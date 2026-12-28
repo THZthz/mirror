@@ -5,15 +5,11 @@ import { selectActiveFilter, WebGpuVideoRenderer } from "./renderer";
 import {
   CAP_FLAG_HEVC_420,
   CAP_FLAG_HEVC_422,
-  CSS_CURSORS,
-  CURSOR_CACHE_SIZE,
   encodeAttachVideoChannel,
   encodeVideoChannelOffer,
   encodeHeartbeatPing,
   encodeClipboardImageReady,
   encodeClipboardText,
-  encodeCursorShape,
-  encodeCursorState,
   encodeHeartbeatPong,
   encodeInputEvent,
   encodeSetCursorMode,
@@ -86,21 +82,10 @@ function clipboardItem(type: string, contents: string): ClipboardItem {
 }
 
 describe("MirrorClient cursor and pointer transport", () => {
-  // Opaque 3×2 black and white checkerboard.
-  const base64 = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAE0lEQVR4nGNgYGD4//8/A5wCkgBKyQj40phRjQAAAABJRU5ErkJggg==";
-  const image = (shapeId: bigint) => encodeCursorShape({
-    shapeId, width: 3, height: 2, hotspotX: 2, hotspotY: 1,
-    pngBytes: Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)),
-  });
-  const state = (shapeId: bigint, visible = true, cssKind = 0) =>
-    encodeCursorState({ shapeId, visible, cssKind });
-  const custom = `url("data:image/png;base64,${base64}") 2 1, default`;
-
   function openSession({ canvas = createTestCanvas(), ...options }: Partial<MirrorClientOptions> = {}) {
     vi.useFakeTimers();
     vi.spyOn(console, "info").mockImplementation(() => {});
-    const onCursorChange = vi.fn();
-    const session = clipboardSession({}, { canvas, onCursorChange, ...options });
+    const session = clipboardSession({}, { canvas, ...options });
     Object.assign(session.win, { setInterval: globalThis.setInterval });
     const open = () => {
       const ws = session.client["ws"]!;
@@ -108,7 +93,7 @@ describe("MirrorClient cursor and pointer transport", () => {
       return ws;
     };
     const ws = open();
-    return { ...session, canvas, ws, open, onCursorChange };
+    return { ...session, canvas, ws, open };
   }
 
   afterEach(() => {
@@ -117,131 +102,37 @@ describe("MirrorClient cursor and pointer transport", () => {
     vi.unstubAllGlobals();
   });
 
-  it("sends the preference on each open and disables late state updates while embedded", () => {
-    const { client, packets, open, onCursorChange } = openSession({ initialCursorMode: "embedded" });
-    expect(packets).toEqual([encodeSetCursorMode("embedded")]);
-    client["handleBinaryMessage"](state(0n, true, 1));
-    expect(onCursorChange).not.toHaveBeenCalled();
-    client.setCursorMode("local");
-    client.setCursorMode("local");
-    expect(packets).toEqual([encodeSetCursorMode("embedded"), encodeSetCursorMode("local")]);
-    client["handleBinaryMessage"](state(0n, true, 1));
-    client.setCursorMode("embedded");
-    expect(packets.at(-1)).toEqual(encodeSetCursorMode("embedded"));
-    client["handleBinaryMessage"](state(0n, true, 2));
-    client["handleBinaryMessage"](state(0n, false));
-    expect(onCursorChange.mock.calls).toEqual([["text"], ["default"]]);
-    client.connect();
-    open();
-    expect(packets.at(-1)).toEqual(encodeSetCursorMode("embedded"));
-    client.disconnect();
-  });
-
-  it("applies visible CSS cursors and ignores hidden states and the none keyword", () => {
-    const { client, onCursorChange } = openSession();
-    client["handleBinaryMessage"](state(0n, false, 1));
-    client["handleBinaryMessage"](state(0n, true, 11));
-    expect(onCursorChange).not.toHaveBeenCalled();
-
-    CSS_CURSORS.forEach((_, cssKind) => {
-      client["handleBinaryMessage"](state(0n, true, cssKind));
-      client["handleBinaryMessage"](state(0n, false));
-    });
-    expect(onCursorChange.mock.calls).toEqual(
-      CSS_CURSORS.filter((css) => css !== "default" && css !== "none").map((css) => [css]),
-    );
-    client.disconnect();
-  });
-
-  it("keeps custom hotspots visible across hidden states and drops image references on close", () => {
-    const { client, packets, ws, open, onCursorChange } = openSession();
+  it("defaults to local and sends the latest cursor mode on reconnect", () => {
+    const { client, packets, open } = openSession();
     expect(packets).toEqual([encodeSetCursorMode("local")]);
-    const id = 0xffffffffffffffffn;
-    client["handleBinaryMessage"](image(id));
-    expect(onCursorChange).not.toHaveBeenCalled();
-    client["handleBinaryMessage"](state(id));
-    client["handleBinaryMessage"](state(id, false));
-    client["handleBinaryMessage"](state(0n, false, 1));
-    client["handleBinaryMessage"](state(0n, true, 11));
-    client["handleBinaryMessage"](state(id));
-    expect(onCursorChange.mock.calls).toEqual([[custom]]);
-    ws.onclose?.({ code: 1000, reason: "", wasClean: true } as CloseEvent);
-    expect(onCursorChange).toHaveBeenLastCalledWith("default");
-    client.connect();
-    open();
-    client["handleBinaryMessage"](state(id));
-    expect(onCursorChange).toHaveBeenLastCalledWith("default");
-    client["handleBinaryMessage"](state(0n, true, 2));
-    expect(onCursorChange).toHaveBeenLastCalledWith("pointer");
-    client.disconnect();
-    expect(onCursorChange).toHaveBeenLastCalledWith("default");
-  });
-
-  it.each(["local", "embedded"] as const)("refreshes hidden shape references in %s mode before LRU eviction", (mode) => {
-    const { client, onCursorChange } = openSession({ initialCursorMode: mode });
-    for (let i = 1; i <= CURSOR_CACHE_SIZE; i++) client["handleBinaryMessage"](image(BigInt(i)));
-    client["handleBinaryMessage"](state(1n, false));
-    expect(onCursorChange).not.toHaveBeenCalled();
-    client["handleBinaryMessage"](image(BigInt(CURSOR_CACHE_SIZE + 1)));
-    client.setCursorMode("local");
-    client["handleBinaryMessage"](state(1n));
-    expect(onCursorChange).toHaveBeenLastCalledWith(custom);
-    client["handleBinaryMessage"](state(2n));
-    expect(onCursorChange).toHaveBeenLastCalledWith("default");
-    client.disconnect();
-  });
-
-  it("keeps the text cursor during typing and waits for a visible shape after switching back to local", () => {
-    const { client, canvas, win, onCursorChange } = openSession();
-    client["handleBinaryMessage"](state(0n, true, 1));
-    client["handleBinaryMessage"](state(0n, false, 2));
-    canvas.dispatchEvent(Object.assign(new Event("pointermove"), { clientX: 25, clientY: 50 }));
-    client["handleBinaryMessage"](state(0n, false, 2));
-    win.dispatchEvent(new Event("focus"));
-    expect(onCursorChange.mock.calls).toEqual([["text"]]);
-
     client.setCursorMode("embedded");
-    client["handleBinaryMessage"](state(0n, true, 2));
+    client.connect();
+    const beforeOpen = packets.length;
+    open();
+    expect(packets.slice(beforeOpen)).toEqual([encodeSetCursorMode("embedded")]);
+    client.disconnect();
+  });
+
+  it("negotiates a saved embedded preference and sends each mode change once", () => {
+    const { client, packets } = openSession({ initialCursorMode: "embedded" });
     client.setCursorMode("local");
-    client["handleBinaryMessage"](state(0n, false, 1));
-    client["handleBinaryMessage"](state(0n, true, 2));
-    expect(onCursorChange.mock.calls).toEqual([["text"], ["default"], ["pointer"]]);
+    client.setCursorMode("local");
+    client.setCursorMode("embedded");
+    expect(packets).toEqual([
+      encodeSetCursorMode("embedded"),
+      encodeSetCursorMode("local"),
+      encodeSetCursorMode("embedded"),
+    ]);
     client.disconnect();
   });
 
-  it("keeps the visible cursor and cached shapes across same-format stream restarts", () => {
-    const { client, onCursorChange } = openSession();
-    controlledDecoder();
-    client["handleBinaryMessage"](makeStreamInfoBuffer(), "video");
-    client["handleBinaryMessage"](image(1n), "control");
-    client["handleBinaryMessage"](state(1n), "control");
-    client["handleBinaryMessage"](state(0n, false), "control");
-    client["handleBinaryMessage"](makeStreamInfoBuffer(), "video");
-    expect(onCursorChange.mock.calls).toEqual([[custom]]);
-    client["handleBinaryMessage"](state(0n, true, 1), "control");
-    client["handleBinaryMessage"](state(1n), "control");
-    expect(onCursorChange).toHaveBeenLastCalledWith(custom);
-    client.disconnect();
-  });
-
-  it("keeps the visible cursor when replacing the canvas", () => {
-    const { client, onCursorChange } = openSession();
-    client["handleBinaryMessage"](state(0n, true, 2));
-    client["handleBinaryMessage"](state(0n, false));
-    client.rebindCanvas(createTestCanvas());
-    expect(onCursorChange.mock.calls).toEqual([["pointer"]]);
-    client.disconnect();
-  });
-
-  it("keeps the default cursor on WebGPU fallback that reuses the same canvas", async () => {
+  it("falls back to Canvas2D when WebGPU initialization fails", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(WebGpuVideoRenderer, "isSupported").mockReturnValue(true);
     vi.spyOn(WebGpuVideoRenderer.prototype, "init").mockRejectedValue(new Error("no adapter"));
-    const { client, onCursorChange } = openSession();
-    client["handleBinaryMessage"](state(0n, false));
+    const { client } = openSession();
     await client["rendererInitPromise"];
     expect(client.getRenderDiagnostics().backend).toBe("canvas2d");
-    expect(onCursorChange).not.toHaveBeenCalled();
     client.disconnect();
   });
 

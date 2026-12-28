@@ -27,8 +27,6 @@ function isInputPaused(state: ReturnType<typeof useMirrorStore.getState>) {
 
 export function App() {
   const status = useMirrorStore((s) => s.status);
-  const cursorMode = useMirrorStore((s) => s.cursorMode);
-  const [cursor, setCursor] = useState("default");
   const confirmBeforeUnload = useMirrorStore((s) => s.confirmBeforeUnload);
   const keyboardLocked = useMirrorStore((s) => s.keyboardLocked);
   const setStatus = useMirrorStore((s) => s.setStatus);
@@ -121,7 +119,6 @@ export function App() {
       imeInput: imeInputRef.current,
       initialCodecPreference: initialState.codecPreference,
       initialCursorMode: initialState.cursorMode,
-      onCursorChange: setCursor,
       initialRendererOptions: {
         scalingMode: initialState.scalingMode,
         casSharpness: initialState.casSharpness,
@@ -349,7 +346,7 @@ export function App() {
         key={canvasKey}
         ref={canvasRef}
         tabIndex={0}
-        style={{ cursor: status === "connected" && cursorMode === "local" ? cursor : "default" }}
+        style={{ cursor: "default" }}
         className="block max-h-full max-w-full outline-none"
       />
     </div>
