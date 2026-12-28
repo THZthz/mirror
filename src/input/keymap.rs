@@ -145,6 +145,7 @@ pub enum ModifierKey {
     AltRight,
     MetaLeft,
     MetaRight,
+    CapsLock,
 }
 
 impl ModifierKey {
@@ -158,6 +159,7 @@ impl ModifierKey {
             "AltRight" => Some(Self::AltRight),
             "MetaLeft" | "OSLeft" => Some(Self::MetaLeft),
             "MetaRight" | "OSRight" => Some(Self::MetaRight),
+            "CapsLock" => Some(Self::CapsLock),
             _ => None,
         }
     }
@@ -172,6 +174,7 @@ impl ModifierKey {
             Self::AltRight => 0x3D,
             Self::MetaLeft => 0x37,
             Self::MetaRight => 0x36,
+            Self::CapsLock => 0x39,
         }
     }
 }
@@ -187,6 +190,9 @@ pub struct ModifierState {
     pub alt_right: bool,
     pub meta_left: bool,
     pub meta_right: bool,
+    /// Latched state survives keyup and release of held keys.
+    pub caps_lock: bool,
+    pub caps_lock_down: bool,
 }
 
 impl ModifierState {
@@ -200,6 +206,12 @@ impl ModifierState {
             ModifierKey::AltRight => self.alt_right = pressed,
             ModifierKey::MetaLeft => self.meta_left = pressed,
             ModifierKey::MetaRight => self.meta_right = pressed,
+            ModifierKey::CapsLock => {
+                if pressed && !self.caps_lock_down {
+                    self.caps_lock = !self.caps_lock;
+                }
+                self.caps_lock_down = pressed;
+            }
         }
     }
 
@@ -219,6 +231,10 @@ impl ModifierState {
         self.meta_left || self.meta_right
     }
 
+    pub fn any_down(&self) -> bool {
+        self.shift() || self.control() || self.alt() || self.meta() || self.caps_lock_down
+    }
+
     /// Clears one held key so its keyup can carry the remaining modifier state.
     pub fn release_next(&mut self) -> Option<ModifierKey> {
         let pairs = [
@@ -230,6 +246,7 @@ impl ModifierState {
             (&mut self.alt_right, ModifierKey::AltRight),
             (&mut self.meta_left, ModifierKey::MetaLeft),
             (&mut self.meta_right, ModifierKey::MetaRight),
+            (&mut self.caps_lock_down, ModifierKey::CapsLock),
         ];
         for (slot, key) in pairs {
             if *slot {
@@ -240,7 +257,7 @@ impl ModifierState {
         None
     }
 
-    /// Returns all currently pressed non-latching modifier keys and clears them.
+    /// Releases all physically held modifiers while preserving the Caps Lock latch.
     pub fn release_all(&mut self) -> Vec<ModifierKey> {
         std::iter::from_fn(|| self.release_next()).collect()
     }
@@ -279,6 +296,24 @@ mod tests {
             assert_eq!(ModifierKey::from_browser_code(code), Some(key));
             assert_eq!(key.macos_keycode(), keycode);
         }
+    }
+
+    #[test]
+    fn caps_lock_toggles_once_per_physical_press() {
+        let key = ModifierKey::from_browser_code("CapsLock").unwrap();
+        assert_eq!(key.macos_keycode(), 0x39);
+        assert_eq!(browser_code_to_macos_keycode("CapsLock"), Some(0x39));
+        let mut state = ModifierState::default();
+        state.update(key, true);
+        state.update(key, true);
+        assert!(state.caps_lock);
+        assert!(state.any_down());
+        assert_eq!(state.release_all(), [key]);
+        assert!(!state.any_down());
+        assert!(state.caps_lock);
+        state.update(key, true);
+        state.update(key, false);
+        assert_eq!(state, ModifierState::default());
     }
 
     #[test]

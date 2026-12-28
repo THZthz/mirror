@@ -315,17 +315,19 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
   test("keeps Settings keys local and restores remote input after dismissal", async ({ page }) => {
     await prepareSyntheticViewer(page);
     await login(page);
-    const ime = page.getByLabel("Remote IME input");
+    const canvas = page.locator("canvas");
     const settings = page.getByRole("button", { name: "Settings", exact: true });
     const dialog = page.getByRole("dialog");
-    await expect(ime).toBeFocused();
+    await expect(canvas).toHaveAttribute("tabindex", "0");
+    await expect(page.locator("textarea")).toHaveCount(0);
+    await expect(canvas).toBeFocused();
     await ensureHudExpanded(page);
     const start = (await fetchSyntheticTelemetry(page)).input_events.length;
 
     // Omit Space up under Meta, then activate the HUD with a native Space keystroke.
-    await ime.dispatchEvent("keydown", { code: "MetaLeft", key: "Meta", metaKey: true });
-    await ime.dispatchEvent("keydown", { code: "Space", key: " ", metaKey: true });
-    await ime.dispatchEvent("keyup", { code: "MetaLeft", key: "Meta" });
+    await canvas.dispatchEvent("keydown", { code: "MetaLeft", key: "Meta", metaKey: true });
+    await canvas.dispatchEvent("keydown", { code: "Space", key: " ", metaKey: true });
+    await canvas.dispatchEvent("keyup", { code: "MetaLeft", key: "Meta" });
     for (const key of ["Escape", "Enter"]) {
       await settings.press("Space");
       await expect(dialog.getByRole("button", { name: "Close settings" })).toBeFocused();
@@ -334,7 +336,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
       if (key === "Enter") await dialog.getByRole("button", { name: "Done" }).focus();
       await page.keyboard.down(key);
       await expect(dialog).toBeHidden();
-      await expect(ime).toBeFocused();
+      await expect(canvas).toBeFocused();
       await page.keyboard.down(key); // Auto-repeat after focus has returned to the stream.
       await page.keyboard.up(key);
     }
@@ -353,13 +355,13 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     ]);
   });
 
-  test("opens the collapsed HUD from the remote IME and dismisses Keyboard using only keys", async ({ page }) => {
+  test("opens the collapsed HUD from the focused canvas and dismisses Keyboard using only keys", async ({ page }) => {
     await prepareSyntheticViewer(page);
     await login(page);
-    const ime = page.getByLabel("Remote IME input");
+    const canvas = page.locator("canvas");
     const menu = page.getByRole("dialog", { name: "Keyboard", exact: true });
     await expect(page.getByRole("button", { name: "Expand status bar" })).toBeVisible();
-    await expect(ime).toBeFocused();
+    await expect(canvas).toBeFocused();
     const start = (await fetchSyntheticTelemetry(page)).input_events.length;
 
     await page.keyboard.press("Control+Alt+Shift+KeyK");
@@ -369,7 +371,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await expect(menu.getByRole("button", { name: "Fullscreen + Lock" })).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(menu).toBeHidden();
-    await expect(ime).toBeFocused();
+    await expect(canvas).toBeFocused();
     await page.keyboard.press("KeyJ");
     await expect.poll(async () => (await fetchSyntheticTelemetry(page)).input_events
       .slice(start).filter((event) => event.type !== "mouse_move")).toEqual([
@@ -415,10 +417,10 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
   test("keeps HUD keyboard input local, sends Mac shortcuts and restores remote focus", async ({ page }) => {
     await prepareSyntheticViewer(page);
     await login(page);
-    const ime = page.getByLabel("Remote IME input");
+    const canvas = page.locator("canvas");
     const keyboard = page.getByRole("button", { name: "Keyboard", exact: true });
     const menu = page.getByRole("dialog", { name: "Keyboard" });
-    await expect(ime).toBeFocused();
+    await expect(canvas).toBeFocused();
     await ensureHudExpanded(page);
     expect(await closeGuardActive(page)).toBe(false); // WebDriver must be able to reload.
     const start = (await fetchSyntheticTelemetry(page)).input_events.length;
@@ -434,7 +436,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await page.keyboard.press("KeyH");
     await page.keyboard.down("Escape");
     await expect(menu).toBeHidden();
-    await expect(ime).toBeFocused();
+    await expect(canvas).toBeFocused();
     await page.keyboard.down("Escape");
     await page.keyboard.up("Escape");
     await expect.poll(inputs).toEqual([{ type: "key", code: "ShiftLeft", pressed: true }, release]);
@@ -443,18 +445,24 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await menu.getByLabel("Quick Modifier Preset").selectOption("win_left_ctrl_to_cmd");
     await menu.getByRole("button", { name: "⌘ Space" }).click();
     await expect(menu).toBeHidden();
-    await expect(ime).toBeFocused();
+    await expect(canvas).toBeFocused();
+
+    await keyboard.click();
+    await menu.getByRole("button", { name: "⌃ Space" }).click();
+    await expect(menu).toBeHidden();
+    await expect(canvas).toBeFocused();
+    await page.keyboard.press("CapsLock");
 
     await keyboard.click();
     await menu.getByRole("button", { name: "Release All Stuck Keys" }).click();
     await expect(menu).toBeHidden();
-    await expect(ime).toBeFocused();
+    await expect(canvas).toBeFocused();
 
     await keyboard.click();
     await expect(menu).toBeVisible();
     await page.mouse.click(80, 600);
     await expect(menu).toBeHidden();
-    await expect(ime).toBeFocused();
+    await expect(canvas).toBeFocused();
     await page.keyboard.press("KeyJ");
     await expect.poll(inputs).toEqual([
       { type: "key", code: "ShiftLeft", pressed: true }, release,
@@ -463,6 +471,13 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
       { type: "key", code: "Space", pressed: true },
       { type: "key", code: "Space", pressed: false },
       { type: "key", code: "MetaLeft", pressed: false },
+      release,
+      { type: "key", code: "ControlLeft", pressed: true },
+      { type: "key", code: "Space", pressed: true },
+      { type: "key", code: "Space", pressed: false },
+      { type: "key", code: "ControlLeft", pressed: false },
+      { type: "key", code: "CapsLock", pressed: true },
+      { type: "key", code: "CapsLock", pressed: false },
       release, release, // Open the menu and explicitly clear stuck keys.
       release, // The outside click dismisses the menu without a remote mouse press.
       { type: "key", code: "KeyJ", pressed: true },
@@ -474,8 +489,8 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await prepareSyntheticViewer(page);
     await page.addInitScript(() => localStorage.setItem("mirror.modifierMode.v1", "win_left_ctrl_to_cmd"));
     await login(page);
-    const ime = page.getByLabel("Remote IME input");
-    await expect(ime).toBeFocused();
+    const canvas = page.locator("canvas");
+    await expect(canvas).toBeFocused();
     const clipboard = await page.evaluateHandle(() => {
       const metrics = { reads: 0 };
       Object.defineProperty(navigator, "clipboard", {
@@ -505,7 +520,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
         await page.keyboard.press("Escape");
         await expect(page.getByRole("dialog")).toBeHidden();
       }
-      await expect(ime).toBeFocused();
+      await expect(canvas).toBeFocused();
       await page.keyboard.press("KeyV");
       await page.keyboard.up("ControlRight");
       await expect.poll(async () => (await fetchSyntheticTelemetry(page)).input_events
@@ -528,10 +543,9 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     const settings = page.getByRole("button", { name: "Settings", exact: true });
     const local = page.getByRole("button", { name: "Local (Low Latency)" });
     const embedded = page.getByRole("button", { name: "Embedded (Host)" });
-    const ime = page.getByLabel("Remote IME input");
     const showsCursor = async () => (await fetchSyntheticTelemetry(page)).shows_cursor;
     const savedMode = () => page.evaluate(() => localStorage.getItem("mirror.cursorMode.v1"));
-    await expect(ime).toBeFocused();
+    await expect(canvas).toBeFocused();
     await expect.poll(showsCursor).toBe(false);
     await canvas.hover();
     await expect(canvas).toHaveCSS("cursor", "default");
@@ -543,7 +557,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     expect(await savedMode()).toBe("embedded");
     await expect(canvas).toHaveCSS("cursor", "default");
     await page.reload();
-    await expect(ime).toBeFocused();
+    await expect(canvas).toBeFocused();
     await ensureHudExpanded(page);
     await settings.click();
     await expect(embedded).toHaveAttribute("aria-pressed", "true");
@@ -552,7 +566,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await expect.poll(showsCursor).toBe(false);
     expect(await savedMode()).toBe("local");
     await page.getByRole("button", { name: "Done" }).click();
-    await expect(ime).toBeFocused();
+    await expect(canvas).toBeFocused();
     await canvas.hover();
     await expect(canvas).toHaveCSS("cursor", "default");
   });
@@ -560,24 +574,24 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
   test("restores the terminal preset and close preference after reload", async ({ page }) => {
     await prepareSyntheticViewer(page);
     await login(page);
-    const ime = page.getByLabel("Remote IME input");
+    const canvas = page.locator("canvas");
     const settings = page.getByRole("button", { name: "Settings", exact: true });
     const terminal = page.getByRole("button", { name: /^Left Ctrl → ⌘, Right Ctrl → ⌃/ });
     const guardSwitch = page.getByRole("switch", { name: /Warn before closing tab/ });
-    await expect(ime).toBeFocused();
+    await expect(canvas).toBeFocused();
     await ensureHudExpanded(page);
     await settings.click();
     await terminal.click();
     await expect(guardSwitch).toBeChecked();
     await guardSwitch.click();
     await page.reload();
-    await expect(ime).toBeFocused();
+    await expect(canvas).toBeFocused();
     await ensureHudExpanded(page);
     await settings.click();
     await expect(terminal).toHaveAttribute("aria-pressed", "true");
     await expect(guardSwitch).not.toBeChecked();
     await page.getByRole("button", { name: "Done" }).click();
-    await expect(ime).toBeFocused();
+    await expect(canvas).toBeFocused();
 
     const start = (await fetchSyntheticTelemetry(page)).input_events.length;
     await page.keyboard.press("ControlRight+KeyC");
@@ -612,11 +626,11 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
       });
     });
     await login(page);
-    const ime = page.getByLabel("Remote IME input");
+    const canvas = page.locator("canvas");
     const keyboard = page.getByRole("button", { name: "Keyboard", exact: true });
     const menu = page.getByRole("dialog", { name: "Keyboard" });
     const guarded = () => closeGuardActive(page);
-    await expect(ime).toBeFocused();
+    await expect(canvas).toBeFocused();
     await expect.poll(guarded).toBe(true);
     await ensureHudExpanded(page);
     await page.getByRole("button", { name: "Settings", exact: true }).click();
@@ -625,7 +639,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await expect.poll(guarded).toBe(false);
     await guardSwitch.click();
     await page.getByRole("button", { name: "Done" }).click();
-    await expect(ime).toBeFocused();
+    await expect(canvas).toBeFocused();
 
     await keyboard.click();
     const close = menu.getByRole("button", { name: "Close keyboard menu" });
@@ -643,7 +657,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await expect(close).toBeFocused();
     await expect.poll(guarded).toBe(false);
     await close.click();
-    await expect(ime).toBeFocused();
+    await expect(canvas).toBeFocused();
 
     const start = (await fetchSyntheticTelemetry(page)).input_events.length;
     await page.keyboard.down("ShiftLeft");

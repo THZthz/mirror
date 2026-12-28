@@ -68,10 +68,6 @@ pub enum InputEvent {
 pub trait InputInjector: Send + Sync {
     fn inject(&self, event: InputEvent) -> Result<(), InputError>;
     fn set_display(&self, _display_id: u32) {}
-    /// Called when an active streaming session begins.
-    fn on_session_start(&self) {}
-    /// Called when an active streaming session ends.
-    fn on_session_end(&self) {}
     /// Whether the platform permits event posting; this is not delivery confirmation.
     fn post_event_access(&self) -> Option<bool> {
         None
@@ -123,7 +119,6 @@ impl SessionInput {
             return false;
         }
         self.injector.set_display(display_id);
-        self.injector.on_session_start();
         *state = SessionState::Active;
         true
     }
@@ -143,11 +138,11 @@ impl SessionInput {
         self.stop_flag.store(true, Ordering::Release);
         self.stopped.notify_waiters();
         let mut state = self.state.write().expect("session input lock poisoned");
-        if std::mem::replace(&mut *state, SessionState::Revoked) == SessionState::Active {
-            if let Err(err) = self.injector.inject(InputEvent::ReleaseAllModifiers) {
-                tracing::warn!(session_id = self.id, error = %err, "failed to release session input");
-            }
-            self.injector.on_session_end();
+        if std::mem::replace(&mut *state, SessionState::Revoked) != SessionState::Active {
+            return;
+        }
+        if let Err(err) = self.injector.inject(InputEvent::ReleaseAllModifiers) {
+            tracing::warn!(session_id = self.id, error = %err, "failed to release session input");
         }
     }
 }
@@ -201,12 +196,6 @@ impl InputInjector for ObservedInputInjector {
     fn set_display(&self, display_id: u32) {
         self.inner.set_display(display_id);
     }
-    fn on_session_start(&self) {
-        self.inner.on_session_start();
-    }
-    fn on_session_end(&self) {
-        self.inner.on_session_end();
-    }
     fn post_event_access(&self) -> Option<bool> {
         self.inner.post_event_access()
     }
@@ -217,8 +206,6 @@ impl InputInjector for ObservedInputInjector {
 pub struct RecordingInputSink {
     events: std::sync::Mutex<Vec<InputEvent>>,
     selected_display: std::sync::atomic::AtomicU32,
-    session_starts: AtomicU64,
-    session_ends: AtomicU64,
 }
 
 impl RecordingInputSink {
@@ -229,14 +216,6 @@ impl RecordingInputSink {
     pub fn selected_display(&self) -> u32 {
         self.selected_display
             .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn session_starts(&self) -> u64 {
-        self.session_starts.load(Ordering::Relaxed)
-    }
-
-    pub fn session_ends(&self) -> u64 {
-        self.session_ends.load(Ordering::Relaxed)
     }
 }
 
@@ -253,19 +232,23 @@ impl InputInjector for RecordingInputSink {
         self.selected_display
             .store(display_id, std::sync::atomic::Ordering::Relaxed);
     }
-
-    fn on_session_start(&self) {
-        self.session_starts.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn on_session_end(&self) {
-        self.session_ends.fetch_add(1, Ordering::Relaxed);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_only_selects_the_display_and_releases_input_once() {
+        let sink = Arc::new(RecordingInputSink::default());
+        let session = SessionInput::new(1, sink.clone());
+        assert!(session.start(42));
+        assert_eq!(sink.selected_display(), 42);
+        assert!(sink.snapshot().is_empty());
+        session.revoke();
+        session.revoke();
+        assert_eq!(sink.snapshot(), [InputEvent::ReleaseAllModifiers]);
+    }
 
     #[test]
     fn observed_input_reports_acceptance_and_denial_not_raw_events() {

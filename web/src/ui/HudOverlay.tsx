@@ -161,7 +161,7 @@ export function HudOverlay({
     if (!next) scheduleCollapse(LEAVE_COLLAPSE_DELAY_MS);
   }
 
-  // Keep pointer clicks from stealing IME focus while allowing keyboard Tab navigation.
+  // Keep pointer clicks from stealing canvas focus while allowing keyboard Tab navigation.
   function preventPointerFocus(e: MouseEvent<HTMLButtonElement>) {
     e.preventDefault();
   }

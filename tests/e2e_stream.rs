@@ -18,7 +18,7 @@ use mirror::capture::{
 use mirror::clipboard::{ClipboardProvider, InMemoryClipboard};
 use mirror::config::{ColorRange, Config, ConnectionProfile, QualityPreset, ResolutionScale};
 use mirror::encode::{CodecPreference, VideoCodec};
-use mirror::input::{InputEvent, InputInjector};
+use mirror::input::{InputEvent, InputInjector, RecordingInputSink};
 use mirror::protocol::{ClientCapabilitiesPacket, CursorMode, DecodeAckPacket, WireMessage};
 use mirror::server::tls::LowLatencyTcpAcceptor;
 use mirror::server::{SessionBackend, SyntheticSessionBackend, build_router_with_backend};
@@ -148,6 +148,17 @@ impl<B> Drop for TestHost<B> {
 
 async fn send_packet(ws: &mut ClientSocket, message: WireMessage) {
     ws.send(WsMessage::Binary(message.encode())).await.unwrap();
+}
+
+async fn expect_input_after_close(sink: &RecordingInputSink, expected: &[InputEvent]) {
+    timeout(Duration::from_secs(2), async {
+        while sink.snapshot().len() < expected.len() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for input release");
+    assert_eq!(sink.snapshot(), expected);
 }
 
 async fn next_packet(ws: &mut ClientSocket) -> WireMessage {
@@ -330,10 +341,27 @@ async fn dual_socket_control_and_ordered_video_share_one_session() {
         send_packet(&mut control, message).await;
     }
     heartbeat(&mut control).await;
-    assert_eq!(host.backend.input_sink.snapshot(), [movement]);
+    let mut expected = vec![movement];
+    assert_eq!(host.backend.input_sink.snapshot(), expected);
     let mut video = host.attach(token).await;
     initial_video(&mut control, &mut video).await;
-    assert_eq!(host.backend.input_sink.session_starts(), 1);
+    for (code, pressed) in [
+        ("CapsLock", true),
+        ("CapsLock", false),
+        ("ControlLeft", true),
+        ("Space", true),
+        ("Space", false),
+        ("ControlLeft", false),
+    ] {
+        let event = InputEvent::Key {
+            code: code.into(),
+            pressed,
+        };
+        send_packet(&mut control, WireMessage::InputEvent(event.clone())).await;
+        expected.push(event);
+    }
+    heartbeat(&mut control).await;
+    assert_eq!(host.backend.input_sink.snapshot(), expected);
     assert!(!host.backend.synthetic_telemetry().unwrap().shows_cursor);
     timeout(Duration::from_secs(4), async {
         loop {
@@ -404,8 +432,7 @@ async fn video_offer_requires_the_first_packet_matching_cookie_and_single_use_to
         next_packet(&mut video).await,
         WireMessage::VideoFrame(_)
     ));
-    assert_eq!(host.backend.input_sink.session_starts(), 1);
-    assert_eq!(host.backend.input_sink.session_ends(), 0);
+    assert!(host.backend.input_sink.snapshot().is_empty());
 }
 
 #[tokio::test]
@@ -472,15 +499,15 @@ async fn control_takeover_closes_both_channels_and_revokes_pending_offers() {
     expect_close(&mut video, CloseCode::Normal).await;
     let mut replacement = host.attach(token).await;
     initial_video(&mut second, &mut replacement).await;
+    let movement = InputEvent::MouseMove { x: 0.75, y: 0.5 };
+    send_packet(&mut second, WireMessage::InputEvent(movement.clone())).await;
+    heartbeat(&mut second).await;
     assert!(host.backend.input_sink.snapshot().ends_with(&[
         key,
         button,
-        InputEvent::ReleaseAllModifiers
+        InputEvent::ReleaseAllModifiers,
+        movement,
     ]));
-    assert_eq!(
-        host.backend.input_sink.session_starts(),
-        host.backend.input_sink.session_ends() + 1
-    );
 }
 
 #[tokio::test]
@@ -497,13 +524,11 @@ async fn unexpected_disconnect_closes_the_peer_and_releases_input() {
         };
         drop(lost);
         expect_close(&mut peer, CloseCode::Error).await;
-        timeout(Duration::from_secs(2), async {
-            while host.backend.input_sink.session_ends() < index as u64 + 1 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        expect_input_after_close(
+            &host.backend.input_sink,
+            &vec![InputEvent::ReleaseAllModifiers; index + 1],
+        )
+        .await;
     }
 }
 
@@ -827,13 +852,11 @@ async fn loss_of_video_interrupts_a_stalled_control_write() {
         .unwrap();
     drop(video);
     expect_close(&mut control, CloseCode::Error).await;
-    timeout(Duration::from_secs(2), async {
-        while host.backend.synthetic.input_sink.session_ends() == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("session stopped while clipboard write was blocked");
+    expect_input_after_close(
+        &host.backend.synthetic.input_sink,
+        &[InputEvent::ReleaseAllModifiers],
+    )
+    .await;
     resume.send(()).unwrap();
 }
 
@@ -926,8 +949,12 @@ async fn assert_takeover_during(stall: Stall) {
         }
     }
     assert!(displaced.next().await.is_none());
-    let starts = if stall == Stall::CaptureStartup { 1 } else { 2 };
-    assert_eq!(backend.synthetic.input_sink.session_starts(), starts);
+    let events = backend.synthetic.input_sink.snapshot();
+    if stall == Stall::CaptureStartup {
+        assert!(events.is_empty());
+    } else {
+        assert_eq!(events, [InputEvent::ReleaseAllModifiers]);
+    }
     resume.send(()).unwrap();
     if let Some(upload) = upload {
         assert_eq!(
@@ -1102,45 +1129,23 @@ async fn end_to_end_synthetic_stream_input_and_session_preemption() {
     })
     .await
     .expect("timed out waiting for client 2 keyframe");
-    assert_eq!(input_sink.session_ends(), 1);
+    let mut expected = vec![
+        InputEvent::MouseMove { x: 0.5, y: 0.25 },
+        InputEvent::Key {
+            code: "ShiftLeft".into(),
+            pressed: true,
+        },
+        InputEvent::ReleaseAllModifiers,
+    ];
     assert_eq!(
         input_sink.snapshot(),
-        [
-            InputEvent::MouseMove { x: 0.5, y: 0.25 },
-            InputEvent::Key {
-                code: "ShiftLeft".into(),
-                pressed: true,
-            },
-            InputEvent::ReleaseAllModifiers,
-        ],
+        expected,
         "preemption must release held modifiers before client 2 takes control"
     );
 
     let _ = ws2.close(None).await;
-    let teardown_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while input_sink.session_ends() < 2 && tokio::time::Instant::now() < teardown_deadline {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-
-    assert_eq!(
-        input_sink
-            .snapshot()
-            .iter()
-            .filter(|e| **e == InputEvent::ReleaseAllModifiers)
-            .count(),
-        2,
-        "both sessions must release their modifiers"
-    );
-    assert_eq!(
-        input_sink.session_starts(),
-        2,
-        "each active streaming session must invoke on_session_start"
-    );
-    assert_eq!(
-        input_sink.session_ends(),
-        2,
-        "preemption and disconnect must each invoke on_session_end"
-    );
+    expected.push(InputEvent::ReleaseAllModifiers);
+    expect_input_after_close(&input_sink, &expected).await;
 
     handle.shutdown();
     let _ = timeout(Duration::from_secs(2), server_task).await;

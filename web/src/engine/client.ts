@@ -88,7 +88,6 @@ export type ClientCapabilitiesSnapshot = ProbedVideoCapabilities;
 
 export interface MirrorClientOptions {
   canvas: HTMLCanvasElement;
-  imeInput?: HTMLTextAreaElement | null;
   wsUrl?: string;
   initialCodecPreference?: CodecPreferenceWire;
   initialCursorMode?: CursorMode;
@@ -172,7 +171,7 @@ export function shouldAutoReconnect(code: number, reason: string, userClosed: bo
 /**
  * Framework-free streaming session client driving binary WSS, WebCodecs video decoding,
  * WebGPU/Canvas2D rendering with physical-pixel alignment, capability negotiation,
- * clipboard sync, and raw input/IME capture.
+ * clipboard sync, and keyboard and pointer capture.
  */
 export class MirrorClient {
   private readonly options: MirrorClientOptions;
@@ -327,7 +326,6 @@ export class MirrorClient {
 
     this.inputCapture = new InputCaptureController({
       canvas: this.canvas,
-      imeInput: options.imeInput,
       isPaused: options.isInputPaused,
       isMoveBackpressured: () => (this.ws?.bufferedAmount ?? 0) > MOVE_BACKPRESSURE_BYTES,
       getModifierMode: options.getModifierMode,

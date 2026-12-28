@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InputCaptureController, type InputCaptureOptions } from "./input";
+import { resolveModifierMode } from "./keymap";
 import type { ClientInputEvent } from "./protocol";
 
 function makeTarget() {
@@ -48,17 +49,15 @@ const move = { type: "mouse_move", x: 0.25, y: 0.5 };
 const scroll = { type: "mouse_wheel", dx: 16, dy: -32 };
 
 function capture(options: Partial<InputCaptureOptions> = {}, raw?: "window" | "canvas") {
-  const win = { ...makeTarget(), innerWidth: 1280, innerHeight: 800 };
+  const win = makeTarget();
   const doc = { ...makeTarget(), hidden: false, body: { tabIndex: 0 }, documentElement: { tabIndex: 0 } };
   vi.stubGlobal("window", win);
   vi.stubGlobal("document", doc);
   const canvas = { ...makeTarget(), tabIndex: 0 };
   if (raw) Object.assign(raw === "window" ? win : canvas, { onpointerrawupdate: null });
-  const ime = { ...makeTarget(), tagName: "TEXTAREA", value: "", style: { left: "", top: "" } };
   const events: ClientInputEvent[] = [];
   const controller = new InputCaptureController({
     canvas: canvas as unknown as HTMLCanvasElement,
-    imeInput: ime as unknown as HTMLTextAreaElement,
     onEvent: (event) => events.push(event),
     isPaused: () => false,
     ...options,
@@ -66,10 +65,10 @@ function capture(options: Partial<InputCaptureOptions> = {}, raw?: "window" | "c
   controller.attach();
 
   const key = (type: string, code: string, fields: Record<string, unknown> = {}) =>
-    win.dispatch(type, { code, key: code, repeat: false, target: ime, ...noModifiers, ...fields });
+    win.dispatch(type, { code, key: code, repeat: false, target: canvas, ...noModifiers, ...fields });
   const down = (code: string, fields?: Record<string, unknown>) => key("keydown", code, fields);
   const up = (code: string, fields?: Record<string, unknown>) => key("keyup", code, fields);
-  return { win, doc, canvas, ime, controller, events, down, up };
+  return { win, doc, canvas, controller, events, down, up };
 }
 
 function expectOwnership(event: ReturnType<ReturnType<typeof makeTarget>["dispatch"]>, owned: boolean) {
@@ -89,6 +88,66 @@ afterEach(() => {
 });
 
 describe("InputCaptureController keyboard ownership", () => {
+  it("focuses the current canvas without scrolling on attach, pointer down and rebind", () => {
+    const { canvas, controller } = capture();
+    expect(canvas.focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+    canvas.focus.mockClear();
+    canvas.dispatch("pointerdown", pointer);
+    expect(canvas.focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+    const next = makeTarget();
+    controller.rebindCanvas(next as unknown as HTMLCanvasElement);
+    expect(next.focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+    controller.detach();
+    controller.focusInputTarget();
+    expect(next.focus).toHaveBeenCalledOnce();
+  });
+
+  it("forwards physical keys for the Mac input source regardless of the browser's text", () => {
+    const { win, canvas, down, up, events } = capture();
+    const keys = [
+      ["CapsLock", { key: "CapsLock" }],
+      ["KeyN", { key: "Process", keyCode: 229, isComposing: true }],
+      ["Quote", { key: "Dead" }],
+      ["Comma", { key: "，" }],
+      ["Digit6", { key: "……" }],
+    ] as const;
+    win.dispatch("compositionstart", { target: canvas });
+    for (const [code, fields] of keys) {
+      expectOwnership(down(code, fields), true);
+      expectOwnership(up(code, fields), true);
+    }
+    win.dispatch("compositionend", { data: "你好", target: canvas });
+    canvas.dispatch("input", { data: "你好" });
+    expect(events).toEqual(keys.flatMap(([code]) => [press(code), release(code)]));
+  });
+
+  it("ignores events without a usable physical key code", () => {
+    const { down, up, events } = capture();
+    for (const code of ["", "Unidentified"]) {
+      expectOwnership(down(code, { key: "Process" }), false);
+      expectOwnership(up(code), false);
+    }
+    expect(events).toEqual([]);
+  });
+
+  it.each([
+    ["auto", "ControlLeft", ctrl, "MetaLeft"],
+    ["auto", "MetaLeft", meta, "ControlLeft"],
+    ["win_ctrl_to_cmd", "ControlRight", ctrl, "MetaRight"],
+    ["win_left_ctrl_to_cmd", "ControlLeft", ctrl, "MetaLeft"],
+    ["win_left_ctrl_to_cmd", "ControlRight", ctrl, "ControlRight"],
+    ["win_alt_to_cmd", "ControlLeft", ctrl, "ControlLeft"],
+    ["win_alt_to_cmd", "AltLeft", { altKey: true }, "MetaLeft"],
+    ["passthrough", "ControlLeft", ctrl, "ControlLeft"],
+  ] as const)("maps Windows %s %s+Space through the selected preset", (mode, physical, flags, remote) => {
+    const { down, up, events } = capture({ getModifierMode: () => resolveModifierMode(mode, "Windows") });
+    expectOwnership(down(physical, flags), true);
+    expectOwnership(down("Space", flags), true);
+    expectOwnership(up("Space", flags), true);
+    expectOwnership(up(physical), true);
+    expect(events).toEqual([press(remote), press("Space"), release("Space"), release(remote)]);
+  });
+
   it("reserves Ctrl+Alt+Shift+K for the local keyboard menu during remote input", () => {
     let paused = false;
     const onToggleKeyboardMenu = vi.fn(() => { paused = true; });
@@ -124,7 +183,7 @@ describe("InputCaptureController keyboard ownership", () => {
   });
 
   it("consumes both phases of a remote keystroke at window capture and removes both listeners", () => {
-    const { win, doc, ime, canvas, controller, down, up, events } = capture();
+    const { win, doc, canvas, controller, down, up, events } = capture();
     controller.attach();
     const localHandler = vi.fn();
     for (const type of ["keydown", "keyup"]) {
@@ -132,12 +191,12 @@ describe("InputCaptureController keyboard ownership", () => {
       win.addEventListener(type, localHandler);
     }
 
-    for (const target of [canvas, ime, doc.body, doc.documentElement]) {
+    for (const target of [canvas, doc.body, doc.documentElement]) {
       expectOwnership(down("Enter", { target }), true);
       expectOwnership(up("Enter", { target }), true);
     }
     expect(localHandler).not.toHaveBeenCalled();
-    expect(events).toEqual(Array(4).fill([press("Enter"), release("Enter")]).flat());
+    expect(events).toEqual(Array(3).fill([press("Enter"), release("Enter")]).flat());
     controller.detach();
     for (const type of ["keydown", "keyup"]) {
       expect(win.removeEventListener).toHaveBeenCalledWith(type, expect.any(Function), true);
@@ -195,26 +254,26 @@ describe("InputCaptureController keyboard ownership", () => {
   it.each(["Escape", "Enter", "Space"])("keeps %s dismissal, repeats and release local across Settings close", (code) => {
     let paused = false;
     const sync = vi.fn();
-    const { down, up, controller, events, win, canvas, ime } = capture({
+    const { down, up, controller, events, win, canvas } = capture({
       isPaused: () => paused, onFocusSyncClipboard: sync,
     });
     down("ShiftLeft");
     canvas.dispatch("pointerdown", { ...pointer, shiftKey: true });
     controller.releaseAll();
     paused = true;
-    ime.focus.mockClear();
+    canvas.focus.mockClear();
     expectOwnership(down(code), false);
     expectOwnership(up("ShiftLeft"), false);
     controller.focusInputTarget();
     win.dispatch("focus");
     canvas.dispatch("pointerdown", pointer);
     canvas.dispatch("wheel", wheel);
-    expect(ime.focus).not.toHaveBeenCalled();
+    expect(canvas.focus).not.toHaveBeenCalled();
     expect(sync).not.toHaveBeenCalled();
     paused = false;
     controller.focusInputTarget();
-    expect(ime.focus).toHaveBeenCalledTimes(1);
-    expectOwnership(down(code, { repeat: true, target: ime }), true);
+    expect(canvas.focus).toHaveBeenCalledTimes(1);
+    expectOwnership(down(code, { repeat: true }), true);
     expectOwnership(up(code), false);
     canvas.dispatch("pointerup", pointer);
     down("KeyT");
@@ -224,10 +283,10 @@ describe("InputCaptureController keyboard ownership", () => {
 });
 
 describe("InputCaptureController FIFO paste ordering", () => {
-  it("serializes Ctrl+V, repeats, released Ctrl, W/Q, pointer, wheel and Unicode across the barrier", async () => {
+  it("serializes Ctrl+V, repeats, released Ctrl, pointer, wheel and subsequent keys across the barrier", async () => {
     const paste = deferredPaste();
     const onBeforePaste = vi.fn(() => paste.promise);
-    const { canvas, down, up, win, ime, events } = capture({
+    const { canvas, down, up, events } = capture({
       getModifierMode: () => "win_ctrl_to_cmd", onBeforePaste,
     });
     down("ControlLeft");
@@ -243,10 +302,6 @@ describe("InputCaptureController FIFO paste ordering", () => {
     canvas.dispatch("wheel", wheel);
     down("Comma", { key: "，" });
     up("Comma");
-    win.dispatch("compositionstart");
-    win.dispatch("compositionend", { data: "你好" });
-    ime.value = "入力";
-    ime.dispatch("input");
     down("KeyQ");
     up("KeyQ");
     expect(onBeforePaste).toHaveBeenCalledTimes(1);
@@ -258,7 +313,7 @@ describe("InputCaptureController FIFO paste ordering", () => {
       press("MetaLeft"), press("KeyV"), press("KeyV"), release("KeyV"), release("MetaLeft"),
       press("KeyW"), release("KeyW"),
       click(true), move, click(false), scroll,
-      text("，"), text("你好"), text("入力"), press("KeyQ"), release("KeyQ"),
+      press("Comma"), release("Comma"), press("KeyQ"), release("KeyQ"),
     ]);
   });
 
@@ -412,8 +467,6 @@ describe("InputCaptureController FIFO paste ordering", () => {
     down("KeyW");
     canvas.dispatch("pointerdown", pointer);
     canvas.dispatch("wheel", wheel);
-    win.dispatch("compositionstart");
-    win.dispatch("compositionend", { data: "失効" });
     if (reason === "release") controller.releaseAll();
     if (reason === "blur") win.dispatch("blur");
     if (reason === "hidden") {
@@ -661,13 +714,13 @@ describe("InputCaptureController modifier recovery", () => {
 
   it("restores held modifiers after blur and releases inferred left keys on right keyup", () => {
     const sync = vi.fn();
-    const { down, up, win, events, ime } = capture({
+    const { down, up, win, events, canvas } = capture({
       getModifierMode: () => "win_ctrl_to_cmd", onFocusSyncClipboard: sync,
     });
     down("ShiftRight");
     win.dispatch("blur");
     win.dispatch("focus");
-    expect(ime.focus).toHaveBeenCalledTimes(2);
+    expect(canvas.focus).toHaveBeenCalledTimes(2);
     expect(sync).toHaveBeenCalledTimes(1);
     const held = { ...ctrl, ...meta, shiftKey: true, altKey: true };
     down("KeyX", held);
@@ -861,126 +914,6 @@ describe("InputCaptureController modifier recovery", () => {
     expect(events).toEqual([
       press("MetaLeft"), press("KeyC"), release("KeyC"), release("MetaLeft"),
       press("KeyX"), release("KeyX"),
-    ]);
-  });
-});
-
-describe("InputCaptureController IME and Unicode", () => {
-  it("leaves IME switches, dead keys, Process, composing events and local composition alone", () => {
-    const { down, up, win, events } = capture();
-    for (const code of ["CapsLock", "Lang1", "Convert"]) {
-      expectOwnership(down(code), false);
-      expectOwnership(up(code), false);
-    }
-    for (const fields of [{ key: "Dead" }, { key: "Process" }, { keyCode: 229 }, { isComposing: true }]) {
-      expectOwnership(down("KeyA", fields), false);
-      expectOwnership(up("KeyA", fields), false);
-    }
-    const target = { tagName: "INPUT" };
-    win.dispatch("compositionstart", { target });
-    win.dispatch("compositionend", { target, data: "local" });
-    expect(events).toEqual([]);
-  });
-
-  it("always releases keys transmitted before composition even for Process/229 keyups", () => {
-    const { down, up, win, ime, events } = capture();
-    down("ControlRight");
-    down("KeyA", ctrl);
-    win.dispatch("compositionstart");
-    expectOwnership(down("KeyN"), false);
-    const composing = { isComposing: true, key: "Process", keyCode: 229 };
-    expectOwnership(up("KeyN", composing), false);
-    expectOwnership(up("KeyA", composing), true);
-    expectOwnership(up("ControlRight", composing), true);
-    ime.value = "nihao";
-    ime.dispatch("input");
-    win.dispatch("compositionend", { data: "你好" });
-    expect(ime.value).toBe("");
-    expect(events).toEqual([
-      press("ControlRight"), press("KeyA"), release("KeyA"), release("ControlRight"), text("你好"),
-    ]);
-  });
-
-  it("deduplicates only a trailing input with the same commit and permits a later identical input", () => {
-    vi.useFakeTimers();
-    const { win, ime, events } = capture();
-    const input = (value: string) => {
-      ime.value = value;
-      ime.dispatch("input");
-      expect(ime.value).toBe("");
-    };
-    win.dispatch("compositionstart");
-    win.dispatch("compositionend", { data: "你好" });
-    input("你好");
-    input("你好");
-    win.dispatch("compositionstart");
-    win.dispatch("compositionend", { data: "世界" });
-    input("好");
-    win.dispatch("compositionstart");
-    ime.value = "世界";
-    win.dispatch("compositionend");
-    vi.runAllTimers();
-    input("世界");
-    expect(events).toEqual([
-      text("你好"), text("你好"), text("世界"), text("好"), text("世界"), text("世界"),
-    ]);
-  });
-
-  it.each(["blur", "pause", "cancel"])("discards preedit text and late commits on %s", (action) => {
-    let paused = false;
-    const { win, ime, events, controller } = capture({ isPaused: () => paused });
-    win.dispatch("compositionstart");
-    ime.value = "nihao";
-    ime.dispatch("input");
-    if (action === "blur") win.dispatch("blur");
-    if (action === "pause") {
-      controller.releaseAll();
-      paused = true;
-    }
-    win.dispatch("compositionend", { data: action === "cancel" ? "" : "你好" });
-    expect(ime.value).toBe("");
-    paused = false;
-    if (action !== "cancel") {
-      ime.value = "你好";
-      ime.dispatch("input");
-    }
-    win.dispatch("compositionstart");
-    win.dispatch("compositionend", { data: "好" });
-    expect(events).toEqual(action === "cancel" ? [text("好")] : [reset, text("好")]);
-  });
-
-  it("rejects a commit during focus loss and late preedit input after blur", () => {
-    const { win, doc, ime, events } = capture();
-    let focused = true;
-    Object.assign(doc, { hasFocus: () => focused });
-    win.dispatch("compositionstart");
-    focused = false;
-    win.dispatch("compositionend", { data: "stale" });
-    win.dispatch("blur");
-    ime.value = "stale";
-    ime.dispatch("input");
-    focused = true;
-    win.dispatch("focus");
-    ime.value = "preedit";
-    ime.dispatch("input", { isComposing: true });
-    expect(ime.value).toBe("");
-    ime.value = "fresh";
-    ime.dispatch("input");
-    expect(events).toEqual([reset, text("fresh")]);
-  });
-
-  it("sends single and multi-codepoint punctuation as text with owned but unsent keyups", () => {
-    const { down, up, events } = capture();
-    for (const [code, key] of [["Comma", "，"], ["Digit6", "……"], ["Minus", "——"]]) {
-      expectOwnership(down(code, { key, shiftKey: code !== "Comma" }), true);
-      expectOwnership(up(code), true);
-    }
-    up("ShiftLeft");
-    down("Comma");
-    up("Comma");
-    expect(events).toEqual([
-      text("，"), press("ShiftLeft"), text("……"), text("——"), release("ShiftLeft"),
-      press("Comma"), release("Comma"),
     ]);
   });
 });
@@ -1186,9 +1119,8 @@ describe("InputCaptureController pointer lifecycle", () => {
   });
 
   it.each(["pointercancel", "lostpointercapture"])("balances an active drag exactly once on %s", (cancel) => {
-    const { canvas, ime, events } = capture();
+    const { canvas, events } = capture();
     canvas.dispatch("pointerdown", { ...pointer, clientX: 320.4, clientY: 240.6, button: 2 });
-    expect(ime.style).toEqual({ left: "320px", top: "241px" });
     canvas.dispatch("pointermove", { ...pointer, buttons: 2 });
     canvas.dispatch(cancel, { pointerId: 1 });
     canvas.dispatch("lostpointercapture", { pointerId: 1 });
@@ -1203,6 +1135,7 @@ describe("InputCaptureController pointer lifecycle", () => {
     const { canvas, down, up, controller, events } = capture();
     const next = {
       ...makeTarget(),
+      tabIndex: 0,
       getBoundingClientRect: () => ({ left: 0, top: 0, width: 200, height: 100 }),
     };
     canvas.dispatch("pointerdown", pointer);
@@ -1213,8 +1146,9 @@ describe("InputCaptureController pointer lifecycle", () => {
     next.dispatch("pointerdown", { ...pointer, clientX: 50 });
     canvas.dispatch("pointercancel", pointer);
     next.dispatch("lostpointercapture", pointer);
-    down("KeyA");
-    up("KeyA");
+    expectOwnership(down("KeyA", { target: canvas }), false);
+    expectOwnership(down("KeyA", { target: next }), true);
+    expectOwnership(up("KeyA", { target: next }), true);
     expect(events).toEqual([
       click(true), click(true, 1), click(false), click(false, 1),
       click(true), click(false), press("KeyA"), release("KeyA"),

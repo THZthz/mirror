@@ -81,7 +81,7 @@ function clipboardItem(type: string, contents: string): ClipboardItem {
   };
 }
 
-describe("MirrorClient cursor and pointer transport", () => {
+describe("MirrorClient canvas input and cursor transport", () => {
   function openSession({ canvas = createTestCanvas(), ...options }: Partial<MirrorClientOptions> = {}) {
     vi.useFakeTimers();
     vi.spyOn(console, "info").mockImplementation(() => {});
@@ -100,6 +100,19 @@ describe("MirrorClient cursor and pointer transport", () => {
     vi.restoreAllMocks();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("focuses the canvas on connect and returns focus there after local controls close", () => {
+    let paused = false;
+    const { client, canvas } = openSession({ isInputPaused: () => paused });
+    expect(canvas.focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+    paused = true;
+    client.focusInput();
+    expect(canvas.focus).toHaveBeenCalledOnce();
+    paused = false;
+    client.focusInput();
+    expect(canvas.focus).toHaveBeenCalledTimes(2);
+    client.disconnect();
   });
 
   it("defaults to local and sends the latest cursor mode on reconnect", () => {
@@ -514,6 +527,17 @@ describe("MirrorClient remote shortcuts", () => {
       down("ControlLeft"), down("ArrowLeft"), up("ArrowLeft"), up("ControlLeft"),
       down("Escape"), up("Escape"),
     ]);
+  });
+
+  it("keeps HUD Spotlight and Input source distinct under Ctrl to Command remapping", () => {
+    const { client, packets } = clipboardSession({}, { getModifierMode: () => "win_ctrl_to_cmd" });
+    client.sendRemoteShortcut(["MetaLeft"], "Space");
+    client.sendRemoteShortcut(["ControlLeft"], "Space");
+    expect(packets).toEqual([
+      down("MetaLeft"), down("Space"), up("Space"), up("MetaLeft"),
+      down("ControlLeft"), down("Space"), up("Space"), up("ControlLeft"),
+    ]);
+    client.disconnect();
   });
 
   it("resets held input before a shortcut and ignores the late physical release", () => {

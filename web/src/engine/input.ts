@@ -5,28 +5,6 @@ import {
 } from "./keymap";
 import type { ClientInputEvent } from "./protocol";
 
-// Kept strictly on the client so OS IME toggling does not also toggle host state.
-// Note: CapsLock is intentionally included here for macOS CJK IME switching, so local
-// CapsLock will not toggle remote Caps Lock.
-const LOCAL_IME_SWITCH_CODES = new Set([
-  "CapsLock",
-  "Lang1",
-  "Lang2",
-  "Convert",
-  "NonConvert",
-  "KanaMode",
-  "Alphanumeric",
-  "Hiragana",
-  "Katakana",
-  "ZenkakuHankaku",
-]);
-
-function isDirectUnicodeKey(key: string): boolean {
-  if (!key) return false;
-  const chars = Array.from(key);
-  return chars.length > 0 && chars.every((c) => (c.codePointAt(0) ?? 0) > 0x7f);
-}
-
 // Indexed by PointerEvent.button. The buttons mask puts right before middle.
 const BUTTON_MASKS = [1, 4, 2, 8, 16, 32];
 const MOVE_INTERVAL_MS = 4;
@@ -82,7 +60,6 @@ export function normalizeClientPoint(
 
 export interface InputCaptureOptions {
   canvas: HTMLCanvasElement;
-  imeInput?: HTMLTextAreaElement | null;
   onEvent: (event: ClientInputEvent) => void;
   isPaused: () => boolean;
   isMoveBackpressured?: () => boolean;
@@ -95,13 +72,11 @@ export interface InputCaptureOptions {
 }
 
 /**
- * Framework-free DOM input listener for mouse, wheel, remapped keyboard, client-side IME
- * composition and Unicode punctuation forwarding, paste-triggered clipboard sync, and
- * blur/visibility modifier reset.
+ * Captures pointer input and remapped physical keys for the Mac's active input source.
+ * Orders paste shortcuts with clipboard sync and releases held input on focus loss.
  */
 export class InputCaptureController {
   private canvas: HTMLCanvasElement;
-  private readonly imeInput: HTMLTextAreaElement | null;
   private readonly onEvent: (event: ClientInputEvent) => void;
   private readonly isPaused: () => boolean;
   private readonly isMoveBackpressured: () => boolean;
@@ -128,13 +103,10 @@ export class InputCaptureController {
   private lastMoveAt = -Infinity;
   private readonly queue: InputOperation[] = [];
   private queueGeneration = 0;
-  private composing = false;
-  private trailingCommit: { text: string } | null = null;
   private attached = false;
 
   constructor(options: InputCaptureOptions) {
     this.canvas = options.canvas;
-    this.imeInput = options.imeInput ?? null;
     this.onEvent = options.onEvent;
     this.isPaused = options.isPaused;
     this.isMoveBackpressured = options.isMoveBackpressured ?? (() => false);
@@ -152,11 +124,8 @@ export class InputCaptureController {
     window.addEventListener("resize", this.invalidateCanvasRect);
     window.addEventListener("scroll", this.invalidateCanvasRect, true);
     document.addEventListener("fullscreenchange", this.invalidateCanvasRect);
-    this.imeInput?.addEventListener("input", this.handleImeInput);
     window.addEventListener("keydown", this.handleKeyDown, true);
     window.addEventListener("keyup", this.handleKeyUp, true);
-    window.addEventListener("compositionstart", this.handleCompositionStart);
-    window.addEventListener("compositionend", this.handleCompositionEnd);
     window.addEventListener("blur", this.loseKeyboardOwnership);
     window.addEventListener("focus", this.handleFocus);
     document.addEventListener("visibilitychange", this.handleVisibilityChange);
@@ -172,11 +141,8 @@ export class InputCaptureController {
     window.removeEventListener("resize", this.invalidateCanvasRect);
     window.removeEventListener("scroll", this.invalidateCanvasRect, true);
     document.removeEventListener("fullscreenchange", this.invalidateCanvasRect);
-    this.imeInput?.removeEventListener("input", this.handleImeInput);
     window.removeEventListener("keydown", this.handleKeyDown, true);
     window.removeEventListener("keyup", this.handleKeyUp, true);
-    window.removeEventListener("compositionstart", this.handleCompositionStart);
-    window.removeEventListener("compositionend", this.handleCompositionEnd);
     window.removeEventListener("blur", this.loseKeyboardOwnership);
     window.removeEventListener("focus", this.handleFocus);
     document.removeEventListener("visibilitychange", this.handleVisibilityChange);
@@ -235,17 +201,12 @@ export class InputCaptureController {
     this.commandChordKeys.clear();
     this.suppressedKeyUps.clear();
     this.activePointers.clear();
-    this.composing = false;
-    this.trailingCommit = null;
-    if (this.imeInput) {
-      this.imeInput.value = "";
-    }
     this.onEvent({ type: "release_all_modifiers" });
   }
 
   releaseIfActive(): void {
     this.cancelMove();
-    if (this.queue.length || this.activeKeys.size || this.activePointers.size || this.composing) {
+    if (this.queue.length || this.activeKeys.size || this.activePointers.size) {
       this.releaseAll();
     }
   }
@@ -258,27 +219,7 @@ export class InputCaptureController {
 
   focusInputTarget(): void {
     if (!this.attached || this.paused()) return;
-    if (this.imeInput) {
-      this.imeInput.focus({ preventScroll: true });
-    } else {
-      this.canvas.focus({ preventScroll: true });
-    }
-  }
-
-  private positionImeInput(clientX: number, clientY: number): void {
-    if (!this.imeInput || !this.imeInput.style) return;
-    const maxX =
-      typeof window !== "undefined" && typeof window.innerWidth === "number"
-        ? Math.max(0, window.innerWidth - 4)
-        : clientX;
-    const maxY =
-      typeof window !== "undefined" && typeof window.innerHeight === "number"
-        ? Math.max(0, window.innerHeight - 4)
-        : clientY;
-    const x = Math.min(maxX, Math.max(0, Math.round(clientX)));
-    const y = Math.min(maxY, Math.max(0, Math.round(clientY)));
-    this.imeInput.style.left = `${x}px`;
-    this.imeInput.style.top = `${y}px`;
+    this.canvas.focus({ preventScroll: true });
   }
 
   private invalidateCanvasRect = (): void => {
@@ -504,7 +445,6 @@ export class InputCaptureController {
     if (this.paused()) return;
     e.preventDefault();
     this.flushMove();
-    this.positionImeInput(e.clientX, e.clientY);
     this.focusInputTarget();
     try {
       this.canvas.setPointerCapture(e.pointerId);
@@ -565,7 +505,6 @@ export class InputCaptureController {
     if (
       !target ||
       target === this.canvas ||
-      target === this.imeInput ||
       target === document.body ||
       target === document.documentElement
     ) return false;
@@ -589,21 +528,12 @@ export class InputCaptureController {
       if (!e.repeat) this.suppressedKeyUps.delete(e.code);
       return;
     }
-    if (
-      LOCAL_IME_SWITCH_CODES.has(e.code) ||
-      this.composing ||
-      e.isComposing ||
-      e.key === "Process" ||
-      e.key === "Dead" ||
-      e.keyCode === 229
-    ) return;
+    if (!e.code || e.code === "Unidentified") return;
 
     consume(e);
     const held = this.activeKeys.get(e.code);
-    // Once focus returns to the hidden textarea, a repeat from a local control
-    // would otherwise insert text (for example Enter after closing Settings).
+    // A key held across dialog dismissal still belongs to the local control.
     if (e.repeat && !held && !this.suppressedKeyUps.has(e.code)) return;
-    this.trailingCommit = null;
     this.suppressedKeyUps.delete(e.code);
 
     if (
@@ -622,12 +552,10 @@ export class InputCaptureController {
       return;
     }
 
-    const printableAltGr = altGraph && e.key && Array.from(e.key).length === 1;
-    const plainText = !e.ctrlKey && !e.altKey && !e.metaKey && !this.isRemoteCommandHeld();
-    if (printableAltGr || ((altGraph || plainText) && isDirectUnicodeKey(e.key))) {
+    // AltGr produces layout-specific characters with synthetic Ctrl+Alt flags.
+    if (altGraph && e.key && Array.from(e.key).length === 1) {
       if (held) this.releaseKey(e.code);
       this.suppressedKeyUps.add(e.code);
-      if (this.imeInput) this.imeInput.value = "";
       this.enqueue({ type: "unicode_text", text: e.key });
       return;
     }
@@ -661,51 +589,14 @@ export class InputCaptureController {
       return;
     }
 
-    // The matching press owns this release even if focus moved or composition started.
+    // The matching press owns this release even if focus moved.
     consume(e);
-    if (!modifier && !this.composing && !e.isComposing && !this.isLocalTarget(e.target)) {
+    if (!modifier && !this.isLocalTarget(e.target)) {
       this.reconcileModifiers(e);
     }
     this.releaseKey(e.code);
     if (inferred && inferred !== e.code) this.releaseKey(inferred);
     this.suppressedKeyUps.delete(e.code);
-  };
-
-  private acceptsImeInput(): boolean {
-    return !this.paused() && !document.hidden && document.hasFocus?.() !== false;
-  }
-
-  private handleCompositionStart = (e: CompositionEvent): void => {
-    if (!this.acceptsImeInput() || this.isLocalTarget(e.target)) return;
-    this.trailingCommit = null;
-    this.composing = true;
-  };
-
-  private handleCompositionEnd = (e: CompositionEvent): void => {
-    const started = this.composing;
-    this.composing = false;
-    if (this.isLocalTarget(e.target)) return;
-    const text = typeof e.data === "string" ? e.data : (this.imeInput?.value ?? "");
-    if (this.imeInput) this.imeInput.value = "";
-    if (!text) return;
-    // Some IMEs refill the textarea and dispatch input in the same commit task.
-    const commit = { text };
-    this.trailingCommit = commit;
-    setTimeout(() => {
-      if (this.trailingCommit === commit) this.trailingCommit = null;
-    }, 0);
-    if (started && this.acceptsImeInput()) this.enqueue({ type: "unicode_text", text });
-  };
-
-  private handleImeInput = (e: Event): void => {
-    if (this.composing || !this.imeInput) return;
-    const text = this.imeInput.value;
-    this.imeInput.value = "";
-    if ("isComposing" in e && e.isComposing) return;
-    const duplicate = text === this.trailingCommit?.text;
-    this.trailingCommit = null;
-    if (!this.acceptsImeInput() || !text || duplicate) return;
-    this.enqueue({ type: "unicode_text", text });
   };
 
   private loseKeyboardOwnership = (): void => {

@@ -2393,7 +2393,6 @@ mod tests {
             sink.snapshot(),
             [InputEvent::ReleaseAllModifiers, held.clone()]
         );
-        assert_eq!(sink.session_ends(), 1);
         let owner = second.input.clone();
         drop(second);
         assert!(owner.is_cancelled());
@@ -2405,7 +2404,6 @@ mod tests {
                 InputEvent::ReleaseAllModifiers
             ]
         );
-        assert_eq!(sink.session_ends(), 2);
     }
 
     #[test]

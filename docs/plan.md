@@ -28,7 +28,7 @@ It is purpose-built for **coding and office workflows** in restricted remote env
 | **Encoding** | Native `VideoToolbox` (`VTCompressionSession`) | Hardware H.264 (Phase 1) & capability-negotiated HEVC / HEVC 4:2:2 10-bit (Phase 2) via client `VideoDecoder.isConfigSupported()` probing, with native 2x HiDPI 4:2:0 as the universal high-clarity baseline. Tuned for a **~24 Mbps tunnel**: default **9 Mbps** average bitrate (8–10 Mbps) and **17 Mbps** peak `DataRateLimits` (16–18 Mbps) leaving ~25–30% headroom, with UI Low/Medium/High presets. Real-time mode, B-frames disabled, on-demand IDR, zero external dylibs; allows software fallback in virtualized CI tests. |
 | **Transport** | Single-port HTTPS + Binary WSS (`Transport` trait) | Works out of the box over a single SakuraFrp TCP tunnel; avoids ICE/STUN/TURN/UDP issues in v1 while keeping WebRTC (`str0m`) pluggable. Uses `TCP_NODELAY`, bounded socket buffers, client decode-ACK timestamps, heartbeat timeouts, and strict drop-until-IDR congestion control. |
 | **TLS & Auth** | Persisted self-signed TLS (`rcgen` + `rustls`) + password/token auth (+ loopback `--no-tls`) | Auto-generated cert/key persisted to disk with configurable SANs (LAN IP, `localhost`, tunnel domain) to satisfy HTTPS Secure Context without repeated browser warnings. Optional `--no-tls` restricted to `127.0.0.1` supports Tailscale Serve / local reverse proxies. Enforces strong password/high-entropy token for public tunnels, rate limiting, and WebSocket `Origin` validation. |
-| **Input** | `CoreGraphics` (`CGEvent`) | Native mouse move/click/scroll and keyboard injection on macOS. Uses normalized `[0.0, 1.0]` coordinates mapped to target `CGDisplayBounds` (HiDPI & negative multi-monitor safe), modifier auto-release on blur/disconnect, and `compositionend` Unicode injection for IME compatibility. |
+| **Input** | `CoreGraphics` (`CGEvent`) | Native mouse move/click/scroll and keyboard injection on macOS. Uses normalized `[0.0, 1.0]` coordinates mapped to target `CGDisplayBounds` (HiDPI & negative multi-monitor safe) and releases held input on blur or disconnect. The Mac’s active input source handles text composition. |
 | **Host Operation** | Local dev via `cargo run`; deployed as signed windowless `Mirror.app` + user `LaunchAgent` | No native macOS GUI or menu-bar app (`LSUIElement = true`); all runtime tuning happens in the browser UI. During local development, `cargo run` inherits Terminal/IDE TCC permissions directly without re-signing every build. For `LaunchAgent` deployment (reading config from `~/.config/mirror/.env`), `just package` / `just install-agent` builds and signs a windowless `Mirror.app` bundle with a fixed `CFBundleIdentifier` so macOS 14/15 TCC permissions persist reliably. |
 | **Frontend UI** | React 19 + TypeScript + Tailwind CSS v4 + Zustand + Radix UI (Vite, embedded via `rust-embed`) | Fast, clean UI development for auth/HUD/settings (centered on 1-click fullscreen for `Keyboard Lock`), while keeping the 60 fps media/input hot path in a framework-free TypeScript engine (`web/src/engine/`) with strict `VideoFrame.close()` lifecycle management. |
 
@@ -85,7 +85,7 @@ mirror/
 └── web/              # Vite + React 19 + TS + Tailwind v4 + Zustand + Radix UI
     ├── e2e/          # Playwright Chrome WebCodecs + input round-trip browser E2E tests
     └── src/
-        ├── engine/   # WSS client, codec probing, WebCodecs video decoding, canvas, input/IME
+        ├── engine/   # WSS client, codec probing, WebCodecs video decoding, canvas, keyboard and pointer capture
         ├── store/    # Zustand state (connection status, presets, codec, display, throttled stats)
         └── ui/       # Login, fullscreen floating toolbar, settings dialogs (Radix UI)
 ```
@@ -107,7 +107,7 @@ Hardware/TCC-dependent modules are abstracted behind `CaptureSource` and `InputI
    - `input`: browser `KeyboardEvent.code` -> macOS `CGKeyCode`, modifier remapping, release-all-modifiers on disconnect/blur, and `[0.0, 1.0]` -> `CGDisplayBounds` coordinate mapping
 2. **Tier 2 — Encoder & Browser E2E Integration Tests (Local & macOS CI, no TCC needed)**
    - **Offline VideoToolbox test**: feed synthetic in-memory `CVPixelBuffer` frames into `VTCompressionSession` (allowing software-encoder fallback when virtualized CI runners lack hardware encoding) and assert valid SPS/PPS + IDR output, dynamic bitrate updates, and clean teardown.
-   - **Frontend unit tests (`vitest`)**: binary packet parser, input/IME serializer, and Zustand store transitions.
+   - **Frontend unit tests (`vitest`)**: binary packet parser, input capture and serialization, and Zustand store transitions.
    - **Browser E2E (`Playwright` with `channel: 'chrome'`)**: start `mirror` with `SyntheticFrameSource` (through real `VideoToolbox`) + `RecordingInputSink`, log in, connect over WSS, verify `WebCodecs` decodes non-blank H.264 frames onto `<canvas>` without leaking `VideoFrame` handles, and assert mouse/keyboard events round-trip to the backend. (Uses installed Chrome/Edge rather than Playwright's bundled open-source Chromium, which lacks H.264/HEVC decoders.)
 3. **Tier 3 — Host Smoke Tests (`cargo test -- --ignored` / `just smoke`, local Mac only)**
    - 5-second live `ScreenCaptureKit` -> hardware `VideoToolbox` capture benchmark (FPS, encode latency p95, zero dropped/leaked frames), `IOPMAssertion` sanity check, and live `CGEvent` test.
@@ -126,7 +126,7 @@ Hardware/TCC-dependent modules are abstracted behind `CaptureSource` and `InputI
 ### Phase 2 — Daily-Driver Coding Polish
 - [x] Dynamic bitrate adaptation / IDR recovery and resolution scaling options
 - [x] Client-probed (`VideoDecoder.isConfigSupported()`) HEVC and HEVC 4:2:2 10-bit negotiation (native VideoToolbox, zero external deps) with automatic fallback to native 2x HiDPI H.264 / 4:2:0
-- [x] Windows/Linux ↔ macOS modifier remapping (`Ctrl`/`Win`/`Alt` ↔ `Cmd`/`Option`), 1-click fullscreen `Keyboard Lock`, and IME (`compositionend`) Unicode input
+- [x] Windows/Linux ↔ macOS modifier remapping (`Ctrl`/`Win`/`Alt` ↔ `Cmd`/`Option`), 1-click fullscreen `Keyboard Lock`, and text composition on the remote Mac
 - [x] Bidirectional clipboard sync and optional multi-display picker
 
 ### Phase 3 — Optional Enhancements

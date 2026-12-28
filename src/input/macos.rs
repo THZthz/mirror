@@ -1,5 +1,3 @@
-use std::ffi::c_void;
-use std::ptr::NonNull;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -17,57 +15,6 @@ use super::{DisplayBounds, InputError, InputEvent, InputInjector};
 
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(500);
 const DOUBLE_CLICK_DISTANCE_PT: f64 = 6.0;
-
-#[link(name = "Carbon", kind = "framework")]
-unsafe extern "C" {
-    fn TISCopyCurrentKeyboardInputSource() -> *mut c_void;
-    fn TISCopyCurrentASCIICapableKeyboardInputSource() -> *mut c_void;
-    fn TISSelectInputSource(input_source: *mut c_void) -> i32;
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFEqual(cf1: *const c_void, cf2: *const c_void) -> u8;
-    fn CFRelease(cf: *const c_void);
-}
-
-/// Owned `TISInputSourceRef` released automatically on drop.
-struct OwnedInputSource(NonNull<c_void>);
-
-// SAFETY: `TISInputSourceRef` is an immutable CoreFoundation reference synchronized by `Mutex`.
-// Note: Carbon HIToolbox `TIS*` functions are documented as main-thread-only; calling them from
-// Tokio worker threads relies on current macOS CLI behavior and should be dispatched to a main
-// runloop if AppKit/HIToolbox main-queue assertions are ever enabled in this process.
-unsafe impl Send for OwnedInputSource {}
-
-impl OwnedInputSource {
-    fn copy_current() -> Option<Self> {
-        // SAFETY: Returns a newly retained `TISInputSourceRef` or null.
-        NonNull::new(unsafe { TISCopyCurrentKeyboardInputSource() }).map(Self)
-    }
-
-    fn copy_ascii_capable() -> Option<Self> {
-        // SAFETY: Returns a newly retained `TISInputSourceRef` or null.
-        NonNull::new(unsafe { TISCopyCurrentASCIICapableKeyboardInputSource() }).map(Self)
-    }
-
-    fn equals(&self, other: &Self) -> bool {
-        // SAFETY: Both pointers are valid non-null CFTypeRefs.
-        unsafe { CFEqual(self.0.as_ptr(), other.0.as_ptr()) != 0 }
-    }
-
-    fn select(&self) -> i32 {
-        // SAFETY: Pointer is a valid non-null `TISInputSourceRef`.
-        unsafe { TISSelectInputSource(self.0.as_ptr()) }
-    }
-}
-
-impl Drop for OwnedInputSource {
-    fn drop(&mut self) {
-        // SAFETY: Matches the retain from `TISCopy*`.
-        unsafe { CFRelease(self.0.as_ptr()) };
-    }
-}
 
 fn cg_modifier_flags(modifiers: &ModifierState) -> CGEventFlags {
     // IOLLEvent.h device masks identify each side independently of the aggregate flags.
@@ -97,6 +44,9 @@ fn cg_modifier_flags(modifiers: &ModifierState) -> CGEventFlags {
         if held {
             flags |= aggregate | CGEventFlags::from_bits_retain(device);
         }
+    }
+    if modifiers.caps_lock {
+        flags |= CGEventFlags::MaskAlphaShift;
     }
     flags
 }
@@ -147,9 +97,6 @@ struct InjectorState {
     pointer: PointerState,
     post_event_access: Option<(Instant, bool)>,
     needs_release: bool,
-    active_sessions: usize,
-    saved_input_source: Option<OwnedInputSource>,
-    selected_ascii_source: Option<OwnedInputSource>,
 }
 
 impl InjectorState {
@@ -162,7 +109,7 @@ impl InjectorState {
             }
             self.needs_release = !self.pressed_keys.is_empty()
                 || self.pointer.any_down()
-                || self.modifiers != ModifierState::default();
+                || self.modifiers.any_down();
         }
         self.post_event_access = Some((now, allowed));
     }
@@ -193,7 +140,7 @@ impl InjectorState {
         if let Some(key) = ModifierKey::from_browser_code(code) {
             let mut next = self.modifiers.clone();
             next.update(key, pressed);
-            if !pressed && next == self.modifiers {
+            if next == self.modifiers && (!pressed || key == ModifierKey::CapsLock) {
                 return Ok(());
             }
             post(keycode, pressed, cg_modifier_flags(&next))?;
@@ -403,58 +350,6 @@ impl InputInjector for CoreGraphicsInputInjector {
             CGMainDisplayID()
         };
         self.target_display_id.store(target, Ordering::Relaxed);
-    }
-
-    fn on_session_start(&self) {
-        let mut state = self.state.lock().expect("input state lock poisoned");
-        state.active_sessions = state.active_sessions.saturating_add(1);
-        if state.active_sessions > 1 {
-            return;
-        }
-        let (Some(current), Some(ascii)) = (
-            OwnedInputSource::copy_current(),
-            OwnedInputSource::copy_ascii_capable(),
-        ) else {
-            debug!("unable to query macOS keyboard input sources on session start");
-            return;
-        };
-        if current.equals(&ascii) {
-            return;
-        }
-        let status = ascii.select();
-        if status == 0 {
-            state.saved_input_source = Some(current);
-            state.selected_ascii_source = Some(ascii);
-            debug!("switched macOS input source to ASCII-capable layout for client IME session");
-        } else {
-            warn!(
-                status,
-                "failed to switch macOS input source to ASCII-capable layout"
-            );
-        }
-    }
-
-    fn on_session_end(&self) {
-        let mut state = self.state.lock().expect("input state lock poisoned");
-        state.active_sessions = state.active_sessions.saturating_sub(1);
-        if state.active_sessions > 0 {
-            return;
-        }
-        if let (Some(previous), Some(selected)) = (
-            state.saved_input_source.take(),
-            state.selected_ascii_source.take(),
-        ) && OwnedInputSource::copy_current().is_some_and(|current| current.equals(&selected))
-        {
-            let status = previous.select();
-            if status == 0 {
-                debug!("restored previous macOS input source on session end");
-            } else {
-                warn!(
-                    status,
-                    "failed to restore previous macOS input source on session end"
-                );
-            }
-        }
     }
 
     fn inject(&self, event: InputEvent) -> Result<(), InputError> {
@@ -681,6 +576,40 @@ mod tests {
                 assert_eq!(cg_modifier_flags(&state).bits(), expected, "{key:?}");
             }
         }
+    }
+
+    #[test]
+    fn caps_lock_posts_both_edges_and_preserves_the_latch_on_cleanup() {
+        let mut state = InjectorState::default();
+        let mut events = Vec::new();
+        let mut post = |key, pressed, flags| {
+            events.push((key, pressed, flags));
+            Ok(())
+        };
+        state.key_event("CapsLock", true, &mut post).unwrap();
+        state.key_event("CapsLock", true, &mut post).unwrap();
+        state.key_event("CapsLock", false, &mut post).unwrap();
+        state.key_event("KeyA", true, &mut post).unwrap();
+        state
+            .release_all(&mut post, |_, _, _, _, _| unreachable!())
+            .unwrap();
+        state.key_event("CapsLock", true, &mut post).unwrap();
+        state
+            .release_all(&mut post, |_, _, _, _, _| unreachable!())
+            .unwrap();
+        state.key_event("CapsLock", false, &mut post).unwrap();
+        let locked = CGEventFlags::MaskAlphaShift;
+        assert_eq!(
+            events,
+            [
+                (0x39, true, locked),
+                (0x39, false, locked),
+                (0x00, true, locked),
+                (0x00, false, locked),
+                (0x39, true, CGEventFlags::empty()),
+                (0x39, false, CGEventFlags::empty()),
+            ]
+        );
     }
 
     #[test]

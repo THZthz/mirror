@@ -1322,7 +1322,7 @@ mod tests {
     #[tokio::test]
     async fn clipboard_uploads_follow_registered_viewer_even_during_startup() {
         let backend = Arc::new(SyntheticSessionBackend::new(640, 360));
-        let state = AppState::new(test_config(), backend.clone());
+        let state = AppState::new(test_config(), backend);
         let cookie = state.auth.issue_session_cookie();
         let cookie = cookie.split(';').next().unwrap();
         let app = Router::new()
@@ -1356,7 +1356,7 @@ mod tests {
         assert_eq!(upload("").await, StatusCode::CONFLICT);
         assert_eq!(upload("?viewer=other").await, StatusCode::CONFLICT);
         assert_eq!(upload("?viewer=current").await, StatusCode::OK);
-        assert_eq!(backend.input_sink.session_starts(), 1);
+        assert!(viewer.with_active(|_| ()).is_none());
         assert!(viewer.start(1));
         assert_eq!(upload("").await, StatusCode::CONFLICT);
         assert_eq!(upload("?viewer=current").await, StatusCode::OK);
@@ -1473,7 +1473,6 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(backend.input_sink.session_ends(), 1);
 
         let active_png = b"\x89PNG\r\n\x1a\nactive";
         assert_eq!(

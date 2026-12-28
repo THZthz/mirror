@@ -39,7 +39,6 @@ export function App() {
   const updateStats = useMirrorStore((s) => s.updateStats);
   const recordStatsSnapshot = useMirrorStore((s) => s.recordStatsSnapshot);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const imeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const clientRef = useRef<MirrorClient | null>(null);
   const [canvasKey, setCanvasKey] = useState(0);
   const appliedCanvasKeyRef = useRef(0);
@@ -116,7 +115,6 @@ export function App() {
     const initialState = useMirrorStore.getState();
     const client = new MirrorClient({
       canvas,
-      imeInput: imeInputRef.current,
       initialCodecPreference: initialState.codecPreference,
       initialCursorMode: initialState.cursorMode,
       initialRendererOptions: {
@@ -313,16 +311,6 @@ export function App() {
 
   return (
     <div className="relative flex h-screen w-screen items-center justify-center overflow-hidden bg-[#131314] select-none">
-      {/* Hidden editable target so desktop Chrome/Edge OS IME composition works cleanly. */}
-      <textarea
-        ref={imeInputRef}
-        aria-label="Remote IME input"
-        autoCapitalize="off"
-        autoComplete="off"
-        autoCorrect="off"
-        spellCheck={false}
-        className="pointer-events-none fixed top-0 left-0 h-1 w-1 opacity-0"
-      />
       <HudOverlay
         hostInputStatus={hostInputStatus}
         onDisconnect={handleDisconnect}
@@ -345,6 +333,7 @@ export function App() {
       <canvas
         key={canvasKey}
         ref={canvasRef}
+        aria-label="Remote desktop"
         tabIndex={0}
         style={{ cursor: "default" }}
         className="block max-h-full max-w-full outline-none"
