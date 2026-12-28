@@ -149,9 +149,10 @@ impl CursorProvider for SyntheticCursorProvider {
 
 #[cfg(test)]
 pub(crate) fn test_png() -> Bytes {
+    // Opaque 3×2 black and white checkerboard.
     hex::decode(concat!(
-        "89504e470d0a1a0a0000000d49484452000000030000000208060000009d74661a",
-        "0000000b49444154789c6360c00500001a0001bc3ce0410000000049454e44ae426082"
+        "89504e470d0a1a0a0000000d49484452000000030000000208020000001216f14d",
+        "0000001349444154789c63606060f8ffff3f039c0292004ac908f8d298518d0000000049454e44ae426082"
     ))
     .unwrap()
     .into()

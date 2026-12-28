@@ -81,7 +81,7 @@ describe("cursor protocol", () => {
   const shape = {
     shapeId: 0xfedcba9876543210n, width: 3, height: 2, hotspotX: 2, hotspotY: 1,
     pngBytes: Uint8Array.from(atob(
-      "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAC0lEQVR4nGNgwAUAABoAAbw84EEAAAAASUVORK5CYII=",
+      "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAE0lEQVR4nGNgYGD4//8/A5wCkgBKyQj40phRjQAAAABJRU5ErkJggg==",
     ), (c) => c.charCodeAt(0)),
   };
 

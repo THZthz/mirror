@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   MirrorClient,
   resolveModifierMode,
@@ -234,8 +234,8 @@ export function App() {
     endSession,
   ]);
 
-  // Swap <canvas> in place when WebGPU requires a fresh Canvas2D element without disconnecting WSS.
-  useEffect(() => {
+  // Rebind before paint so a replacement canvas never displays stale hidden cursor CSS.
+  useLayoutEffect(() => {
     if (canvasKey === appliedCanvasKeyRef.current) {
       return;
     }

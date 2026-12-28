@@ -22,16 +22,16 @@ import {
   VIDEO_FRAME_HEADER_LEN,
 } from "./protocol";
 
-function createTestClient(options: Partial<MirrorClientOptions> = {}) {
-  const canvas = {
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
+function createTestCanvas(): HTMLCanvasElement {
+  return Object.assign(new EventTarget(), {
     focus: vi.fn(),
     setPointerCapture: vi.fn(),
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
     getContext: () => null,
-  } as unknown as HTMLCanvasElement;
+  }) as unknown as HTMLCanvasElement;
+}
 
+function createTestClient({ canvas = createTestCanvas(), ...options }: Partial<MirrorClientOptions> = {}) {
   return new MirrorClient({
     canvas,
     isInputPaused: () => false,
@@ -86,7 +86,8 @@ function clipboardItem(type: string, contents: string): ClipboardItem {
 }
 
 describe("MirrorClient cursor and pointer transport", () => {
-  const base64 = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAC0lEQVR4nGNgwAUAABoAAbw84EEAAAAASUVORK5CYII=";
+  // Opaque 3×2 black and white checkerboard.
+  const base64 = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAE0lEQVR4nGNgYGD4//8/A5wCkgBKyQj40phRjQAAAABJRU5ErkJggg==";
   const image = (shapeId: bigint) => encodeCursorShape({
     shapeId, width: 3, height: 2, hotspotX: 2, hotspotY: 1,
     pngBytes: Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)),
@@ -95,11 +96,11 @@ describe("MirrorClient cursor and pointer transport", () => {
     encodeCursorState({ shapeId, visible, cssKind });
   const custom = `url("data:image/png;base64,${base64}") 2 1, default`;
 
-  function openSession(options: Partial<MirrorClientOptions> = {}) {
+  function openSession({ canvas = createTestCanvas(), ...options }: Partial<MirrorClientOptions> = {}) {
     vi.useFakeTimers();
     vi.spyOn(console, "info").mockImplementation(() => {});
     const onCursorChange = vi.fn();
-    const session = clipboardSession({}, { onCursorChange, ...options });
+    const session = clipboardSession({}, { canvas, onCursorChange, ...options });
     Object.assign(session.win, { setInterval: globalThis.setInterval });
     const open = () => {
       const ws = session.client["ws"]!;
@@ -107,7 +108,7 @@ describe("MirrorClient cursor and pointer transport", () => {
       return ws;
     };
     const ws = open();
-    return { ...session, ws, open, onCursorChange };
+    return { ...session, canvas, ws, open, onCursorChange };
   }
 
   afterEach(() => {
@@ -172,12 +173,116 @@ describe("MirrorClient cursor and pointer transport", () => {
     client.disconnect();
   });
 
+  it.each(["pointermove", "pointerrawupdate", "pointerenter", "mouseenter"])(
+    "restores the last visible cursor once on %s without waiting for the socket",
+    (type) => {
+      const canvas = createTestCanvas();
+      if (type === "pointerrawupdate") Object.assign(canvas, { onpointerrawupdate: null });
+      const { client, ws, packets, onCursorChange } = openSession({ canvas });
+      Object.assign(ws, { bufferedAmount: 65537 });
+      const interact = () => canvas.dispatchEvent(Object.assign(new Event(type), { clientX: 25, clientY: 50 }));
+      client["handleBinaryMessage"](image(1n));
+      client["handleBinaryMessage"](state(1n));
+      client["handleBinaryMessage"](state(0n, false, 1));
+      interact();
+      interact();
+      expect(onCursorChange.mock.calls).toEqual([[custom], ["none"], [custom]]);
+      expect(packets).toEqual([encodeSetCursorMode("local")]);
+
+      client["handleBinaryMessage"](state(0n, true, 2));
+      client["handleBinaryMessage"](state(0n, false));
+      expect(onCursorChange).toHaveBeenLastCalledWith("none");
+      interact();
+      expect(onCursorChange).toHaveBeenLastCalledWith("pointer");
+      client.disconnect();
+    },
+  );
+
+  it("restores the cursor on window focus, page visibility and returning from a local dialog", () => {
+    const { client, win, onCursorChange } = openSession();
+    client["handleBinaryMessage"](state(0n, false));
+    win.dispatchEvent(new Event("focus"));
+    expect(onCursorChange.mock.calls).toEqual([["none"], ["default"]]);
+
+    client["handleBinaryMessage"](state(0n, true, 1));
+    client["handleBinaryMessage"](state(0n, false));
+    Object.assign(document, { hidden: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(onCursorChange).toHaveBeenLastCalledWith("none");
+    Object.assign(document, { hidden: false });
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(onCursorChange).toHaveBeenLastCalledWith("text");
+    win.dispatchEvent(new Event("focus"));
+    expect(onCursorChange.mock.calls.slice(2)).toEqual([["text"], ["none"], ["text"]]);
+    client["handleBinaryMessage"](state(0n, false));
+    client.focusInput();
+    expect(onCursorChange).toHaveBeenLastCalledWith("text");
+    client.disconnect();
+  });
+
+  it("resets the fallback across mode changes and ignores activity and host updates while embedded", () => {
+    const { client, canvas, win, onCursorChange } = openSession();
+    client["handleBinaryMessage"](state(0n, true, 1));
+    client["handleBinaryMessage"](state(0n, false));
+    client.setCursorMode("embedded");
+    client["handleBinaryMessage"](state(0n, true, 2));
+    client["handleBinaryMessage"](state(0n, false));
+    canvas.dispatchEvent(new Event("pointerenter"));
+    win.dispatchEvent(new Event("focus"));
+    expect(onCursorChange.mock.calls).toEqual([["text"], ["none"], ["default"]]);
+
+    client.setCursorMode("local");
+    client["handleBinaryMessage"](state(0n, false));
+    canvas.dispatchEvent(new Event("pointerenter"));
+    expect(onCursorChange.mock.calls.slice(3)).toEqual([["none"], ["default"]]);
+    client.disconnect();
+  });
+
+  it("restores hidden cursors on same-format stream restarts and keeps cached shapes", () => {
+    const { client, onCursorChange } = openSession();
+    controlledDecoder();
+    client["handleBinaryMessage"](makeStreamInfoBuffer(), "video");
+    client["handleBinaryMessage"](image(1n), "control");
+    client["handleBinaryMessage"](state(1n), "control");
+    client["handleBinaryMessage"](state(0n, false), "control");
+    client["handleBinaryMessage"](makeStreamInfoBuffer(), "video");
+    expect(onCursorChange.mock.calls).toEqual([[custom], ["none"], [custom]]);
+    client["handleBinaryMessage"](state(0n, true, 1), "control");
+    client["handleBinaryMessage"](state(1n), "control");
+    expect(onCursorChange).toHaveBeenLastCalledWith(custom);
+    client.disconnect();
+  });
+
+  it("restores on canvas replacement and listens only for entry on the replacement", () => {
+    const { client, canvas, onCursorChange } = openSession();
+    const next = createTestCanvas();
+    client["handleBinaryMessage"](state(0n, true, 2));
+    client["handleBinaryMessage"](state(0n, false));
+    client.rebindCanvas(next);
+    expect(onCursorChange).toHaveBeenLastCalledWith("pointer");
+    client["handleBinaryMessage"](state(0n, false));
+    canvas.dispatchEvent(new Event("pointerenter"));
+    canvas.dispatchEvent(new Event("mouseenter"));
+    expect(onCursorChange).toHaveBeenLastCalledWith("none");
+    next.dispatchEvent(new Event("pointerenter"));
+    expect(onCursorChange).toHaveBeenLastCalledWith("pointer");
+    client.disconnect();
+  });
+
+  it("restores on WebGPU fallback that reuses the same canvas", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(WebGpuVideoRenderer, "isSupported").mockReturnValue(true);
+    vi.spyOn(WebGpuVideoRenderer.prototype, "init").mockRejectedValue(new Error("no adapter"));
+    const { client, onCursorChange } = openSession();
+    client["handleBinaryMessage"](state(0n, false));
+    await client["rendererInitPromise"];
+    expect(client.getRenderDiagnostics().backend).toBe("canvas2d");
+    expect(onCursorChange.mock.calls).toEqual([["none"], ["default"]]);
+    client.disconnect();
+  });
+
   it("uses the socket's buffered byte count for moves and clears delayed input on disconnect", () => {
-    const canvas = Object.assign(new EventTarget(), {
-      getContext: () => null, focus: vi.fn(),
-      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
-    });
-    const { client, packets, ws } = openSession({ canvas: canvas as unknown as HTMLCanvasElement });
+    const { client, canvas, packets, ws } = openSession();
     const move = () => canvas.dispatchEvent(Object.assign(new Event("pointermove"), { clientX: 25, clientY: 50 }));
     Object.assign(ws, { bufferedAmount: 65537 });
     move();

@@ -207,6 +207,7 @@ export class MirrorClient {
   private previousViewer: string | null = null;
   private cursorMode: CursorMode;
   private activeCursor = "default";
+  private lastVisibleCursor = "default";
   private readonly cursorShapes = new Map<bigint, string>();
   // Async clipboard and codec work belongs to one viewer registration.
   private connection = new AbortController();
@@ -344,6 +345,7 @@ export class MirrorClient {
       imeInput: options.imeInput,
       isPaused: options.isInputPaused,
       isMoveBackpressured: () => (this.ws?.bufferedAmount ?? 0) > MOVE_BACKPRESSURE_BYTES,
+      onCursorActivity: () => this.restoreLocalCursor(),
       getModifierMode: options.getModifierMode,
       onToggleKeyboardMenu: options.onToggleKeyboardMenu,
       onEvent: (event) => {
@@ -370,6 +372,7 @@ export class MirrorClient {
       initialOptions: this.rendererOptions,
       onDeviceRecovered: () => {
         if (this.closed || this.renderer !== renderer) return;
+        this.restoreLocalCursor();
         this.syncCanvasLayout();
         this.emitDiagnosticsIfChanged();
         this.clearIdleRefreshTimer();
@@ -614,7 +617,15 @@ export class MirrorClient {
   private updateCursor(cursor: string): void {
     if (this.activeCursor === cursor) return;
     this.activeCursor = cursor;
+    if (cursor !== "none") this.lastVisibleCursor = cursor;
     this.options.onCursorChange?.(cursor);
+  }
+
+  // An unchanged host snapshot won't be sent again, even after a stream restart.
+  private restoreLocalCursor(): void {
+    if (this.cursorMode === "local" && this.activeCursor === "none") {
+      this.updateCursor(this.lastVisibleCursor);
+    }
   }
 
   private cacheCursor(id: bigint, css: string): void {
@@ -706,6 +717,7 @@ export class MirrorClient {
     this.renderer = this.createRenderer(false);
     this.decoder.setRenderer(this.renderer);
     this.inputCapture.rebindCanvas(nextCanvas);
+    this.restoreLocalCursor();
 
     this.attachCanvasObservers();
     this.syncCanvasLayout();
@@ -1039,6 +1051,7 @@ export class MirrorClient {
   }
 
   focusInput(): void {
+    this.restoreLocalCursor();
     this.inputCapture.focusInputTarget();
   }
 
@@ -1115,6 +1128,7 @@ export class MirrorClient {
           this.renderer = new Canvas2DVideoRenderer(this.canvas, this.rendererOptions);
           this.decoder.setRenderer(this.renderer);
           this.rendererReady = true;
+          this.restoreLocalCursor();
           this.syncCanvasLayout();
           this.emitDiagnosticsIfChanged();
           this.flushPendingStreamInfo();
@@ -1407,6 +1421,7 @@ export class MirrorClient {
       }
 
       case "stream_info": {
+        this.restoreLocalCursor();
         this.reconnectAttempt = 0;
         const info = msg.info;
         const nextCodecString = info.codecString || "avc1.640033";

@@ -542,6 +542,9 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await expect(canvas).toHaveCSS("cursor", "pointer");
     await move(0.75, 0.95);
     await expect(canvas).toHaveCSS("cursor", "none");
+    // Stay in the hidden strip so the host has no new cursor state to send.
+    await move(0.7, 0.95);
+    await expect(canvas).toHaveCSS("cursor", "pointer");
     await ensureHudExpanded(page);
     await settings.click();
     await expect(local).toHaveAttribute("aria-pressed", "true");
