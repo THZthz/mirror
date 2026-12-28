@@ -70,10 +70,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         max_bitrate_kbps = config.max_bitrate_kbps,
         hidpi = config.hidpi,
         no_tls = config.no_tls,
+        webrtc_enabled = config.webrtc_enabled,
+        rtc_udp_port_min = ?config.rtc_udp_port_min,
+        rtc_udp_port_max = ?config.rtc_udp_port_max,
+        rtc_timeout_ms = config.rtc_timeout_ms,
         synthetic = config.synthetic,
         data_dir = %data_dir.display(),
         state_dir = %state_dir.display(),
-        "starting single-port mirror host"
+        "starting mirror host"
     );
 
     let app = build_router(config.clone());

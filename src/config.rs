@@ -83,6 +83,10 @@ pub enum ConfigError {
     MissingPassword(SocketAddr),
     #[error("fps must be in 1..={MAX_FPS}")]
     InvalidFps,
+    #[error("set both RTC UDP ports with 1 <= min <= max <= 65535, or leave both unset")]
+    InvalidRtcPorts,
+    #[error("rtc_timeout_ms must be in 1..=60000")]
+    InvalidRtcTimeout,
     #[error("bitrate_kbps must be greater than 0")]
     InvalidBitrate,
     #[error("max_bitrate_kbps must not exceed {ceiling} kbps for {profile:?}")]
@@ -266,6 +270,22 @@ pub struct Config {
     #[arg(long, env = "MIRROR_NOTIFY_ON_LOGIN", default_value_t = true, action = ArgAction::Set)]
     pub notify_on_login: bool,
 
+    /// Allow authenticated viewers to negotiate direct host-only WebRTC.
+    #[arg(long, env = "MIRROR_WEBRTC_ENABLED", default_value_t = true, action = ArgAction::Set)]
+    pub webrtc_enabled: bool,
+
+    /// First UDP port for WebRTC (inclusive). Leave both ports unset for ephemeral ports.
+    #[arg(long, env = "MIRROR_RTC_UDP_PORT_MIN")]
+    pub rtc_udp_port_min: Option<u16>,
+
+    /// Last UDP port for WebRTC (inclusive).
+    #[arg(long, env = "MIRROR_RTC_UDP_PORT_MAX")]
+    pub rtc_udp_port_max: Option<u16>,
+
+    /// Deadline for receiving the offer and opening both data channels, in milliseconds.
+    #[arg(long, env = "MIRROR_RTC_TIMEOUT_MS", default_value_t = 5000)]
+    pub rtc_timeout_ms: u64,
+
     /// Connection pacing, preset and recovery policy
     #[arg(long, env = "MIRROR_PROFILE", value_enum, default_value_t = ConnectionProfile::Tunnel)]
     pub profile: ConnectionProfile,
@@ -330,6 +350,14 @@ impl Config {
         }
         if !(1..=MAX_FPS).contains(&self.fps) {
             return Err(ConfigError::InvalidFps);
+        }
+        match (self.rtc_udp_port_min, self.rtc_udp_port_max) {
+            (None, None) => {}
+            (Some(min), Some(max)) if min != 0 && min <= max => {}
+            _ => return Err(ConfigError::InvalidRtcPorts),
+        }
+        if !(1..=60_000).contains(&self.rtc_timeout_ms) {
+            return Err(ConfigError::InvalidRtcTimeout);
         }
         if self.bitrate_kbps == 0 {
             return Err(ConfigError::InvalidBitrate);
@@ -411,6 +439,10 @@ mod tests {
             password: String::new(),
             totp_secret: None,
             notify_on_login: false,
+            webrtc_enabled: true,
+            rtc_udp_port_min: None,
+            rtc_udp_port_max: None,
+            rtc_timeout_ms: 5000,
             profile: ConnectionProfile::Tunnel,
             fps: DEFAULT_FPS,
             bitrate_kbps: DEFAULT_BITRATE_KBPS,
@@ -549,6 +581,54 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn validates_rtc_deadline_and_paired_inclusive_ports() {
+        let defaults = Config::try_parse_from(["mirror"]).unwrap();
+        assert!(defaults.webrtc_enabled);
+        assert_eq!(defaults.rtc_timeout_ms, 5000);
+        assert_eq!(
+            (defaults.rtc_udp_port_min, defaults.rtc_udp_port_max),
+            (None, None)
+        );
+        let mut cfg = Config::try_parse_from([
+            "mirror",
+            "--bind",
+            "127.0.0.1:8443",
+            "--webrtc-enabled",
+            "false",
+            "--rtc-udp-port-min",
+            "45000",
+            "--rtc-udp-port-max",
+            "45000",
+            "--rtc-timeout-ms",
+            "1500",
+        ])
+        .unwrap();
+        assert!(!cfg.webrtc_enabled);
+        assert_eq!(cfg.rtc_timeout_ms, 1500);
+        cfg.validate().unwrap();
+        for (min, max) in [
+            (Some(0), Some(1)),
+            (Some(2), Some(1)),
+            (None, Some(1)),
+            (Some(1), None),
+        ] {
+            cfg.rtc_udp_port_min = min;
+            cfg.rtc_udp_port_max = max;
+            assert!(matches!(cfg.validate(), Err(ConfigError::InvalidRtcPorts)));
+        }
+        for rtc_timeout_ms in [0, 60_001, u64::MAX] {
+            let invalid = Config {
+                rtc_timeout_ms,
+                ..test_config()
+            };
+            assert!(matches!(
+                invalid.validate(),
+                Err(ConfigError::InvalidRtcTimeout)
+            ));
         }
     }
 

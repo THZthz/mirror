@@ -33,11 +33,13 @@ use crate::clipboard::{
 use crate::config::Config;
 use crate::input::{InputInjector, ObservedInputInjector, RecordingInputSink, SessionInput};
 use crate::protocol::{COMMON_HEADER_LEN, VIDEO_TOKEN_LEN, WireMessage};
-use crate::transport::{SessionParams, SessionSockets, run_wss_session};
+use crate::transport::ws::{SessionSockets, preempted_close_frame, run_wss_session};
+use crate::transport::{MAX_CONTROL_BYTES, Session, SessionParams};
 
 pub mod auth;
 pub mod login_log;
 pub mod notify;
+mod signaling;
 pub mod tls;
 
 use auth::{AuthManager, LoginOutcome, MAX_CONCURRENT_LOGINS, validate_websocket_origin};
@@ -219,6 +221,7 @@ struct ViewerQuery {
 }
 
 struct ActiveSession {
+    cookie_id: String,
     input: Arc<SessionInput>,
     viewer: Option<String>,
     video: Option<PendingVideo>,
@@ -230,7 +233,6 @@ const VIDEO_OFFER_TTL: Duration = Duration::from_secs(10);
 const VIDEO_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct PendingVideo {
-    cookie_id: String,
     token: [u8; VIDEO_TOKEN_LEN],
     expires: Instant,
     socket: oneshot::Sender<WebSocket>,
@@ -242,15 +244,11 @@ impl ActiveSession {
         cookie_id: &str,
         token: &[u8; VIDEO_TOKEN_LEN],
     ) -> Option<oneshot::Sender<WebSocket>> {
-        if self.input.is_cancelled() {
+        if self.input.is_cancelled() || self.cookie_id != cookie_id {
             return None;
         }
         self.video
-            .take_if(|offer| {
-                Instant::now() < offer.expires
-                    && offer.cookie_id == cookie_id
-                    && bool::from(offer.token.ct_eq(token))
-            })
+            .take_if(|offer| Instant::now() < offer.expires && bool::from(offer.token.ct_eq(token)))
             .map(|offer| offer.socket)
     }
 }
@@ -299,6 +297,7 @@ impl AppState {
     /// Uploads can proceed while capture resources are being handed over.
     async fn register_session(
         &self,
+        headers: &HeaderMap,
         viewer: Option<String>,
         previous_viewer: Option<&str>,
     ) -> Option<(
@@ -307,6 +306,8 @@ impl AppState {
         Arc<CaptureObservation>,
     )> {
         let mut guard = self.active_session.lock().await;
+        // Serialize the post-upgrade authentication check with logout.
+        let cookie_id = self.auth.authenticated_session_id(headers)?;
         // Automatic retries may replace their own registration or use a vacant session.
         // Only an explicit connection may displace another viewer.
         if let Some(previous) = previous_viewer
@@ -326,6 +327,7 @@ impl AppState {
         let capture_observation = Arc::new(CaptureObservation::default());
         let input = Arc::new(SessionInput::new(session_id, self.observed_input.clone()));
         *guard = Some(ActiveSession {
+            cookie_id,
             input: Arc::clone(&input),
             viewer,
             video: None,
@@ -378,14 +380,12 @@ impl AppState {
     async fn offer_video(
         &self,
         session_id: u64,
-        cookie_id: String,
     ) -> Option<([u8; VIDEO_TOKEN_LEN], oneshot::Receiver<WebSocket>)> {
         let mut active = self.active_session.lock().await;
         let session = active.as_mut().filter(|s| s.input.id == session_id)?;
         let (socket, receiver) = oneshot::channel();
         let token = rand::random();
         session.video = Some(PendingVideo {
-            cookie_id,
             token,
             expires: Instant::now() + VIDEO_OFFER_TTL,
             socket,
@@ -404,10 +404,6 @@ impl AppState {
     }
 }
 
-/// Upper bound on inbound WebSocket message and frame sizes (2 MiB, covering 1 MiB clipboard text).
-const MAX_WS_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_WS_FRAME_BYTES: usize = 2 * 1024 * 1024;
-
 #[derive(Debug, Serialize)]
 struct HealthResponse {
     status: &'static str,
@@ -416,6 +412,8 @@ struct HealthResponse {
 #[derive(Debug, Serialize)]
 struct SessionStatusResponse {
     authenticated: bool,
+    #[serde(rename = "webrtcEnabled")]
+    webrtc_enabled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     totp_required: bool,
 }
@@ -446,6 +444,7 @@ pub fn build_router_with_backend(config: Config, backend: Arc<dyn SessionBackend
     Router::new()
         .route("/api/health", get(health_handler))
         .route("/api/session", get(session_status_handler))
+        .route("/api/auth/status", get(session_status_handler))
         .route("/api/input-status", get(input_status_handler))
         .route("/api/login-attempts", get(login_attempts_handler))
         .route("/api/login", post(login_handler))
@@ -457,6 +456,7 @@ pub fn build_router_with_backend(config: Config, backend: Arc<dyn SessionBackend
                 .layer(DefaultBodyLimit::max(MAX_CLIPBOARD_IMAGE_BYTES)),
         )
         .route("/api/synthetic/state", get(synthetic_state_handler))
+        .route("/ws/rtc", get(ws_handler))
         .route("/ws", get(ws_handler))
         .route("/ws/control", get(ws_handler))
         .route("/ws/video", get(ws_handler))
@@ -475,6 +475,7 @@ async fn session_status_handler(
     Json(SessionStatusResponse {
         authenticated: state.auth.is_authenticated(&headers),
         totp_required: state.auth.totp_required(),
+        webrtc_enabled: state.config.webrtc_enabled,
     })
 }
 
@@ -801,6 +802,7 @@ async fn login_handler(
                 Json(SessionStatusResponse {
                     authenticated: true,
                     totp_required: state.auth.totp_required(),
+                    webrtc_enabled: state.config.webrtc_enabled,
                 }),
             )
                 .into_response();
@@ -839,12 +841,20 @@ async fn login_handler(
 }
 
 async fn logout_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let active = state.active_session.lock().await;
+    if let Some(session) = active.as_ref()
+        && state.auth.authenticated_session_id(&headers).as_ref() == Some(&session.cookie_id)
+    {
+        session.input.revoke();
+    }
     state.auth.revoke_from_headers(&headers);
+    drop(active);
     let mut resp = (
         StatusCode::OK,
         Json(SessionStatusResponse {
             authenticated: false,
             totp_required: state.auth.totp_required(),
+            webrtc_enabled: state.config.webrtc_enabled,
         }),
     )
         .into_response();
@@ -872,6 +882,10 @@ async fn ws_handler(
 ) -> Response {
     let (mut parts, _body) = req.into_parts();
 
+    let rtc = parts.uri.path() == "/ws/rtc";
+    if rtc && !state.config.webrtc_enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if !validate_websocket_origin(&parts.headers) {
         warn!("rejected WebSocket upgrade due to missing or mismatched Origin header");
         return (StatusCode::FORBIDDEN, "invalid WebSocket Origin").into_response();
@@ -883,8 +897,8 @@ async fn ws_handler(
 
     let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
         Ok(ws) => ws
-            .max_message_size(MAX_WS_MESSAGE_BYTES)
-            .max_frame_size(MAX_WS_FRAME_BYTES),
+            .max_message_size(MAX_CONTROL_BYTES)
+            .max_frame_size(MAX_CONTROL_BYTES),
         Err(rejection) => return rejection.into_response(),
     };
 
@@ -892,32 +906,18 @@ async fn ws_handler(
         return ws.on_upgrade(move |socket| attach_video(state, socket, cookie_id));
     }
     let dual = parts.uri.path() == "/ws/control";
+    let headers = parts.headers;
     ws.on_upgrade(move |mut socket| async move {
         let Some((input, done_tx, capture_observation)) = state
-            .register_session(query.viewer, query.previous.as_deref())
+            .register_session(&headers, query.viewer, query.previous.as_deref())
             .await
         else {
             let _ = socket
-                .send(Message::Close(Some(
-                    crate::transport::preempted_close_frame(),
-                )))
+                .send(Message::Close(Some(preempted_close_frame())))
                 .await;
             return;
         };
         let session_id = input.id;
-        let mut video = None;
-        if dual && let Some((token, receiver)) = state.offer_video(session_id, cookie_id).await {
-            let offer = WireMessage::VideoChannelOffer { token };
-            if socket.send(Message::Binary(offer.encode())).await.is_err() {
-                state.clear_session(session_id).await;
-                return;
-            }
-            video = Some(receiver);
-        }
-        let sockets = SessionSockets {
-            control: socket,
-            video,
-        };
         let capture_state = Arc::clone(&state);
         let params = SessionParams {
             profile: state.config.profile,
@@ -926,21 +926,40 @@ async fn ws_handler(
             max_bitrate_kbps: state.config.max_bitrate_kbps,
             allow_software_fallback: state.backend.allow_software_encoder_fallback(),
         };
-        run_wss_session(
-            sockets,
-            move |req| {
+        let session = Session {
+            input,
+            create_capture: Box::new(move |req| {
                 let capture = capture_state
                     .backend
                     .create_configured_capture(&capture_state.config, req)
                     .map_err(|err| format_capture_close_reason(&err))?;
                 Ok(Box::new(ObservedCapture::new(capture, capture_observation)))
-            },
-            input,
-            state.backend.clipboard(),
-            Arc::clone(&state.clipboard_images),
+            }),
+            clipboard: state.backend.clipboard(),
+            clipboard_images: Arc::clone(&state.clipboard_images),
             params,
-        )
-        .await;
+        };
+        if rtc {
+            signaling::run(socket, &state.config, session).await;
+        } else {
+            let mut video = None;
+            if dual && let Some((token, receiver)) = state.offer_video(session_id).await {
+                let offer = WireMessage::VideoChannelOffer { token };
+                if socket.send(Message::Binary(offer.encode())).await.is_err() {
+                    state.clear_session(session_id).await;
+                    return;
+                }
+                video = Some(receiver);
+            }
+            run_wss_session(
+                SessionSockets {
+                    control: socket,
+                    video,
+                },
+                session,
+            )
+            .await;
+        }
         info!(session_id, "streaming session disconnected");
         let _ = done_tx.send(true);
         state.clear_session(session_id).await;
@@ -1029,12 +1048,67 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    fn authenticated_headers(state: &AppState) -> HeaderMap {
+        let cookie = state.auth.issue_session_cookie();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            cookie.split(';').next().unwrap().parse().unwrap(),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn logout_only_revokes_the_owning_cookie_and_prevents_late_registration() {
+        let state = AppState::new(
+            test_config(),
+            Arc::new(SyntheticSessionBackend::new(640, 360)),
+        );
+        let owner = authenticated_headers(&state);
+        let other = authenticated_headers(&state);
+        let (input, _done, _) = state.register_session(&owner, None, None).await.unwrap();
+        assert!(input.start(1));
+        let _ = logout_handler(State(state.clone()), other).await;
+        assert!(!input.is_cancelled());
+        let _ = logout_handler(State(state.clone()), owner.clone()).await;
+        assert!(input.is_cancelled());
+        assert!(state.register_session(&owner, None, None).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn disabled_rtc_is_reported_and_rejects_upgrades() {
+        let app = build_router(Config {
+            webrtc_enabled: false,
+            ..test_config()
+        });
+        let resp = app
+            .clone()
+            .oneshot(Request::get("/ws/rtc").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        for path in ["/api/session", "/api/auth/status"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let status: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status["webrtcEnabled"], false);
+        }
+    }
+
     fn test_config() -> Config {
         Config {
             bind: "127.0.0.1:8443".parse().unwrap(),
             password: "test-password".into(),
             totp_secret: None,
             notify_on_login: false,
+            webrtc_enabled: true,
+            rtc_udp_port_min: None,
+            rtc_udp_port_max: None,
+            rtc_timeout_ms: 5000,
             profile: crate::config::ConnectionProfile::Tunnel,
             fps: 60,
             bitrate_kbps: 9_000,
@@ -1177,7 +1251,7 @@ mod tests {
         let sess_body = sess.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(
             String::from_utf8(sess_body.to_vec()).unwrap(),
-            r#"{"authenticated":true}"#
+            r#"{"authenticated":true,"webrtcEnabled":true}"#
         );
 
         // Logout revokes the cookie.
@@ -1208,7 +1282,7 @@ mod tests {
         let after_body = after_logout.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(
             String::from_utf8(after_body.to_vec()).unwrap(),
-            r#"{"authenticated":false}"#
+            r#"{"authenticated":false,"webrtcEnabled":true}"#
         );
     }
 
@@ -1216,7 +1290,7 @@ mod tests {
     async fn ws_rejects_bad_origin_and_unauthenticated_requests() {
         let app = build_router(test_config());
 
-        for path in ["/ws", "/ws/control", "/ws/video"] {
+        for path in ["/ws", "/ws/control", "/ws/video", "/ws/rtc"] {
             for (origin, status) in [
                 (None, StatusCode::FORBIDDEN),
                 (Some("https://attacker.example"), StatusCode::FORBIDDEN),
@@ -1342,7 +1416,10 @@ mod tests {
         };
         assert_eq!(upload("").await, StatusCode::OK);
         assert_eq!(upload("?viewer=missing").await, StatusCode::CONFLICT);
-        let (legacy, _done, _) = state.register_session(None, None).await.unwrap();
+        let (legacy, _done, _) = state
+            .register_session(&authenticated_headers(&state), None, None)
+            .await
+            .unwrap();
         assert_eq!(upload("").await, StatusCode::OK);
         assert!(legacy.start(1));
         assert_eq!(upload("").await, StatusCode::OK);
@@ -1350,7 +1427,7 @@ mod tests {
         state.clear_session(legacy.id).await;
 
         let (viewer, _done, _) = state
-            .register_session(Some("current".into()), None)
+            .register_session(&authenticated_headers(&state), Some("current".into()), None)
             .await
             .unwrap();
         assert_eq!(upload("").await, StatusCode::CONFLICT);
@@ -1371,7 +1448,7 @@ mod tests {
             .route("/api/clipboard/image", post(post_clipboard_image_handler))
             .with_state(state.clone());
         let (_, done, _) = state
-            .register_session(Some("tab".into()), None)
+            .register_session(&authenticated_headers(&state), Some("tab".into()), None)
             .await
             .unwrap();
         let (started, reading) = tokio::sync::oneshot::channel();
@@ -1395,7 +1472,7 @@ mod tests {
         reading.await.unwrap();
         done.send(true).unwrap();
         let (_current, _done, _) = state
-            .register_session(Some("tab".into()), None)
+            .register_session(&authenticated_headers(&state), Some("tab".into()), None)
             .await
             .unwrap();
         resume.send(()).unwrap();
@@ -1427,7 +1504,7 @@ mod tests {
             )
         };
         let (first, _stalled, _) = state
-            .register_session(Some("first".into()), None)
+            .register_session(&authenticated_headers(&state), Some("first".into()), None)
             .await
             .unwrap();
         assert!(first.start(1));
@@ -1445,7 +1522,7 @@ mod tests {
         };
         press(&first, "ShiftLeft");
         let (second, _done, _) = state
-            .register_session(Some("second".into()), None)
+            .register_session(&authenticated_headers(&state), Some("second".into()), None)
             .await
             .unwrap();
         assert!(first.is_cancelled());
@@ -1500,13 +1577,21 @@ mod tests {
         let backend = Arc::new(SyntheticSessionBackend::new(640, 360));
         let state = AppState::new(test_config(), backend);
 
-        let (input1, done1, _) = state.register_session(None, None).await.unwrap();
+        let (input1, done1, _) = state
+            .register_session(&authenticated_headers(&state), None, None)
+            .await
+            .unwrap();
         assert_eq!(input1.id, 1);
 
         let mut connectors = tokio::task::JoinSet::new();
         for _ in 0..2 {
             let state = Arc::clone(&state);
-            connectors.spawn(async move { state.register_session(None, None).await.unwrap() });
+            connectors.spawn(async move {
+                state
+                    .register_session(&authenticated_headers(&state), None, None)
+                    .await
+                    .unwrap()
+            });
         }
 
         // First session receives cancel before either waiter can replace it.
@@ -1598,12 +1683,18 @@ mod tests {
             test_config(),
             Arc::new(SyntheticSessionBackend::new(640, 360)),
         );
-        let (first, first_done, _) = state.register_session(None, None).await.unwrap();
+        let (first, first_done, _) = state
+            .register_session(&authenticated_headers(&state), None, None)
+            .await
+            .unwrap();
         let _ = first_done.send(true);
         state.clear_session(first.id).await;
         assert!(state.active_session.lock().await.is_none());
 
-        let (second, _second_done, _) = state.register_session(None, None).await.unwrap();
+        let (second, _second_done, _) = state
+            .register_session(&authenticated_headers(&state), None, None)
+            .await
+            .unwrap();
         // Clearing an older id must not disturb the newer active session.
         state.clear_session(first.id).await;
         assert_eq!(

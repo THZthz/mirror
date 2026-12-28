@@ -23,12 +23,19 @@ use mirror::protocol::{ClientCapabilitiesPacket, CursorMode, DecodeAckPacket, Wi
 use mirror::server::tls::LowLatencyTcpAcceptor;
 use mirror::server::{SessionBackend, SyntheticSessionBackend, build_router_with_backend};
 
+#[path = "rtc/loopback.rs"]
+mod rtc;
+
 fn test_config(addr: SocketAddr) -> Config {
     Config {
         bind: addr,
         password: "integration-secret-password".into(),
         totp_secret: None,
         notify_on_login: false,
+        webrtc_enabled: true,
+        rtc_udp_port_min: None,
+        rtc_udp_port_max: None,
+        rtc_timeout_ms: 5000,
         profile: ConnectionProfile::Tunnel,
         fps: 30,
         bitrate_kbps: 4_000,
@@ -109,10 +116,16 @@ impl TestHost {
 
 impl<B: SessionBackend + 'static> TestHost<B> {
     async fn with_backend(backend: B) -> Self {
+        Self::with_settings(backend, |_| {}).await
+    }
+
+    async fn with_settings(backend: B, configure: impl FnOnce(&mut Config)) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let backend = Arc::new(backend);
-        let config = test_config(addr);
+        let mut config = test_config(addr);
+        configure(&mut config);
+        config.validate().unwrap();
         let password = config.password.clone();
         let app = build_router_with_backend(config, backend.clone());
         let server = tokio::spawn(axum::serve(listener, app).into_future());

@@ -1,4 +1,4 @@
-//! Bounds bytes admitted to the video WebSocket writer, including protocol headers.
+//! Bounds bytes admitted to the video writer, including protocol headers.
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 

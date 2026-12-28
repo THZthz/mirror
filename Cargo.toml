@@ -2,7 +2,7 @@
 name = "mirror"
 version = "0.1.0"
 edition = "2024"
-description = "Lightweight Apple Silicon macOS remote desktop server for desktop Chrome/Edge over single-port HTTPS/WSS"
+description = "Lightweight Apple Silicon macOS remote desktop server for desktop Chrome/Edge over HTTPS/WSS and host-only WebRTC"
 publish = false
 
 [lib]
@@ -17,6 +17,9 @@ path = "src/main.rs"
 # Async runtime & HTTP/WS server
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
+async-trait = "0.1"
+webrtc = { version = "0.21.5", default-features = false, features = ["runtime-tokio", "crypto-aws-lc-rs"] }
+rtc-ice = { version = "0.21.5", default-features = false }
 socket2 = "0.6"
 axum = { version = "0.8", features = ["ws"] }
 axum-server = { version = "0.9", features = ["tls-rustls"] }
