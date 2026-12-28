@@ -1616,7 +1616,10 @@ describe("MirrorClient reconnect behavior", () => {
       vi.advanceTimersByTime(6000);
       expect(sockets).toHaveLength(3);
       expect(onPipelineMetrics).toHaveBeenLastCalledWith(expect.objectContaining({
-        transportMode: "single-ws", ipFamily: null, rtcRttMs: null,
+        transportMode: "single-ws",
+        ipFamily: null,
+        rtcRttMs: null,
+        rtcFallbackReason: expect.stringMatching(/WebRTC/i),
       }));
       expect(onReconnecting).not.toHaveBeenCalled();
       client.disconnect();

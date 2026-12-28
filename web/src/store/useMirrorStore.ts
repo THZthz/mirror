@@ -289,7 +289,7 @@ export const useMirrorStore = create<MirrorState>((set) => ({
   setStatus: (status) => set((state) => status === "connected" ? { status } : {
     status,
     keyboardMenuOpen: false,
-    stats: { ...state.stats, transportMode: null, ipFamily: null, rtcRttMs: null },
+    stats: { ...state.stats, transportMode: null, ipFamily: null, rtcRttMs: null, rtcFallbackReason: null },
   }),
   endSession: (lastError = null) => set({ ...initialSessionState, lastError }),
   setLastError: (lastError) => set({ lastError }),

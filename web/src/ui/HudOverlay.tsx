@@ -241,7 +241,7 @@ export function HudOverlay({
           />
           <span
             className="hidden min-w-0 truncate font-mono text-[11.5px] tracking-tight text-[#E3E3E3] tabular-nums min-[400px]:inline"
-            title={`${profile} · ${stats.targetFps} Hz · ${stats.capturePixelFormat} · ${mbps} / ${targetMbps} Mbps\n${latency} ms`}
+            title={`${profile} · ${stats.targetFps} Hz · ${stats.capturePixelFormat} · ${mbps} / ${targetMbps} Mbps\n${latency} ms${stats.rtcFallbackReason ? `\n${stats.rtcFallbackReason}` : ""}`}
           >
             {resolution}
             {transport && <span className="text-[#A8C7FA]"> · {transport}</span>}

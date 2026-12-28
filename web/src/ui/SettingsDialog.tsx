@@ -304,6 +304,14 @@ export function SettingsDialog({
                         : "Auto tries host-only WebRTC (direct LAN / IPv6 UDP) first, then WSS."}
                   {" "}Switching to a different active transport reconnects the stream.
                 </p>
+                {stats.rtcFallbackReason && (
+                  <p
+                    data-testid="rtc-fallback-reason"
+                    className="col-span-full rounded-xl border border-[#FDD663]/30 bg-[#3A2E14]/60 px-3 py-2 text-[11px] font-normal text-[#FDD663]"
+                  >
+                    WebRTC fallback reason: {stats.rtcFallbackReason}
+                  </p>
+                )}
               </div>
 
               {/* Resolution Scale (Material 3 Segmented Button) */}

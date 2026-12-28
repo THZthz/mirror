@@ -160,6 +160,7 @@ async fn exchange(
     let mut first = None;
     let mut ready = Some(ready);
     let mut complete = false;
+    let mut local_candidates = 0usize;
     let mut ping = interval_at(Instant::now() + SIGNAL_PING_INTERVAL, SIGNAL_PING_INTERVAL);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -173,6 +174,7 @@ async fn exchange(
             event = events.recv() => match event {
                 Some(PeerEvent::Candidate(ice)) => match udp_host(&ice.candidate) {
                     Ok(true) => {
+                        local_candidates += 1;
                         send(socket, Signal::IceCandidate {
                             candidate: ice.candidate, sdp_mid: mid.clone(), sdp_mline_index: Some(0),
                         }).await?;
@@ -182,7 +184,10 @@ async fn exchange(
                         tracing::debug!(candidate = %ice.candidate, "ignoring non-host local ICE candidate");
                     }
                 }
-                Some(PeerEvent::Complete) => send(socket, Signal::IceComplete).await?,
+                Some(PeerEvent::Complete) => {
+                    tracing::debug!(local_candidates, remote_candidates = count, "WebRTC local ICE gathering complete");
+                    send(socket, Signal::IceComplete).await?;
+                }
                 Some(PeerEvent::Channel(dc)) => {
                     if ready.is_none() {
                         return Err(SessionEnd::Failed("unexpected additional data channel".into()));
@@ -272,6 +277,11 @@ pub(super) async fn run(socket: WebSocket, config: &Config, session: Session) {
 }
 
 async fn finish(mut socket: WebSocket, end: SessionEnd) {
+    match &end {
+        SessionEnd::Failed(message) => tracing::warn!(reason = %message, "WebRTC session failed"),
+        SessionEnd::Preempted => tracing::info!("WebRTC session preempted"),
+        SessionEnd::Closed => tracing::info!("WebRTC signaling session closed"),
+    }
     let _ = timeout(Duration::from_millis(500), async {
         if let SessionEnd::Failed(message) = &end {
             let _ = send(

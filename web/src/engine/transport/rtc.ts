@@ -44,6 +44,8 @@ export class RtcTransport implements Transport {
   private readonly lifetime = new AbortController();
   private deadline: number | null = null;
   private statsTimer: number | null = null;
+  private stage: "signaling" | "offer" | "answer" | "ice" | "channels" | "open" = "signaling";
+  private remoteCandidates = 0;
   private opened = false;
   private failing = false;
   private nextId = 0;
@@ -63,6 +65,7 @@ export class RtcTransport implements Transport {
     this.socket.onopen = () => {
       if (this.closed) return;
       registered = true;
+      this.stage = "offer";
       events.onRegistered();
       void this.offer().catch(() => this.finish(1011, "WebRTC offer failed"));
     };
@@ -83,14 +86,18 @@ export class RtcTransport implements Transport {
     };
     const checkPeer = () => {
       const { connectionState, iceConnectionState } = this.peer;
-      if (connectionState === "failed" || connectionState === "closed" ||
-          iceConnectionState === "failed" || iceConnectionState === "closed") {
+      if (iceConnectionState === "connected" || iceConnectionState === "completed") {
+        if (this.stage === "ice") this.stage = "channels";
+      }
+      if (iceConnectionState === "failed") {
+        this.peerFailed("WebRTC ICE failed (no direct LAN/IPv6 UDP path)");
+      } else if (connectionState === "failed" || connectionState === "closed" || iceConnectionState === "closed") {
         this.peerFailed("WebRTC connection failed");
       }
     };
     this.peer.onconnectionstatechange = checkPeer;
     this.peer.oniceconnectionstatechange = checkPeer;
-    this.deadline = window.setTimeout(() => this.finish(1011, "WebRTC connection timed out"), timeoutMs);
+    this.deadline = window.setTimeout(() => this.finish(1011, this.timeoutReason()), timeoutMs);
   }
 
   private get closed(): boolean {
@@ -129,6 +136,7 @@ export class RtcTransport implements Transport {
       if (this.closed || this.failing || this.opened || this.socket.readyState !== WebSocket.OPEN ||
           this.control.readyState !== "open" || this.video.readyState !== "open") return;
       this.opened = true;
+      this.stage = "open";
       this.clearDeadline();
       this.deadline = window.setTimeout(
         () => this.finish(1011, "Timed out waiting for the first frame"),
@@ -178,6 +186,7 @@ export class RtcTransport implements Transport {
     if (this.closed || this.failing) return;
     await this.peer.setLocalDescription(offer);
     if (this.closed || this.failing) return;
+    this.stage = "answer";
     this.sendSignal(JSON.stringify({ type: "offer", sdp: offer.sdp }));
     for (const json of queued) this.sendSignal(json);
     queued = null;
@@ -199,8 +208,10 @@ export class RtcTransport implements Transport {
     if (this.failing && signal.type !== "error") return;
     switch (signal.type) {
       case "answer":
+        this.stage = "ice";
         return this.peer.setRemoteDescription({ type: "answer", sdp: signal.sdp });
       case "ice_candidate":
+        this.remoteCandidates += 1;
         return this.peer.addIceCandidate({
           candidate: signal.candidate,
           sdpMid: signal.sdpMid,
@@ -262,6 +273,24 @@ export class RtcTransport implements Transport {
       // ICE statistics are optional and may be redacted.
     }
     if (this.isOpen) this.statsTimer = window.setTimeout(() => void this.sampleStats(), STATS_INTERVAL_MS);
+  }
+
+  private timeoutReason(): string {
+    switch (this.stage) {
+      case "signaling":
+        return "WebRTC signaling timed out";
+      case "offer":
+      case "answer":
+        return "WebRTC SDP negotiation timed out";
+      case "ice":
+        return this.remoteCandidates === 0
+          ? "WebRTC ICE timed out (no host UDP candidates received)"
+          : "WebRTC ICE timed out (no direct LAN/IPv6 UDP path)";
+      case "channels":
+        return "WebRTC data channels timed out";
+      default:
+        return "WebRTC connection timed out";
+    }
   }
 
   private clearDeadline(): void {

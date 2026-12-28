@@ -44,9 +44,13 @@ describe("transport controls", () => {
     expect(html).toContain("WSS (dual)");
   });
 
-  it("explains when Auto fell back to WSS for the active session", () => {
-    useMirrorStore.getState().updateStats({ transportMode: "dual-ws" });
+  it("explains when Auto fell back to WSS and displays the WebRTC failure reason", () => {
+    useMirrorStore.getState().updateStats({
+      transportMode: "dual-ws",
+      rtcFallbackReason: "WebRTC ICE timed out (no direct LAN/IPv6 UDP path)",
+    });
     const html = renderToStaticMarkup(<App />);
     expect(html).toContain("Auto fell back to WSS for this session");
+    expect(html).toContain("WebRTC fallback reason: WebRTC ICE timed out (no direct LAN/IPv6 UDP path)");
   });
 });

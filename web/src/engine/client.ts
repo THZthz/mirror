@@ -55,6 +55,7 @@ export interface PipelineStats {
   transportMode: TransportMode | null;
   ipFamily: IpFamily | null;
   rtcRttMs: number | null;
+  rtcFallbackReason: string | null;
   connectionProfile: ConnectionProfile;
   targetFps: number;
   capturePixelFormat: string;
@@ -71,6 +72,7 @@ export const DEFAULT_PIPELINE_STATS: Readonly<PipelineStats> = {
   transportMode: null,
   ipFamily: null,
   rtcRttMs: null,
+  rtcFallbackReason: null,
   connectionProfile: "tunnel",
   targetFps: 60,
   capturePixelFormat: "pending",
@@ -182,6 +184,7 @@ export class MirrorClient {
   private transport: Transport | null = null;
   private activeMode: TransportMode | null = null;
   private receivedVideoFrame = false;
+  private lastRtcFallbackReason: string | null = null;
   private hostWebrtcDisabled: boolean;
   private transportPreference: TransportPreference;
   private previousViewer: string | null = null;
@@ -373,10 +376,17 @@ export class MirrorClient {
   setTransportPreference(preference: TransportPreference): void {
     if (this.transportPreference === preference) return;
     this.transportPreference = preference;
+    if (preference !== "auto") {
+      this.lastRtcFallbackReason = null;
+    }
     const nextMode = this.preferredMode();
     if (this.transport !== null &&
         (this.activeMode === nextMode ||
           (preference === "wss" && (this.activeMode === "dual-ws" || this.activeMode === "single-ws")))) {
+      if (this.pipeline.rtcFallbackReason !== this.lastRtcFallbackReason) {
+        this.pipeline.rtcFallbackReason = this.lastRtcFallbackReason;
+        this.options.onPipelineMetrics?.({ ...this.pipeline });
+      }
       return;
     }
     if (this.transport || this.reconnectTimer !== null) {
@@ -432,6 +442,7 @@ export class MirrorClient {
         if (mode === "webrtc" && this.transportPreference === "auto" && !this.closed &&
             (reason === "WebRTC is disabled on this host" ||
               (!this.receivedVideoFrame && shouldAutoReconnect(code, reason, this.closed)))) {
+          this.lastRtcFallbackReason = reason || `WebRTC closed (${code})`;
           this.openSession("dual-ws");
           return;
         }
@@ -472,7 +483,10 @@ export class MirrorClient {
     } catch {
       if (mode === "dual-ws") return this.openSession("single-ws");
       if (mode === "webrtc") {
-        if (this.transportPreference === "auto") return this.openSession("dual-ws");
+        if (this.transportPreference === "auto") {
+          this.lastRtcFallbackReason = "WebRTC unavailable in this browser";
+          return this.openSession("dual-ws");
+        }
         this.sessionClosed(1008, "WebRTC unavailable in this browser");
       } else {
         this.sessionClosed(1006, "WebSocket unavailable");
@@ -493,7 +507,14 @@ export class MirrorClient {
     this.txBytesInWindow = 0;
     this.rttMs = 0;
     this.pendingAckSeqs.clear();
-    this.pipeline = { ...DEFAULT_PIPELINE_STATS, transportMode: mode === "dual-ws" ? null : mode };
+    if (mode === "webrtc") {
+      this.lastRtcFallbackReason = null;
+    }
+    this.pipeline = {
+      ...DEFAULT_PIPELINE_STATS,
+      transportMode: mode === "dual-ws" ? null : mode,
+      rtcFallbackReason: mode === "webrtc" ? null : this.lastRtcFallbackReason,
+    };
     this.decoder.setConnectionProfile(this.pipeline.connectionProfile);
     this.lastStatsAt = performance.now();
     this.sendBinary(encodeSetCursorMode(this.cursorMode));
@@ -982,6 +1003,7 @@ export class MirrorClient {
     this.detachCanvasObservers();
     this.inputCapture.detach();
     this.closeTransport("client disconnect");
+    this.lastRtcFallbackReason = null;
     this.pendingStreamInfo = null;
     this.framesInWindow = 0;
     this.bytesInWindow = 0;
