@@ -4,6 +4,10 @@ import {
   type EffectiveModifierMode,
 } from "./keymap";
 import type { ClientInputEvent } from "./protocol";
+import {
+  mapModifier, modifierCode, resolveShortcut, type Chord, type KeyboardPreferences,
+  type MirrorAction, type Modifier,
+} from "./shortcuts";
 
 // Indexed by PointerEvent.button. The buttons mask puts right before middle.
 const BUTTON_MASKS = [1, 4, 2, 8, 16, 32];
@@ -23,6 +27,18 @@ const MODIFIERS = [
 
 function modifierGroup(code: string) {
   return MODIFIERS.find(({ codes }) => codes.some((candidate) => code === candidate));
+}
+
+export function physicalChord(e: KeyboardEvent, observed: ReadonlySet<string>): Chord {
+  const modifiers: Modifier[] = [];
+  for (const { flag, codes } of MODIFIERS) {
+    if (!e[flag]) continue;
+    const sides = codes.filter((code) => observed.has(code));
+    for (const code of sides.length ? sides : [codes[0]]) {
+      modifiers.push(modifierCode(code)!);
+    }
+  }
+  return { key: e.code, modifiers };
 }
 
 function consume(e: KeyboardEvent): void {
@@ -64,6 +80,8 @@ export interface InputCaptureOptions {
   isPaused: () => boolean;
   isMoveBackpressured?: () => boolean;
   getModifierMode?: () => EffectiveModifierMode;
+  getKeyboard?: () => KeyboardPreferences;
+  onMirrorAction?: (action: MirrorAction) => void;
   /** Reserve Ctrl+Alt+Shift+K for the local keyboard menu. */
   onToggleKeyboardMenu?: () => void;
   /** Return false to cancel the shortcut when clipboard transfer fails. */
@@ -81,6 +99,8 @@ export class InputCaptureController {
   private readonly isPaused: () => boolean;
   private readonly isMoveBackpressured: () => boolean;
   private readonly getModifierMode: () => EffectiveModifierMode;
+  private readonly getKeyboard?: () => KeyboardPreferences;
+  private readonly onMirrorAction?: (action: MirrorAction) => void;
   private readonly onToggleKeyboardMenu?: () => void;
   private readonly onBeforePaste?: () => Promise<boolean | void>;
   private readonly onFocusSyncClipboard?: () => void;
@@ -88,6 +108,8 @@ export class InputCaptureController {
   private readonly observedPhysicalModifiers = new Set<string>();
   // Remote key ownership advances at capture time, even while delivery is waiting for a paste.
   private readonly activeKeys = new Map<string, HeldKey>();
+  private readonly localKeys = new Set<string>();
+  private binding?: { key: HeldKey; suspended: HeldKey[]; added: HeldKey[] };
   private pendingControl: { key: HeldKey; timer: ReturnType<typeof setTimeout> } | null = null;
   // Several physical keys can hold the same remote key, including Right Ctrl and Right Win.
   private readonly transmittedKeys = new Map<string, Set<string>>();
@@ -111,6 +133,8 @@ export class InputCaptureController {
     this.isPaused = options.isPaused;
     this.isMoveBackpressured = options.isMoveBackpressured ?? (() => false);
     this.getModifierMode = options.getModifierMode ?? (() => "passthrough");
+    this.getKeyboard = options.getKeyboard;
+    this.onMirrorAction = options.onMirrorAction;
     this.onToggleKeyboardMenu = options.onToggleKeyboardMenu;
     this.onBeforePaste = options.onBeforePaste;
     this.onFocusSyncClipboard = options.onFocusSyncClipboard;
@@ -197,6 +221,8 @@ export class InputCaptureController {
     this.queue.length = 0;
     this.cancelControlPrefix();
     this.activeKeys.clear();
+    this.localKeys.clear();
+    this.binding = undefined;
     this.transmittedKeys.clear();
     this.commandChordKeys.clear();
     this.suppressedKeyUps.clear();
@@ -359,8 +385,51 @@ export class InputCaptureController {
     return this.isRemoteCommandHeld() || META_CODES.some((code) => this.activeKeys.has(code));
   }
 
+  // A shortcut temporarily owns the remote modifiers. Keep physical ownership intact,
+  // and order all changes with the same clipboard barrier as ordinary keystrokes.
+  private beginBinding(physical: string, target: Chord): void {
+    const suspended: HeldKey[] = [];
+    const held = new Set<string>();
+    for (const key of this.activeKeys.values()) {
+      if (!modifierGroup(key.physical)) continue;
+      if (target.modifiers.some((code) => code === key.mapped)) {
+        held.add(key.mapped);
+      } else {
+        suspended.push(key);
+        if (this.pendingControl?.key === key) this.cancelControlPrefix();
+        else this.enqueue({ type: "key", key, action: "release" });
+      }
+    }
+    const added = target.modifiers.filter((code) => !held.has(code)).map((mapped) => ({
+      physical: "shortcut:" + mapped, mapped, inferred: false,
+    }));
+    for (const key of added) this.enqueue({ type: "key", key, action: "press" });
+    const key = { physical, mapped: target.key, inferred: false };
+    this.binding = { key, suspended, added };
+    this.activeKeys.set(physical, key);
+    const paste = target.key === "KeyV" && target.modifiers.some(isRemoteCommandCode) && this.onBeforePaste;
+    this.enqueue({ type: "key", key, action: paste ? "paste" : "press" });
+  }
+
+  private endBinding(releasing?: string): void {
+    if (!this.binding) return;
+    const { key, added, suspended } = this.binding;
+    this.binding = undefined;
+    this.activeKeys.delete(key.physical);
+    if (releasing !== key.physical) this.suppressedKeyUps.add(key.physical);
+    this.enqueue({ type: "key", key, action: "release" });
+    for (const extra of added.reverse()) this.enqueue({ type: "key", key: extra, action: "release" });
+    for (const held of suspended) {
+      if (held.physical !== releasing) this.enqueue({ type: "key", key: held, action: "press" });
+    }
+  }
+
   private pressKey(physical: string, inferred = false): void {
-    const mapped = remapKeyboardCode(physical, this.getModifierMode());
+    this.endBinding();
+    const modifier = modifierCode(physical);
+    const mapped = modifier && this.getKeyboard
+      ? mapModifier(this.getKeyboard(), modifier)
+      : remapKeyboardCode(physical, this.getModifierMode());
     const key = { physical, mapped, inferred };
     this.suppressedKeyUps.delete(physical);
     this.activeKeys.set(physical, key);
@@ -381,6 +450,11 @@ export class InputCaptureController {
   private releaseKey(physical: string, synthetic = false): void {
     const key = this.activeKeys.get(physical);
     if (!key) return;
+    if (this.binding?.key === key) {
+      this.endBinding(physical);
+      return;
+    }
+    if (modifierGroup(physical)) this.endBinding(physical);
     this.activeKeys.delete(physical);
     this.commandChordKeys.delete(key);
     if (synthetic) {
@@ -458,6 +532,7 @@ export class InputCaptureController {
   private setPointerButtons(pointerId: number, buttons: number, point: NormalizedPoint): void {
     const previous = this.activePointers.get(pointerId)?.buttons ?? 0;
     const changed = previous ^ buttons;
+    if (changed) this.endBinding();
     if (buttons) this.activePointers.set(pointerId, { buttons, point });
     else this.activePointers.delete(pointerId);
     for (const [button, mask] of BUTTON_MASKS.entries()) {
@@ -491,6 +566,7 @@ export class InputCaptureController {
     if (this.paused()) return;
     e.preventDefault();
     this.flushMove();
+    this.endBinding();
     // A trackpad pinch reports ctrlKey without a physical Ctrl press or release.
     this.reconcileModifiers(e, { inferCtrl: false });
     const factor = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 120 : 1;
@@ -530,6 +606,20 @@ export class InputCaptureController {
     }
     if (!e.code || e.code === "Unidentified") return;
 
+    if (e.repeat && this.localKeys.has(e.code)) return;
+    this.localKeys.delete(e.code);
+    const match = !modifier && !altGraph && !e.repeat && this.getKeyboard
+      ? resolveShortcut(this.getKeyboard(), physicalChord(e, this.observedPhysicalModifiers)) : undefined;
+    if (match?.target.kind === "local") {
+      this.localKeys.add(e.code);
+      this.endBinding();
+      this.releaseKey(e.code);
+      this.suppressedKeyUps.delete(e.code);
+      for (const code of this.activeKeys.keys()) {
+        if (modifierGroup(code)) this.releaseKey(code, true);
+      }
+      return;
+    }
     consume(e);
     const held = this.activeKeys.get(e.code);
     // A key held across dialog dismissal still belongs to the local control.
@@ -543,6 +633,11 @@ export class InputCaptureController {
       this.onToggleKeyboardMenu();
       // Opening the menu may already have synchronously released the remote input.
       this.releaseIfActive();
+      return;
+    }
+    if (match?.target.kind === "mirror") {
+      this.releaseIfActive();
+      this.onMirrorAction?.(match.target.action);
       return;
     }
     const altGraphModifier = altGraph && (modifier?.flag === "ctrlKey" || modifier?.flag === "altKey");
@@ -573,11 +668,17 @@ export class InputCaptureController {
       }
       this.releaseKey(e.code);
     }
-    this.pressKey(e.code);
+    if (match && match.origin !== "Base" && match.target.kind === "mac") {
+      this.endBinding();
+      this.beginBinding(e.code, match.target);
+    } else {
+      this.pressKey(e.code);
+    }
   };
 
   private handleKeyUp = (e: KeyboardEvent): void => {
     this.observedPhysicalModifiers.delete(e.code);
+    if (this.localKeys.delete(e.code)) return;
     if (this.paused()) return;
     const modifier = modifierGroup(e.code);
     // Only the inferred side is ambiguous. Observed sides own their individual keyups.

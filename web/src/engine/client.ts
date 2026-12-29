@@ -1,6 +1,7 @@
 import { MirrorVideoDecoder, type ProbedVideoCapabilities } from "./decoder";
 import { InputCaptureController } from "./input";
 import type { EffectiveModifierMode } from "./keymap";
+import type { KeyboardPreferences, MirrorAction } from "./shortcuts";
 import {
   COMMON_HEADER_LEN,
   decodeServerMessage,
@@ -114,6 +115,8 @@ export interface MirrorClientOptions {
   initialRendererOptions?: Partial<RendererOptions>;
   isInputPaused: () => boolean;
   getModifierMode?: () => EffectiveModifierMode;
+  getKeyboard?: () => KeyboardPreferences;
+  onMirrorAction?: (action: MirrorAction) => void;
   onToggleKeyboardMenu?: () => void;
   onWebrtcEnabledChange?: (enabled: boolean) => void;
   onConnecting?: () => void;
@@ -327,6 +330,8 @@ export class MirrorClient {
       isPaused: options.isInputPaused,
       isMoveBackpressured: () => (this.transport?.bufferedAmount ?? 0) > MOVE_BACKPRESSURE_BYTES,
       getModifierMode: options.getModifierMode,
+      getKeyboard: options.getKeyboard,
+      onMirrorAction: options.onMirrorAction,
       onToggleKeyboardMenu: options.onToggleKeyboardMenu,
       onEvent: (event) => {
         if (event.type === "release_all_modifiers") this.cancelClipboardSync();

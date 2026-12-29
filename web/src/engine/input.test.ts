@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InputCaptureController, type InputCaptureOptions } from "./input";
 import { resolveModifierMode } from "./keymap";
+import { defaultKeyboard, mac, type ShortcutTarget } from "./shortcuts";
 import type { ClientInputEvent } from "./protocol";
 
 function makeTarget() {
@@ -1152,6 +1153,152 @@ describe("InputCaptureController pointer lifecycle", () => {
     expect(events).toEqual([
       click(true), click(true, 1), click(false), click(false, 1),
       click(true), click(false), press("KeyA"), release("KeyA"),
+    ]);
+  });
+});
+
+describe("profile shortcut delivery", () => {
+  function mapped(target: ShortcutTarget, options: Partial<InputCaptureOptions> = {}) {
+    const keyboard = defaultKeyboard("Win32");
+    keyboard.profiles.everyday.rules.push({
+      source: { key: "KeyJ", modifiers: ["ControlLeft"] }, target, enabled: true,
+    });
+    return capture({ getKeyboard: () => keyboard, ...options });
+  }
+
+  it("reconciles a previously sent Command, repeats the target and restores Command for the next key", () => {
+    vi.useFakeTimers();
+    const { down, up, events } = mapped(mac("ArrowLeft", "AltLeft"));
+    down("ControlLeft", ctrl);
+    vi.advanceTimersByTime(50);
+    down("KeyJ", ctrl);
+    down("KeyJ", { ...ctrl, repeat: true });
+    up("KeyJ", ctrl);
+    down("KeyC", ctrl);
+    up("KeyC", ctrl);
+    up("ControlLeft");
+    expect(events).toEqual([
+      press("MetaLeft"), release("MetaLeft"), press("AltLeft"), press("ArrowLeft"), press("ArrowLeft"),
+      release("ArrowLeft"), release("AltLeft"), press("MetaLeft"), press("KeyC"), release("KeyC"), release("MetaLeft"),
+    ]);
+  });
+
+  it("closes the mapped chord on early modifier release and suppresses a late source up", () => {
+    const { down, up, events } = mapped(mac("KeyZ", "ShiftLeft", "MetaLeft"));
+    down("ControlLeft", ctrl);
+    down("KeyJ", ctrl);
+    up("ControlLeft");
+    expectOwnership(up("KeyJ"), true);
+    expect(events).toEqual([
+      press("MetaLeft"), press("ShiftLeft"), press("KeyZ"), release("KeyZ"), release("ShiftLeft"), release("MetaLeft"),
+    ]);
+  });
+
+  it("keeps a physical modifier shared with a shortcut target pressed", () => {
+    const { down, up, events } = mapped(mac("KeyZ", "MetaLeft"));
+    down("ControlLeft", ctrl);
+    down("KeyJ", ctrl);
+    up("KeyJ", ctrl);
+    down("KeyJ", ctrl);
+    up("KeyJ", ctrl);
+    up("ControlLeft");
+    expect(events).toEqual([
+      press("MetaLeft"), press("KeyZ"), release("KeyZ"), press("KeyZ"), release("KeyZ"), release("MetaLeft"),
+    ]);
+  });
+
+  it("matches observed sides and the exact set of modifiers", () => {
+    const { down, up, events } = mapped(mac("KeyZ", "MetaLeft"));
+    down("ControlRight", ctrl);
+    down("KeyJ", ctrl);
+    up("KeyJ", ctrl);
+    up("ControlRight");
+    down("KeyJ", { ...ctrl, altKey: true });
+    expect(events).toEqual([
+      press("ControlRight"), press("KeyJ"), release("KeyJ"), release("ControlRight"),
+      press("MetaLeft"), press("AltLeft"), press("KeyJ"),
+    ]);
+  });
+
+  it("leaves the browser its keydown, repeats and release and resumes held Ctrl", () => {
+    const { down, up, events } = mapped({ kind: "local" });
+    down("ControlLeft", ctrl);
+    expectOwnership(down("KeyJ", ctrl), false);
+    expectOwnership(down("KeyJ", { ...ctrl, repeat: true }), false);
+    expectOwnership(up("KeyJ", ctrl), false);
+    expect(events).toEqual([]);
+    down("KeyC", ctrl);
+    up("ControlLeft");
+    expect(events).toEqual([press("MetaLeft"), press("KeyC"), release("KeyC"), release("MetaLeft")]);
+  });
+
+  it("runs a Mirror action once, with held input cleared", () => {
+    const action = vi.fn();
+    const { down, up, events } = mapped({ kind: "mirror", action: "profile" }, { onMirrorAction: action });
+    down("ControlLeft", ctrl);
+    expectOwnership(down("KeyJ", ctrl), true);
+    down("KeyJ", { ...ctrl, repeat: true });
+    up("KeyJ", ctrl);
+    up("ControlLeft");
+    expect(action).toHaveBeenCalledExactlyOnceWith("profile");
+    expect(events).toEqual([reset]);
+  });
+
+  it.each([true, false])("orders a custom paste, key release and subsequent input when ready=%s", async (ready) => {
+    const paste = deferredPaste();
+    const { down, up, events } = mapped(mac("KeyV", "MetaLeft"), { onBeforePaste: () => paste.promise });
+    down("ControlLeft", ctrl);
+    down("KeyJ", ctrl);
+    up("KeyJ", ctrl);
+    up("ControlLeft");
+    down("KeyQ");
+    expect(events).toEqual([press("MetaLeft")]);
+    paste.resolve(ready);
+    await paste.promise;
+    expect(events).toEqual([
+      press("MetaLeft"), ...(ready ? [press("KeyV"), release("KeyV")] : []), release("MetaLeft"), press("KeyQ"),
+    ]);
+  });
+
+  it("cancels a mapped terminal paste on blur, including queued modifier restoration", async () => {
+    const paste = deferredPaste();
+    const keyboard = defaultKeyboard("Linux");
+    keyboard.active = "terminal";
+    const { down, up, events, win } = capture({ getKeyboard: () => keyboard, onBeforePaste: () => paste.promise });
+    down("ControlLeft", ctrl);
+    const flags = { ...ctrl, shiftKey: true };
+    down("ShiftRight", flags);
+    down("KeyV", flags);
+    up("KeyV", flags);
+    win.dispatch("blur");
+    paste.resolve(true);
+    await paste.promise;
+    expect(events).toEqual([
+      press("ControlLeft"), press("ShiftRight"), release("ControlLeft"), release("ShiftRight"), press("MetaLeft"), reset,
+    ]);
+  });
+
+  it("does not treat AltGr text or paused tester input as shortcuts", () => {
+    let paused = false;
+    const { down, up, events } = mapped(mac("ArrowLeft", "AltLeft"), { isPaused: () => paused });
+    down("ControlLeft", ctrl);
+    down("KeyJ", { ...ctrl, altKey: true, key: "ŋ", getModifierState: () => true });
+    up("KeyJ");
+    paused = true;
+    expectOwnership(down("KeyJ", ctrl), false);
+    expect(events).toEqual([text("ŋ")]);
+  });
+
+  it("uses the same profile for modifier clicks and ends a mapped key before a pointer event", () => {
+    const { down, up, events, canvas } = mapped(mac("KeyX", "AltLeft"));
+    down("ControlLeft", ctrl);
+    down("KeyJ", ctrl);
+    canvas.dispatch("pointerdown", { ...pointer, ...ctrl });
+    up("KeyJ", ctrl);
+    up("ControlLeft");
+    expect(events).toEqual([
+      press("AltLeft"), press("KeyX"), release("KeyX"), release("AltLeft"), press("MetaLeft"), click(true),
+      release("MetaLeft"),
     ]);
   });
 });
