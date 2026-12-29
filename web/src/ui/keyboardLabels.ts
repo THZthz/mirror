@@ -1,5 +1,5 @@
 import {
-  MAC_ACTIONS, MIRROR_ACTIONS, detectDefaultModifierMode, type Chord, type ShortcutTarget,
+  MAC_ACTIONS, MIRROR_ACTIONS, MODIFIERS, detectDefaultModifierMode, type Chord, type ShortcutTarget,
 } from "../engine";
 
 const labels: Record<string, string> = {
@@ -18,7 +18,8 @@ export function keyLabel(code: string, mac = false, side = true): string {
 }
 
 export function chordLabel(chord: Chord, mac = false): string {
-  return [...chord.modifiers.map((m) => keyLabel(m, mac, !mac)), keyLabel(chord.key)].join(mac ? " " : " + ");
+  const modifiers = MODIFIERS.filter((m) => chord.modifiers.includes(m));
+  return [...modifiers.map((m) => keyLabel(m, mac, !mac)), keyLabel(chord.key)].join(mac ? " " : " + ");
 }
 
 export function targetName(target: ShortcutTarget): string {

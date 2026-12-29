@@ -49,7 +49,7 @@ export const SHORTCUT_KEYS = [
   "NumpadEqual", "NumpadComma", "NumLock",
 ];
 
-export function mac(key: string, ...modifiers: Modifier[]): ShortcutTarget & Chord {
+export function mac(key: string, ...modifiers: Modifier[]): Chord & { kind: "mac" } {
   return { kind: "mac", modifiers, key };
 }
 const cmd = "MetaLeft", ctrl = "ControlLeft", shift = "ShiftLeft", option = "AltLeft";

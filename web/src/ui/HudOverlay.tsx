@@ -63,6 +63,7 @@ export function HudOverlay({
   const [pageFullscreen, setPageFullscreen] = useState(false);
   const keyboardLocked = useMirrorStore((s) => s.keyboardLocked);
   const keyboardMenuOpen = useMirrorStore((s) => s.keyboardMenuOpen);
+  const keyboardProfile = useMirrorStore((s) => s.keyboard.active);
   const remoteClipboard = useMirrorStore((s) => s.remoteClipboard);
   const settingsOpen = useMirrorStore((s) => s.settingsOpen);
   const setFullscreen = useMirrorStore((s) => s.setFullscreen);
@@ -106,7 +107,7 @@ export function HudOverlay({
     }
     return clearCollapseTimer;
   }, [
-    status, settingsOpen, keyboardMenuOpen, stats.width, stats.height, stats.videoCodec,
+    status, settingsOpen, keyboardMenuOpen, keyboardProfile, stats.width, stats.height, stats.videoCodec,
     scheduleCollapse, clearCollapseTimer,
   ]);
 

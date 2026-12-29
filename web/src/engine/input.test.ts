@@ -1299,6 +1299,19 @@ describe("profile shortcut delivery", () => {
     expect(events).toEqual([text("ŋ")]);
   });
 
+  it.each(["MetaRight", "AltLeft", "ShiftRight"] as const)("does not tap %s for a synthetic AltGr prefix", (mapped) => {
+    const keyboard = defaultKeyboard("Win32");
+    keyboard.profiles.everyday.modifiers.ControlLeft = mapped;
+    const { down, up, events } = capture({ getKeyboard: () => keyboard });
+    const altGr = { ...ctrl, altKey: true, getModifierState: () => true };
+    down("ControlLeft", ctrl);
+    down("AltRight", { ...altGr, key: "AltGraph" });
+    down("KeyE", { ...altGr, key: "€" });
+    up("KeyE", altGr);
+    up("AltRight");
+    expect(events).toEqual([text("€")]);
+  });
+
   it("uses the same profile for modifier clicks and ends a mapped key before a pointer event", () => {
     const { down, up, events, canvas } = mapped(mac("KeyX", "AltLeft"));
     down("ControlLeft", ctrl);

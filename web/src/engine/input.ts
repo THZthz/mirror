@@ -429,9 +429,9 @@ export class InputCaptureController {
     for (const extra of added.reverse()) this.enqueue({ type: "key", key: extra, action: "release" });
     for (const held of suspended) {
       if (held.physical === releasing) continue;
-      // A quick Ctrl shortcut can consume the entire AltGr prefix. Restore its
-      // Command only if another input needs it, avoiding a lone Command tap.
-      if (held.physical === "ControlLeft" && held.mapped === "MetaLeft") {
+      // A quick Ctrl shortcut can consume the entire AltGr prefix. Restore the
+      // base modifier on demand so a trailing Ctrl release cannot tap it.
+      if (held.physical === "ControlLeft" && held.mapped !== "ControlLeft") {
         this.pendingControl = { key: held, timer: null };
       } else {
         this.enqueue({ type: "key", key: held, action: "press" });
@@ -448,7 +448,7 @@ export class InputCaptureController {
     const key = { physical, mapped, inferred };
     this.suppressedKeyUps.delete(physical);
     this.activeKeys.set(physical, key);
-    if (!inferred && physical === "ControlLeft" && mapped === "MetaLeft") {
+    if (!inferred && physical === "ControlLeft" && mapped !== "ControlLeft") {
       const timer = setTimeout(() => {
         if (!this.paused()) this.flushControlPrefix();
       }, ALTGR_PREFIX_WAIT_MS);
