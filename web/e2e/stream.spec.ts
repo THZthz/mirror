@@ -669,6 +669,122 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     ]);
   });
 
+  test("records, edits and persists shortcuts without forwarding tester keys", async ({ page }) => {
+    await prepareSyntheticViewer(page);
+    await login(page);
+    const canvas = page.locator("canvas");
+    const menu = page.getByRole("dialog", { name: "Keyboard", exact: true });
+    const settings = page.getByRole("dialog", { name: "Keyboard settings" });
+    const tester = settings.getByRole("region", { name: "Shortcut tester" });
+    const open = async () => {
+      await ensureHudExpanded(page);
+      await page.getByRole("button", { name: "Keyboard", exact: true }).click();
+      await menu.getByRole("button", { name: "Test & customize" }).click();
+      await expect(settings).toBeVisible();
+    };
+    const keys = async () => (await fetchSyntheticTelemetry(page)).input_events.filter((e) => e.type === "key");
+    await open();
+    await settings.getByRole("button", { name: "Everyday" }).click();
+    await expect(tester.getByText("Copy", { exact: true })).toBeVisible();
+    await settings.getByRole("button", { name: "Terminal" }).click();
+    await expect(tester.getByText("Interrupt", { exact: true })).toBeVisible();
+    const start = (await keys()).length;
+    const record = tester.getByRole("button", { name: "Record shortcut" });
+    await record.click();
+    await page.keyboard.press("Escape");
+    await expect(record).toBeVisible();
+    await record.click();
+    await page.keyboard.press("Control+Alt+Shift+KeyK");
+    await expect(tester.getByText("Reserved by Mirror")).toBeVisible();
+    await expect(tester.getByRole("button", { name: "Change" })).toHaveCount(0);
+    await record.click();
+    await page.keyboard.press("F8");
+    await tester.getByRole("button", { name: "Change" }).click();
+    await tester.getByLabel("Shortcut destination").selectOption("custom");
+    await tester.getByRole("button", { name: "Mac Alt Left" }).click();
+    await tester.getByRole("combobox", { name: "Mac key", exact: true }).selectOption("ArrowLeft");
+    await tester.getByRole("button", { name: "Save mapping" }).click();
+    await expect(tester.getByText("Move one word left")).toBeVisible();
+    await tester.getByRole("button", { name: "Change" }).click();
+    await tester.getByLabel("Shortcut destination").selectOption("ControlLeft+Space");
+    await tester.getByRole("button", { name: "Update mapping" }).click();
+    await expect(settings.getByText("Custom mappings · 1")).toBeVisible();
+    await settings.getByRole("button", { name: "Done" }).click();
+    await expect(canvas).toBeFocused();
+    await page.keyboard.press("F8");
+    const mapped = [
+      { type: "key", code: "ControlLeft", pressed: true }, { type: "key", code: "Space", pressed: true },
+      { type: "key", code: "Space", pressed: false }, { type: "key", code: "ControlLeft", pressed: false },
+    ];
+    await expect.poll(async () => (await keys()).slice(start)).toEqual(mapped);
+
+    await page.reload();
+    await expect(canvas).toBeFocused();
+    const afterReload = (await keys()).length;
+    await page.keyboard.press("F8");
+    await expect.poll(async () => (await keys()).slice(afterReload)).toEqual(mapped);
+    await open();
+    await settings.getByRole("checkbox", { name: "Enable F8" }).uncheck();
+    await settings.getByRole("button", { name: "Done" }).click();
+    await page.keyboard.press("F8");
+    await expect.poll(async () => (await keys()).slice(afterReload + mapped.length)).toEqual([
+      { type: "key", code: "F8", pressed: true }, { type: "key", code: "F8", pressed: false },
+    ]);
+    await open();
+    await settings.getByRole("button", { name: "Delete F8" }).click();
+    await expect(settings.getByText("Custom mappings · 0")).toBeVisible();
+  });
+
+  test("routes browser and Mirror actions, pins favorites and fits a narrow viewport", async ({ page }) => {
+    await prepareSyntheticViewer(page);
+    await login(page);
+    await ensureHudExpanded(page);
+    const button = page.getByRole("button", { name: "Keyboard", exact: true });
+    const menu = page.getByRole("dialog", { name: "Keyboard", exact: true });
+    const settings = page.getByRole("dialog", { name: "Keyboard settings" });
+    const tester = settings.getByRole("region", { name: "Shortcut tester" });
+    await button.click();
+    await menu.getByLabel("Search Mac actions").fill("Redo");
+    await menu.getByRole("button", { name: "Pin Redo" }).click();
+    await menu.getByRole("button", { name: "Favorites" }).click();
+    await expect(menu.getByRole("button", { name: "Unpin Redo" })).toBeVisible();
+    await page.setViewportSize({ width: 320, height: 640 });
+    await expect.poll(() => menu.evaluate((e) => e.scrollWidth <= e.clientWidth)).toBe(true);
+    await menu.getByRole("button", { name: "Test & customize" }).click();
+    await settings.getByRole("button", { name: "Custom", exact: true }).click();
+    await tester.getByRole("button", { name: "Choose keys" }).click();
+    await tester.getByRole("button", { name: "Local Control Left" }).click();
+    await tester.getByRole("combobox", { name: "Local key", exact: true }).selectOption("F7");
+    await tester.getByRole("button", { name: "Change" }).click();
+    await tester.getByLabel("Shortcut destination").selectOption("local");
+    await tester.getByRole("button", { name: "Save mapping" }).click();
+    await expect(tester.getByText("Keep on this computer")).toBeVisible();
+    await tester.getByRole("button", { name: "Record shortcut" }).click();
+    await page.keyboard.press("F8");
+    await tester.getByRole("button", { name: "Change" }).click();
+    await tester.getByLabel("Shortcut destination").selectOption("settings");
+    await tester.getByRole("button", { name: "Save mapping" }).click();
+    await expect.poll(() => tester.evaluate((e) => e.scrollWidth <= e.clientWidth)).toBe(true);
+    await settings.getByRole("button", { name: "Done" }).click();
+    const start = (await fetchSyntheticTelemetry(page)).input_events.length;
+    const local = await page.locator("canvas").evaluate((canvas) =>
+      ["keydown", "keyup"].map((name) => canvas.dispatchEvent(
+        new KeyboardEvent(name, { code: "F7", cancelable: true, bubbles: true }))));
+    expect(local).toEqual([true, true]);
+    await page.keyboard.press("F8");
+    await expect(page.getByRole("heading", { name: "Stream Settings" })).toBeVisible();
+    await page.getByRole("button", { name: "Done" }).click();
+    await page.keyboard.press("KeyJ");
+    await expect.poll(async () => (await fetchSyntheticTelemetry(page)).input_events
+      .slice(start).filter((e) => e.type === "key")).toEqual([
+      { type: "key", code: "KeyJ", pressed: true }, { type: "key", code: "KeyJ", pressed: false },
+    ]);
+    await page.reload();
+    await ensureHudExpanded(page);
+    await button.click();
+    await expect(menu.getByRole("button", { name: "Unpin Redo" })).toBeVisible();
+  });
+
   test("retries Keyboard Lock, clears held keys on fullscreen exit and guards unlocked sessions", async ({ page }) => {
     await prepareSyntheticViewer(page);
     await page.addInitScript(() => {
