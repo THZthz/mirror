@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MODIFIER_MAP_SETTINGS, type RenderDiagnostics } from "../engine";
+import { defaultKeyboard, mac, mapModifier, type RenderDiagnostics } from "../engine";
 import {
   CONFIRM_BEFORE_UNLOAD_STORAGE_KEY,
   CONNECTION_PROFILE_STORAGE_KEY,
@@ -13,10 +13,10 @@ import {
   loadTransportPreference,
   IMAGE_ENHANCEMENT_STORAGE_KEY,
   MAX_TRAFFIC_SAMPLES,
-  MODIFIER_MODE_STORAGE_KEY,
+  KEYBOARD_STORAGE_KEY,
   loadConfirmBeforeUnload,
   loadImageEnhancementPreferences,
-  loadModifierMode,
+  loadKeyboard,
   normalizeCasSharpness,
   saveImageEnhancementPreferences,
   useMirrorStore,
@@ -132,43 +132,55 @@ describe("useMirrorStore keyboard preferences", () => {
     useMirrorStore.setState(useMirrorStore.getInitialState());
   });
 
-  it("defaults to Auto and enables the close guard when storage is missing or malformed", () => {
-    expect(useMirrorStore.getInitialState()).toMatchObject({ modifierMode: "auto", confirmBeforeUnload: true });
+  it("uses platform defaults when storage is missing or malformed", () => {
     const storage = createMemoryStorage();
     vi.stubGlobal("localStorage", storage);
-    for (const invalid of ["", "unknown", "null", "0", "{", '"false"']) {
-      storage.setItem(MODIFIER_MODE_STORAGE_KEY, invalid);
+    for (const invalid of ["", "unknown", "null", "0", "{", '"false"', '{}']) {
+      storage.setItem(KEYBOARD_STORAGE_KEY, invalid);
       storage.setItem(CONFIRM_BEFORE_UNLOAD_STORAGE_KEY, invalid);
-      expect(loadModifierMode()).toBe("auto");
+      expect(loadKeyboard()).toEqual(defaultKeyboard());
       expect(loadConfirmBeforeUnload()).toBe(true);
     }
   });
 
-  it("persists each preset and the close guard independently of session state", () => {
+  it("keeps existing explicit modifier choices until a keyboard profile is saved", () => {
+    const storage = createMemoryStorage();
+    vi.stubGlobal("localStorage", storage);
+    storage.setItem("mirror.modifierMode.v1", "win_alt_to_cmd");
+    expect(mapModifier(loadKeyboard(), "AltLeft")).toBe("MetaLeft");
+    storage.setItem("mirror.modifierMode.v1", "win_left_ctrl_to_cmd");
+    expect(loadKeyboard().active).toBe("everyday");
+    useMirrorStore.getState().setKeyboardProfile("terminal");
+    expect(loadKeyboard().active).toBe("terminal");
+  });
+
+  it("persists per-profile rules, modifiers, favorites and close guard across sessions", () => {
     const storage = createMemoryStorage();
     vi.stubGlobal("localStorage", storage);
     const store = useMirrorStore.getState();
     store.setConfirmBeforeUnload(false);
-    expect(storage.getItem(CONFIRM_BEFORE_UNLOAD_STORAGE_KEY)).toBe("false");
-    for (const mode of MODIFIER_MAP_SETTINGS) {
-      store.setModifierMode(mode);
-      expect(storage.getItem(MODIFIER_MODE_STORAGE_KEY)).toBe(mode);
-      expect(loadModifierMode()).toBe(mode);
-      expect(loadConfirmBeforeUnload()).toBe(false);
-    }
-    store.setModifierMode("win_left_ctrl_to_cmd");
+    store.setKeyboard({ ...defaultKeyboard(), favorites: ["Escape"] });
+    store.setKeyboardProfile("terminal");
+    const rule = { source: { key: "F8", modifiers: [] }, target: mac("KeyC", "MetaLeft"), enabled: true };
+    store.updateProfile({ rules: [rule], modifiers: { AltRight: "MetaRight" } });
+    store.updateProfile({ rules: [rule, rule] });
+    store.setKeyboardProfile("mac");
+    store.setKeyboardBypassed(true);
     store.setKeyboardMenuOpen(true);
     store.setFullscreen(true);
     store.setKeyboardLockState("locked");
     store.endSession();
-    expect(storage.length).toBe(2);
+    const saved = loadKeyboard();
+    expect(saved.active).toBe("mac");
+    expect(saved.favorites).toEqual(["Escape"]);
+    expect(saved.profiles.mac.rules).toEqual([]);
+    expect(saved.profiles.terminal).toEqual({ rules: [rule], modifiers: { AltRight: "MetaRight" } });
     expect(useMirrorStore.getState()).toMatchObject({
-      modifierMode: "win_left_ctrl_to_cmd", confirmBeforeUnload: false, keyboardMenuOpen: false,
+      keyboard: saved, keyboardBypassed: false, confirmBeforeUnload: false, keyboardMenuOpen: false,
       fullscreen: false, keyboardLockState: "inactive", keyboardLocked: false,
     });
-    store.setConfirmBeforeUnload(true);
-    expect(loadConfirmBeforeUnload()).toBe(true);
-    expect(loadModifierMode()).toBe("win_left_ctrl_to_cmd");
+    expect(loadConfirmBeforeUnload()).toBe(false);
+    expect(storage.length).toBe(2);
   });
 
   it("applies changes in memory when storage denies reads and writes", () => {
@@ -176,13 +188,13 @@ describe("useMirrorStore keyboard preferences", () => {
       getItem() { throw new Error("SecurityError"); },
       setItem() { throw new Error("QuotaExceededError"); },
     });
-    expect(loadModifierMode()).toBe("auto");
+    expect(loadKeyboard()).toEqual(defaultKeyboard());
     expect(loadConfirmBeforeUnload()).toBe(true);
     const store = useMirrorStore.getState();
-    store.setModifierMode("win_left_ctrl_to_cmd");
+    store.setKeyboardProfile("terminal");
     store.setConfirmBeforeUnload(false);
     expect(useMirrorStore.getState()).toMatchObject({
-      modifierMode: "win_left_ctrl_to_cmd", confirmBeforeUnload: false,
+      keyboard: { active: "terminal" }, confirmBeforeUnload: false,
     });
   });
 
@@ -195,15 +207,15 @@ describe("useMirrorStore keyboard preferences", () => {
     vi.resetModules();
     const { useMirrorStore: isolated } = await import("./useMirrorStore");
     expect(isolated.getState()).toMatchObject({
-      scalingMode: "auto", casSharpness: 0.25, modifierMode: "auto", confirmBeforeUnload: true,
+      scalingMode: "auto", casSharpness: 0.25, keyboard: defaultKeyboard(), confirmBeforeUnload: true,
     });
     const store = isolated.getState();
     store.setScalingMode("lanczos2");
     store.setCasSharpness(0.5);
-    store.setModifierMode("win_left_ctrl_to_cmd");
+    store.setKeyboardProfile("terminal");
     store.setConfirmBeforeUnload(false);
     expect(isolated.getState()).toMatchObject({
-      scalingMode: "lanczos2", casSharpness: 0.5, modifierMode: "win_left_ctrl_to_cmd", confirmBeforeUnload: false,
+      scalingMode: "lanczos2", casSharpness: 0.5, keyboard: { active: "terminal" }, confirmBeforeUnload: false,
     });
   });
 });

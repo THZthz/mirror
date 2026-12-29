@@ -636,8 +636,10 @@ export class InputCaptureController {
       return;
     }
     if (match?.target.kind === "mirror") {
-      this.releaseIfActive();
+      // Release cancels pending clipboard reads, so start a requested sync only afterwards.
+      if (match.target.action === "clipboard") this.releaseIfActive();
       this.onMirrorAction?.(match.target.action);
+      this.releaseIfActive();
       return;
     }
     const altGraphModifier = altGraph && (modifier?.flag === "ctrlKey" || modifier?.flag === "altKey");

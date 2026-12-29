@@ -6,14 +6,20 @@ import {
   DEFAULT_RENDERER_OPTIONS,
   TARGET_FPS_OPTIONS,
   TRANSPORT_PREFERENCES,
-  MODIFIER_MAP_SETTINGS,
+  MODIFIERS,
+  defaultKeyboard,
+  remapKeyboardCode,
+  validKeyboard,
   renderDiagnosticsEqual,
   type ClientStatsSnapshot,
   type CodecPreferenceWire,
   type ConnectionProfile,
   type CursorMode,
   type DisplayInfo,
-  type ModifierMapSetting,
+  type Modifier,
+  type KeyboardPreferences,
+  type KeyboardProfile,
+  type ProfileOptions,
   type RenderDiagnostics,
   type ResolutionScaleWire,
   type ScalingMode,
@@ -30,7 +36,7 @@ export const TRANSPORT_PREFERENCE_STORAGE_KEY = "mirror.transportPreference.v1";
 export const CURSOR_MODE_STORAGE_KEY = "mirror.cursorMode.v1";
 export const TARGET_FPS_STORAGE_KEY = "mirror.targetFps.v1";
 export const IMAGE_ENHANCEMENT_STORAGE_KEY = "mirror.imageEnhancement.v1";
-export const MODIFIER_MODE_STORAGE_KEY = "mirror.modifierMode.v1";
+export const KEYBOARD_STORAGE_KEY = "mirror.keyboard.v1";
 export const CONFIRM_BEFORE_UNLOAD_STORAGE_KEY = "mirror.confirmBeforeUnload.v1";
 
 function readPreference(key: string): string | null {
@@ -69,9 +75,27 @@ export function loadTargetFps(): TargetFps | null {
   return TARGET_FPS_OPTIONS.find((fps) => String(fps) === saved) ?? null;
 }
 
-export function loadModifierMode(): ModifierMapSetting {
-  const value = readPreference(MODIFIER_MODE_STORAGE_KEY);
-  return MODIFIER_MAP_SETTINGS.find((mode) => mode === value) ?? "auto";
+export function loadKeyboard(): KeyboardPreferences {
+  const saved = readPreference(KEYBOARD_STORAGE_KEY);
+  if (saved !== null) {
+    try {
+      const parsed: unknown = JSON.parse(saved);
+      if (validKeyboard(parsed)) return parsed;
+    } catch { /* Ignore a truncated preference. */ }
+    return defaultKeyboard();
+  }
+
+  const prefs = defaultKeyboard();
+  const preset = readPreference("mirror.modifierMode.v1");
+  if (preset === "win_left_ctrl_to_cmd") prefs.active = "everyday";
+  if (preset === "passthrough") prefs.active = "mac";
+  if (preset === "win_alt_to_cmd" || preset === "win_ctrl_to_cmd") {
+    prefs.active = "custom";
+    for (const code of MODIFIERS) {
+      prefs.profiles.custom.modifiers[code] = remapKeyboardCode(code, preset) as Modifier;
+    }
+  }
+  return prefs;
 }
 
 export function loadConfirmBeforeUnload(): boolean {
@@ -185,7 +209,9 @@ interface MirrorState {
   resolutionScale: ResolutionScaleWire;
   codecPreference: CodecPreferenceWire;
   cursorMode: CursorMode;
-  modifierMode: ModifierMapSetting;
+  keyboard: KeyboardPreferences;
+  keyboardBypassed: boolean;
+  settingsPage: "stream" | "keyboard";
   confirmBeforeUnload: boolean;
   scalingMode: ScalingMode;
   casSharpness: number;
@@ -213,12 +239,15 @@ interface MirrorState {
   setResolutionScale: (scale: ResolutionScaleWire) => void;
   setCodecPreference: (pref: CodecPreferenceWire) => void;
   setCursorMode: (mode: CursorMode) => void;
-  setModifierMode: (mode: ModifierMapSetting) => void;
+  setKeyboard: (keyboard: KeyboardPreferences) => void;
+  setKeyboardProfile: (active: KeyboardProfile) => void;
+  updateProfile: (patch: Partial<ProfileOptions>) => void;
+  setKeyboardBypassed: (bypassed: boolean) => void;
   setConfirmBeforeUnload: (enabled: boolean) => void;
   setScalingMode: (mode: ScalingMode) => void;
   setCasSharpness: (sharpness: number) => void;
   setRenderDiagnostics: (diagnostics: RenderDiagnostics | null) => void;
-  setSettingsOpen: (open: boolean) => void;
+  setSettingsOpen: (open: boolean, page?: "stream" | "keyboard") => void;
   setKeyboardMenuOpen: (open: boolean) => void;
   setFullscreen: (fullscreen: boolean) => void;
   setKeyboardLockState: (state: KeyboardLockState) => void;
@@ -239,6 +268,8 @@ const initialSessionState = {
   lastError: null,
   renderDiagnostics: null,
   settingsOpen: false,
+  settingsPage: "stream",
+  keyboardBypassed: false,
   keyboardMenuOpen: false,
   fullscreen: false,
   ...keyboardLockStatus("inactive"),
@@ -271,7 +302,7 @@ const initialSessionState = {
   trafficBytesOffset: { rx: 0, tx: 0 },
 } satisfies Partial<MirrorState>;
 
-export const useMirrorStore = create<MirrorState>((set) => ({
+export const useMirrorStore = create<MirrorState>((set, get) => ({
   ...initialSessionState,
   webrtcEnabled: false,
   transportPreference: loadTransportPreference(),
@@ -282,7 +313,7 @@ export const useMirrorStore = create<MirrorState>((set) => ({
   resolutionScale: 100,
   codecPreference: "auto",
   cursorMode: loadCursorMode(),
-  modifierMode: loadModifierMode(),
+  keyboard: loadKeyboard(),
   confirmBeforeUnload: loadConfirmBeforeUnload(),
   scalingMode: initialImagePrefs.scalingMode,
   casSharpness: initialImagePrefs.casSharpness,
@@ -317,11 +348,21 @@ export const useMirrorStore = create<MirrorState>((set) => ({
     savePreference(CURSOR_MODE_STORAGE_KEY, cursorMode);
     set({ cursorMode });
   },
-  setModifierMode: (modifierMode) => {
-    if (!MODIFIER_MAP_SETTINGS.includes(modifierMode)) return;
-    savePreference(MODIFIER_MODE_STORAGE_KEY, modifierMode);
-    set({ modifierMode });
+  setKeyboard: (keyboard) => {
+    if (!validKeyboard(keyboard)) return;
+    savePreference(KEYBOARD_STORAGE_KEY, JSON.stringify(keyboard));
+    set({ keyboard, keyboardBypassed: get().keyboardBypassed && keyboard.active === get().keyboard.active });
   },
+  setKeyboardProfile: (active) => {
+    const { keyboard, setKeyboard } = get();
+    if (keyboard.active !== active) setKeyboard({ ...keyboard, active });
+  },
+  updateProfile: (patch) => {
+    const { keyboard, setKeyboard } = get();
+    const { profiles, active } = keyboard;
+    setKeyboard({ ...keyboard, profiles: { ...profiles, [active]: { ...profiles[active], ...patch } } });
+  },
+  setKeyboardBypassed: (keyboardBypassed) => set({ keyboardBypassed }),
   setConfirmBeforeUnload: (confirmBeforeUnload) => {
     if (typeof confirmBeforeUnload !== "boolean") return;
     savePreference(CONFIRM_BEFORE_UNLOAD_STORAGE_KEY, confirmBeforeUnload);
@@ -357,8 +398,8 @@ export const useMirrorStore = create<MirrorState>((set) => ({
       }
       return { renderDiagnostics };
     }),
-  setSettingsOpen: (settingsOpen) =>
-    set(settingsOpen ? { settingsOpen, keyboardMenuOpen: false } : { settingsOpen }),
+  setSettingsOpen: (settingsOpen, settingsPage = "stream") =>
+    set(settingsOpen ? { settingsOpen, settingsPage, keyboardMenuOpen: false } : { settingsOpen }),
   setKeyboardMenuOpen: (keyboardMenuOpen) =>
     set(keyboardMenuOpen ? { keyboardMenuOpen, settingsOpen: false } : { keyboardMenuOpen }),
   setFullscreen: (fullscreen) =>

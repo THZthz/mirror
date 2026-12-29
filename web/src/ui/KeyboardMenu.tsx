@@ -1,115 +1,9 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { ArrowRight, ChevronDown, Keyboard, Lock, LockOpen, RotateCcw, X } from "lucide-react";
-import { type Ref, useRef } from "react";
-import {
-  MODIFIER_MAP_SETTINGS,
-  remapKeyboardCode,
-  resolveModifierMode,
-  type EffectiveModifierMode,
-  type ModifierMapSetting,
-} from "../engine";
+import { Keyboard, Lock, LockOpen, RotateCcw, Search, SlidersHorizontal, Star, X } from "lucide-react";
+import { type Ref, useRef, useState } from "react";
+import { KEYBOARD_PROFILES, MAC_ACTIONS, PROFILE_NAMES, type KeyboardProfile } from "../engine";
 import { type KeyboardLockState, useMirrorStore } from "../store/useMirrorStore";
-import { MODIFIER_PRESETS } from "./modifierPresets";
-
-const SHORTCUTS = [
-  { label: "⌘ Tab", action: "Switch app", modifiers: ["MetaLeft"], key: "Tab" },
-  { label: "⌘ Space", action: "Spotlight", modifiers: ["MetaLeft"], key: "Space" },
-  { label: "⌘ W", action: "Close tab", modifiers: ["MetaLeft"], key: "KeyW" },
-  { label: "⌘ T", action: "New tab", modifiers: ["MetaLeft"], key: "KeyT" },
-  { label: "⌘ N", action: "New window", modifiers: ["MetaLeft"], key: "KeyN" },
-  { label: "⌘ Q", action: "Quit app", modifiers: ["MetaLeft"], key: "KeyQ" },
-  { label: "⌃ C", action: "Interrupt", modifiers: ["ControlLeft"], key: "KeyC" },
-  { label: "⌃ Space", action: "Input source", modifiers: ["ControlLeft"], key: "Space" },
-  { label: "⌃ ←", action: "Prev Space", modifiers: ["ControlLeft"], key: "ArrowLeft" },
-  { label: "⌃ →", action: "Next Space", modifiers: ["ControlLeft"], key: "ArrowRight" },
-  { label: "⌃ ↑", action: "Mission Control", modifiers: ["ControlLeft"], key: "ArrowUp" },
-  { label: "Esc", action: "Escape", modifiers: [], key: "Escape" },
-] as const;
-
-const SPACE_SHORTCUTS = SHORTCUTS.filter((shortcut) => shortcut.key === "Space");
-const MAC_KEY_LABELS: Record<string, string> = {
-  Control: "⌃ Control",
-  Alt: "⌥ Option",
-  Meta: "⌘ Command",
-  CapsLock: "Caps Lock",
-};
-
-function keyFamily(code: string) {
-  return code.replace(/(Left|Right)$/, "");
-}
-
-function modifierRows(mode: EffectiveModifierMode) {
-  const passthrough = mode === "passthrough";
-  const target = (code: string) => keyFamily(remapKeyboardCode(code, mode));
-  // Prefer a physical Ctrl over Win when both can trigger the same shortcut.
-  const rows = [
-    { code: "Control", local: "Ctrl", short: passthrough ? "⌃" : "Ctrl" },
-    { code: "Alt", local: "Alt", short: "Alt" },
-    { code: "Meta", local: passthrough ? MAC_KEY_LABELS.Meta : "Win / Super", short: passthrough ? "⌘" : "Win" },
-  ].flatMap(({ code, local, short }) => {
-    const left = target(`${code}Left`);
-    const right = target(`${code}Right`);
-    if (left === right) return [{ local, short, remote: left }];
-    return [
-      { local: `Left ${local}`, short: `L${short}`, remote: left },
-      { local: `Right ${local}`, short: `R${short}`, remote: right },
-    ];
-  });
-  rows.push({ local: "Caps Lock", short: "Caps Lock", remote: target("CapsLock") });
-  return rows;
-}
-
-function ModifierMapping({ setting }: { setting: ModifierMapSetting }) {
-  const mode = resolveModifierMode(setting);
-  const rows = modifierRows(mode);
-
-  return (
-    <div aria-live="polite" className="rounded-2xl bg-(--md-dark-surface-container-high) px-3 py-2">
-      <table aria-label="Modifier key mapping" className="w-full table-fixed text-left leading-[18px]">
-        {setting === "auto" && (
-          <caption className="pb-1 text-left font-medium text-(--md-dark-primary)">
-            Auto → {mode !== "passthrough" && "Windows / Linux · "}{MODIFIER_PRESETS[mode].label}
-          </caption>
-        )}
-        <thead className="text-[11px] text-(--md-dark-on-surface-variant)">
-          <tr>
-            <th scope="col" className="font-medium">Local Key</th>
-            <th scope="col" className="pl-3 font-medium">Mac Key</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map(({ local, remote }) => (
-            <tr key={local}>
-              <th scope="row" className="font-normal">
-                <span className="flex items-center justify-between">
-                  {local}
-                  <ArrowRight aria-hidden="true" className="h-3 w-3 text-(--md-dark-outline)" />
-                </span>
-              </th>
-              <td className="pl-3 font-medium">{MAC_KEY_LABELS[remote] ?? remote}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      <dl className="mt-1.5 grid grid-cols-2 gap-1.5 border-t border-(--md-dark-outline-variant) pt-1.5 text-center text-[11px] leading-4">
-        {SPACE_SHORTCUTS.map(({ action, key, modifiers: [modifier] }) => {
-          const target = keyFamily(modifier);
-          const row = rows.find(({ remote }) => remote === target);
-          if (!row) return null;
-          return (
-            <div key={action} className="flex flex-col items-center gap-0.5">
-              <dt className="text-(--md-dark-on-surface-variant)">{action}</dt>
-              <dd className="rounded-full bg-(--md-light-primary-container) px-2 py-0.5 text-(--md-light-on-primary-container) dark:bg-(--md-dark-primary-container) dark:text-(--md-dark-on-primary-container)">
-                <kbd className="font-sans font-medium">{row.short}+{key}</kbd>
-                {row.short === "Win" && " (Fullscreen)"}
-              </dd>
-            </div>
-          );
-        })}
-      </dl>
-    </div>
-  );
-}
+import { chordLabel } from "./keyboardLabels";
 
 function captureStatus(fullscreen: boolean, pageFullscreen: boolean, state: KeyboardLockState) {
   if (!fullscreen) {
@@ -175,8 +69,11 @@ export function KeyboardMenu({
   const setOpen = useMirrorStore((s) => s.setKeyboardMenuOpen);
   const fullscreen = useMirrorStore((s) => s.fullscreen);
   const lockState = useMirrorStore((s) => s.keyboardLockState);
-  const modifierMode = useMirrorStore((s) => s.modifierMode);
-  const setModifierMode = useMirrorStore((s) => s.setModifierMode);
+  const profile = useMirrorStore((s) => s.keyboard.active);
+  const setProfile = useMirrorStore((s) => s.setKeyboardProfile);
+  const bypassed = useMirrorStore((s) => s.keyboardBypassed);
+  const setBypassed = useMirrorStore((s) => s.setKeyboardBypassed);
+  const setSettingsOpen = useMirrorStore((s) => s.setSettingsOpen);
   const capture = captureStatus(fullscreen, pageFullscreen, lockState);
   const locked = lockState === "locked";
   const LockIcon = locked ? Lock : LockOpen;
@@ -189,7 +86,7 @@ export function KeyboardMenu({
         onMouseDown={(event) => event.preventDefault()}
         aria-label="Keyboard"
         aria-keyshortcuts="Control+Alt+Shift+K"
-        title={`Keyboard (Ctrl+Alt+Shift+K) · ${capture.label}`}
+        title={`Keyboard (Ctrl+Alt+Shift+K) · ${bypassed ? "Native keys" : PROFILE_NAMES[profile]} · ${capture.label}`}
         className={`${triggerClassName} relative disabled:opacity-50 data-[state=open]:bg-[#004A77] data-[state=open]:text-[#C2E7FF]`}
       >
         <Keyboard className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
@@ -249,50 +146,90 @@ export function KeyboardMenu({
           <Dialog.Description className="text-[11px] text-[#C4C7C5]">{capture.note}</Dialog.Description>
         </div>
 
-        <section className="space-y-2 border-t border-[#444746] pt-3">
-          <h3 className="font-medium">Send Shortcut to Mac</h3>
-          <div className="grid grid-cols-3 gap-1.5">
-            {SHORTCUTS.map(({ label, action, modifiers, key }) => (
-              <Dialog.Close
-                key={label}
-                aria-label={label}
-                aria-description={action}
-                onClick={() => onSendShortcut(modifiers, key)}
-                className={`flex flex-col items-center rounded-xl border border-[#444746] bg-[#282A2C] py-1 transition-colors hover:border-[#A8C7FA] hover:bg-[#333537] active:bg-[#004A77] ${focusRing}`}
-              >
-                <span className="text-sm font-medium text-[#A8C7FA]">{label}</span>
-                <span className="text-[11px] text-[#C4C7C5]">{action}</span>
-              </Dialog.Close>
-            ))}
-          </div>
-        </section>
-
-        <label className="flex flex-wrap items-center justify-between gap-2 font-medium">
-          Quick Modifier Preset
-          <span className="relative">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#444746] pt-3">
+          <label className="flex items-center gap-2 font-medium">
+            Profile
             <select
-              value={modifierMode}
-              onChange={(event) => setModifierMode(event.target.value as ModifierMapSetting)}
-              className={`appearance-none rounded-full border border-[#444746] bg-[#282A2C] py-2 pr-8 pl-3 text-[#A8C7FA] hover:bg-[#333537] ${focusRing}`}
+              aria-label="Keyboard profile"
+              className={`rounded-xl border border-[#444746] bg-[#282A2C] px-2 py-2 text-[#A8C7FA] ${focusRing}`}
+              value={profile}
+              onChange={(e) => setProfile(e.target.value as KeyboardProfile)}
             >
-              {MODIFIER_MAP_SETTINGS.map((mode) => (
-                <option key={mode} value={mode}>{MODIFIER_PRESETS[mode].compact}</option>
-              ))}
+              {KEYBOARD_PROFILES.map((id) => <option key={id} value={id}>{PROFILE_NAMES[id]}</option>)}
             </select>
-            <ChevronDown aria-hidden="true" className="pointer-events-none absolute top-1/2 right-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#C4C7C5]" />
-          </span>
-        </label>
-
-        <ModifierMapping setting={modifierMode} />
-
-        <Dialog.Close
-          onClick={onReleaseAllKeys}
-          className={`flex w-full items-center justify-center gap-2 rounded-full border border-[#444746] py-2 font-medium text-[#A8C7FA] transition-colors hover:bg-[#333537] ${focusRing}`}
-        >
-          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-          Release All Stuck Keys
-        </Dialog.Close>
+          </label>
+          <label className="flex items-center gap-1.5 text-[#C4C7C5]">
+            <input type="checkbox" className="accent-[#A8C7FA]" checked={bypassed}
+              onChange={(e) => setBypassed(e.target.checked)} />
+            Bypass mappings
+          </label>
+        </div>
+        {bypassed && <p role="status" className="text-[#FDD663]">Native keys until you resume, switch profiles or disconnect.</p>}
+        <MacActions onSendShortcut={onSendShortcut} />
+        <div className="flex flex-wrap items-center justify-between gap-1 border-t border-[#444746] pt-2">
+          <button type="button" onClick={() => setSettingsOpen(true, "keyboard")}
+            className={`flex items-center gap-1.5 rounded-full px-2 py-2 font-medium text-[#A8C7FA] hover:bg-[#333537] ${focusRing}`}>
+            <SlidersHorizontal size={14} aria-hidden="true" /> Test &amp; customize
+          </button>
+          <Dialog.Close onClick={onReleaseAllKeys}
+            className={`flex items-center gap-1.5 rounded-full px-2 py-2 text-[#C4C7C5] hover:bg-[#333537] ${focusRing}`}>
+            <RotateCcw size={14} aria-hidden="true" /> Release All Stuck Keys
+          </Dialog.Close>
+        </div>
       </Dialog.Content>
     </Dialog.Root>
+  );
+}
+
+function MacActions({ onSendShortcut }: Pick<KeyboardMenuProps, "onSendShortcut">) {
+  const keyboard = useMirrorStore((s) => s.keyboard);
+  const setKeyboard = useMirrorStore((s) => s.setKeyboard);
+  const [search, setSearch] = useState("");
+  const [showAll, setShowAll] = useState(false);
+  const query = search.trim().toLowerCase();
+  const { favorites } = keyboard;
+  const actions = MAC_ACTIONS.filter((action) => query
+    ? (action.name + " " + chordLabel(action, true)).toLowerCase().includes(query)
+    : showAll || favorites.includes(action.name));
+
+  return (
+    <section className="space-y-2" aria-label="Send shortcut to Mac">
+      <div className="flex items-center gap-2">
+        <label className="flex min-w-0 flex-1 items-center gap-2 rounded-xl bg-[#282A2C] px-3 py-2 focus-within:ring-2 focus-within:ring-[#A8C7FA]">
+          <Search size={14} className="shrink-0 text-[#C4C7C5]" aria-hidden="true" />
+          <input type="search" className="min-w-0 flex-1 outline-none" aria-label="Search Mac actions"
+            placeholder="Search Mac actions" value={search} onChange={(e) => setSearch(e.target.value)} />
+        </label>
+        <button type="button" className={`rounded-xl px-2 py-2 text-[#A8C7FA] hover:bg-[#333537] ${focusRing}`}
+          onClick={() => { setSearch(""); setShowAll(!(showAll || query)); }}>
+          {showAll || query ? "Favorites" : "All actions"}
+        </button>
+      </div>
+      <div className="grid grid-cols-2 gap-1.5">
+        {actions.map((action) => {
+          const pinned = favorites.includes(action.name);
+          const label = chordLabel(action, true);
+          return (
+            <div key={action.name} className="flex items-center rounded-xl bg-[#282A2C]">
+              <Dialog.Close aria-label={label} aria-description={action.name}
+                onClick={() => onSendShortcut(action.modifiers, action.key)}
+                className={`flex min-w-0 flex-1 flex-col items-start rounded-xl px-2.5 py-1.5 text-left hover:bg-[#333537] ${focusRing}`}>
+                <span className="text-sm font-medium text-[#A8C7FA]">{label}</span>
+                <span className="text-[11px] text-[#C4C7C5]">{action.name}</span>
+              </Dialog.Close>
+              <button type="button" aria-label={`${pinned ? "Unpin" : "Pin"} ${action.name}`} aria-pressed={pinned}
+                className={`mr-1 rounded-full p-2 hover:bg-[#444746] ${focusRing}`}
+                onClick={() => setKeyboard({ ...keyboard, favorites: pinned
+                  ? favorites.filter((name) => name !== action.name) : [...favorites, action.name] })}>
+                <Star size={14} className={pinned ? "fill-[#A8C7FA] text-[#A8C7FA]" : "text-[#C4C7C5]"} aria-hidden="true" />
+              </button>
+            </div>
+          );
+        })}
+      </div>
+      {!actions.length && <p role="status" className="py-3 text-center text-[#C4C7C5]">
+        {query ? "No matching actions" : "Choose All actions and star your favorites."}
+      </p>}
+    </section>
   );
 }

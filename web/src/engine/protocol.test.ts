@@ -357,7 +357,7 @@ describe("mirror engine protocol", () => {
     store.setQualityPreset("high");
     store.setResolutionScale(75);
     store.setCodecPreference("hevc_420");
-    store.setModifierMode("win_alt_to_cmd");
+    store.setKeyboardProfile("terminal");
     store.updateStats({ fps: 60, rttMs: 12, width: 1920, height: 1080, videoCodec: "hevc_420" });
 
     const next = useMirrorStore.getState();
@@ -365,7 +365,7 @@ describe("mirror engine protocol", () => {
     expect(next.qualityPreset).toBe("high");
     expect(next.resolutionScale).toBe(75);
     expect(next.codecPreference).toBe("hevc_420");
-    expect(next.modifierMode).toBe("win_alt_to_cmd");
+    expect(next.keyboard.active).toBe("terminal");
     expect(next.stats.fps).toBe(60);
     expect(next.stats.videoCodec).toBe("hevc_420");
   });

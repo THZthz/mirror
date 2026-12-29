@@ -12,17 +12,15 @@ import {
 } from "lucide-react";
 import {
   CONNECTION_PROFILES,
-  MODIFIER_MAP_SETTINGS,
   TARGET_FPS_OPTIONS,
   TRANSPORT_PREFERENCES,
-  resolveModifierMode,
   type CodecPreferenceWire,
   type ResolutionScaleWire,
   type ScalingMode,
 } from "../engine";
 import { type QualityPreset, useMirrorStore } from "../store/useMirrorStore";
 import { LoginAttemptsCard } from "./LoginAttemptsCard";
-import { MODIFIER_PRESETS } from "./modifierPresets";
+import { KeyboardSettings } from "./KeyboardSettings";
 import {
   PROFILE_LABELS, bitratePair, buildPipelineStatus, presetBitrates, stageLatencies, type ColorRangeTone,
 } from "./pipelineStatus";
@@ -124,16 +122,12 @@ export function SettingsDialog({
   const stats = useMirrorStore((s) => s.stats);
   const cursorMode = useMirrorStore((s) => s.cursorMode);
   const setCursorMode = useMirrorStore((s) => s.setCursorMode);
-  const modifierMode = useMirrorStore((s) => s.modifierMode);
-  const setModifierMode = useMirrorStore((s) => s.setModifierMode);
-  const confirmBeforeUnload = useMirrorStore((s) => s.confirmBeforeUnload);
-  const setConfirmBeforeUnload = useMirrorStore((s) => s.setConfirmBeforeUnload);
+  const keyboardPage = useMirrorStore((s) => s.settingsPage === "keyboard");
   const displays = useMirrorStore((s) => s.displays);
   const activeDisplayIndex = useMirrorStore((s) => s.activeDisplayIndex);
   const capabilities = useMirrorStore((s) => s.capabilities);
   const remoteClipboard = useMirrorStore((s) => s.remoteClipboard);
 
-  const effectiveMod = resolveModifierMode(modifierMode);
   const isCanvas2DFallback = renderDiagnostics?.backend === "canvas2d";
   const casPercent = Math.round(casSharpness * 100);
   const pipeline = buildPipelineStatus(renderDiagnostics, stats);
@@ -168,7 +162,10 @@ export function SettingsDialog({
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-30 bg-black/55" />
         <Dialog.Content
-          onEscapeKeyDown={(event) => event.stopPropagation()}
+          onEscapeKeyDown={(event) => {
+            if (document.activeElement?.matches('[data-recording="true"]')) event.preventDefault();
+            else event.stopPropagation();
+          }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
             onCloseAutoFocus();
@@ -179,14 +176,15 @@ export function SettingsDialog({
           <div className="flex items-start justify-between gap-4 border-b border-[#333537] px-6 pt-5 pb-4">
             <div className="flex items-start gap-3">
               <div className="mt-0.5 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#004A77] text-[#C2E7FF]">
-                <SlidersHorizontal className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
+                {keyboardPage ? <Keyboard size={16} aria-hidden="true" /> : <SlidersHorizontal size={16} aria-hidden="true" />}
               </div>
               <div>
                 <Dialog.Title className="text-[18px] leading-6 font-medium tracking-[-0.01em] text-[#E3E3E3]">
-                  Stream Settings
+                  {keyboardPage ? "Keyboard settings" : "Stream Settings"}
                 </Dialog.Title>
                 <Dialog.Description className="mt-0.5 text-xs text-[#C4C7C5]">
-                  Configure video quality, transport, scaling, display, cursor, and keyboard input.
+                  {keyboardPage ? "Test shortcuts and customize what the Mac receives."
+                    : "Configure video quality, transport, scaling, display, cursor, and keyboard input."}
                 </Dialog.Description>
               </div>
             </div>
@@ -199,6 +197,7 @@ export function SettingsDialog({
           </div>
 
           {/* Scrollable Body */}
+          {keyboardPage ? <KeyboardSettings /> : (
           <div className="md-scroll flex-1 space-y-4 overflow-y-auto px-6 py-4">
             {/* Stream Quality & Codec Card */}
             <section className="space-y-4 rounded-2xl bg-[#282A2C] p-4">
@@ -645,80 +644,6 @@ export function SettingsDialog({
               </p>
             </section>
 
-            {/* Modifier Remapping */}
-            <section className="space-y-2.5 rounded-2xl bg-[#282A2C] p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <Keyboard className="h-3.5 w-3.5 text-[#A8C7FA]" strokeWidth={2} aria-hidden="true" />
-                  <h3 className="text-xs font-medium tracking-[0.01em] text-[#E3E3E3]">
-                    Modifier Remapping
-                  </h3>
-                </div>
-                <span className="rounded-full bg-[#1E1F20] px-2.5 py-0.5 text-[11px] text-[#C4C7C5]">
-                  Active · {MODIFIER_PRESETS[effectiveMod].activeLabel}
-                </span>
-              </div>
-              <div className="space-y-1.5">
-                {MODIFIER_MAP_SETTINGS.map((mode) => {
-                  const item = MODIFIER_PRESETS[mode];
-                  const active = modifierMode === mode;
-                  return (
-                    <button
-                      key={mode}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => setModifierMode(mode)}
-                      className={`flex w-full items-center gap-2.5 rounded-xl border px-3.5 py-2 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA] ${
-                        active
-                          ? "border-[#A8C7FA] bg-[#004A77] text-[#C2E7FF]"
-                          : "border-[#444746] bg-[#1E1F20] text-[#E3E3E3] hover:bg-[#333537]"
-                      }`}
-                    >
-                      <span
-                        aria-hidden="true"
-                        className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
-                          active ? "border-[#A8C7FA]" : "border-[#8E918F]"
-                        }`}
-                      >
-                        {active && <span className="h-2 w-2 rounded-full bg-[#A8C7FA]" />}
-                      </span>
-                      <span className="flex flex-col gap-0.5">
-                        <span className="font-medium">{item.label}</span>
-                        <span className={`text-[11px] ${active ? "text-[#C2E7FF]/80" : "text-[#C4C7C5]"}`}>
-                          {item.detail}
-                        </span>
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={confirmBeforeUnload}
-                onClick={() => setConfirmBeforeUnload(!confirmBeforeUnload)}
-                className="flex w-full items-center justify-between gap-3 rounded-lg px-1 py-1.5 text-left text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA]"
-              >
-                Warn before closing tab (Ctrl+W guard)
-                <span
-                  aria-hidden="true"
-                  className={`flex h-5 w-9 shrink-0 items-center rounded-full px-0.5 transition-colors ${
-                    confirmBeforeUnload ? "bg-[#A8C7FA]" : "bg-[#444746]"
-                  }`}
-                >
-                  <span className={`h-4 w-4 rounded-full transition-transform ${
-                    confirmBeforeUnload ? "translate-x-4 bg-[#062E6F]" : "bg-[#C4C7C5]"
-                  }`} />
-                </span>
-              </button>
-              <p className="border-t border-[#444746] pt-2.5 text-[11px] leading-4 text-[#C4C7C5]">
-                In Chrome on Windows, use Fullscreen for Keyboard Lock. Hold Esc to exit.
-                <br />
-                While controlling the Mac, press <kbd>Ctrl+Alt+Shift+K</kbd> to open Keyboard
-                and send reserved shortcuts or release stuck keys.
-              </p>
-            </section>
-
             {/* Clipboard */}
             <section className="flex flex-wrap items-center gap-2 rounded-2xl bg-[#282A2C] p-4">
               <button
@@ -750,8 +675,15 @@ export function SettingsDialog({
             <LoginAttemptsCard open={open} />
           </div>
 
+          )}
+
           {/* Footer */}
-          <div className="flex justify-end border-t border-[#333537] bg-[#1E1F20] px-6 py-4">
+          <div className="flex items-center justify-between gap-2 border-t border-[#333537] bg-[#1E1F20] px-5 py-3">
+            <button type="button" className="flex items-center gap-2 rounded-full px-2 py-2 text-xs font-medium text-[#A8C7FA] hover:bg-[#333537]"
+              onClick={() => setOpen(true, keyboardPage ? "stream" : "keyboard")}>
+              {keyboardPage ? <SlidersHorizontal size={15} aria-hidden="true" /> : <Keyboard size={15} aria-hidden="true" />}
+              {keyboardPage ? "Stream settings" : "Keyboard settings"}
+            </button>
             <Dialog.Close className="rounded-full bg-[#A8C7FA] px-6 py-2 text-xs font-medium text-[#062E6F] transition-colors hover:bg-[#D3E3FD] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#A8C7FA] focus-visible:ring-offset-2 focus-visible:ring-offset-[#1E1F20]">
               Done
             </Dialog.Close>

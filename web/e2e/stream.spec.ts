@@ -492,14 +492,11 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await expect.poll(inputs).toEqual([{ type: "key", code: "ShiftLeft", pressed: true }, release]);
 
     await keyboard.press("Enter");
-    const mapping = menu.getByRole("table", { name: "Modifier key mapping" });
-    await expect(mapping.getByText(/^Auto →/)).toBeVisible();
-    await expect(mapping.getByRole("rowheader", { name: "Ctrl", exact: true })).toBeVisible();
-    await menu.getByLabel("Quick Modifier Preset").selectOption("win_left_ctrl_to_cmd");
-    await expect(mapping.getByRole("rowheader")).toHaveText([
-      "Left Ctrl", "Right Ctrl", "Alt", "Win / Super", "Caps Lock",
-    ]);
-    await expect(menu.locator("dl kbd")).toHaveText(["LCtrl+Space", "RCtrl+Space"]);
+    const profiles = menu.getByRole("combobox", { name: "Keyboard profile" });
+    await expect(profiles).toBeVisible();
+    await profiles.selectOption("terminal");
+    await expect(profiles).toHaveValue("terminal");
+    await expect(menu.getByRole("button", { name: "Test & customize" })).toBeVisible();
     expect(await menu.evaluate((el) =>
       el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth,
     )).toBe(true);
@@ -526,7 +523,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await page.keyboard.press("KeyJ");
     await expect.poll(inputs).toEqual([
       { type: "key", code: "ShiftLeft", pressed: true }, release,
-      release, release, // Open the menu and switch presets.
+      release, release, // Open the menu and switch profiles.
       { type: "key", code: "MetaLeft", pressed: true },
       { type: "key", code: "Space", pressed: true },
       { type: "key", code: "Space", pressed: false },
@@ -631,24 +628,27 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await expect(canvas).toHaveCSS("cursor", "default");
   });
 
-  test("restores the terminal preset and close preference after reload", async ({ page }) => {
+  test("restores the Everyday profile and close preference after reload", async ({ page }) => {
     await prepareSyntheticViewer(page);
     await login(page);
     const canvas = page.locator("canvas");
     const settings = page.getByRole("button", { name: "Settings", exact: true });
-    const terminal = page.getByRole("button", { name: /^Left Ctrl → ⌘, Right Ctrl → ⌃/ });
+    const preferences = page.getByRole("button", { name: "Keyboard settings" });
+    const everyday = page.getByRole("button", { name: "Everyday" });
     const guardSwitch = page.getByRole("switch", { name: /Warn before closing tab/ });
     await expect(canvas).toBeFocused();
     await ensureHudExpanded(page);
     await settings.click();
-    await terminal.click();
+    await preferences.click();
+    await everyday.click();
     await expect(guardSwitch).toBeChecked();
     await guardSwitch.click();
     await page.reload();
     await expect(canvas).toBeFocused();
     await ensureHudExpanded(page);
     await settings.click();
-    await expect(terminal).toHaveAttribute("aria-pressed", "true");
+    await preferences.click();
+    await expect(everyday).toHaveAttribute("aria-pressed", "true");
     await expect(guardSwitch).not.toBeChecked();
     await page.getByRole("button", { name: "Done" }).click();
     await expect(canvas).toBeFocused();
@@ -694,6 +694,7 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await expect.poll(guarded).toBe(true);
     await ensureHudExpanded(page);
     await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await page.getByRole("button", { name: "Keyboard settings" }).click();
     const guardSwitch = page.getByRole("switch", { name: /Warn before closing tab/ });
     await guardSwitch.click();
     await expect.poll(guarded).toBe(false);

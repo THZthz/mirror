@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   MirrorClient,
-  resolveModifierMode,
+  defaultKeyboard,
+  KEYBOARD_PROFILES,
   type CodecPreferenceWire,
   type RenderDiagnostics,
   type ResolutionScaleWire,
@@ -20,6 +21,8 @@ declare global {
     };
   }
 }
+
+const nativeKeyboard = defaultKeyboard("Mac");
 
 function isInputPaused(state: ReturnType<typeof useMirrorStore.getState>) {
   return state.settingsOpen || state.keyboardMenuOpen;
@@ -127,8 +130,30 @@ export function App() {
         casSharpness: initialState.casSharpness,
       },
       isInputPaused: () => isInputPaused(useMirrorStore.getState()),
-      getModifierMode: () => resolveModifierMode(useMirrorStore.getState().modifierMode),
-      onToggleKeyboardMenu: () => useMirrorStore.getState().setKeyboardMenuOpen(true),
+      getKeyboard: () => {
+        const { keyboard, keyboardBypassed } = useMirrorStore.getState();
+        return keyboardBypassed ? nativeKeyboard : keyboard;
+      },
+      onMirrorAction: (action) => {
+        const state = useMirrorStore.getState();
+        switch (action) {
+          case "keyboard": state.setKeyboardMenuOpen(true); break;
+          case "settings": state.setSettingsOpen(true); break;
+          case "release": client.releaseAllModifiers(); break;
+          case "clipboard": void client.syncClipboardFromBrowser({ force: true }); break;
+          case "profile": {
+            const index = KEYBOARD_PROFILES.indexOf(state.keyboard.active);
+            state.setKeyboardProfile(KEYBOARD_PROFILES[(index + 1) % KEYBOARD_PROFILES.length]);
+            break;
+          }
+          case "fullscreen": {
+            const request = document.fullscreenElement
+              ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+            void request.catch(() => {});
+            break;
+          }
+        }
+      },
       onWebrtcEnabledChange: (enabled) => setWebrtcEnabled(enabled),
       onConnecting: () => setStatus("connecting"),
       onConnected: () => {
@@ -207,7 +232,10 @@ export function App() {
       if (state.targetFpsOverride !== null && state.targetFpsOverride !== previous.targetFpsOverride) {
         client.setTargetFps(state.targetFpsOverride);
       }
-      if ((isInputPaused(state) && !isInputPaused(previous)) || state.modifierMode !== previous.modifierMode) {
+      if ((isInputPaused(state) && !isInputPaused(previous))
+        || state.keyboard.active !== previous.keyboard.active
+        || state.keyboard.profiles !== previous.keyboard.profiles
+        || state.keyboardBypassed !== previous.keyboardBypassed) {
         client.releaseAllModifiers();
       }
     });
