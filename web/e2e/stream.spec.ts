@@ -724,6 +724,9 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await page.keyboard.press("F8");
     await expect.poll(async () => (await keys()).slice(afterReload)).toEqual(mapped);
     await open();
+    await settings.getByRole("button", { name: "Edit F8" }).click();
+    await expect(tester.getByLabel("Shortcut destination")).toHaveValue("ControlLeft+Space");
+    await tester.getByRole("button", { name: "Cancel" }).click();
     await settings.getByRole("checkbox", { name: "Enable F8" }).uncheck();
     await settings.getByRole("button", { name: "Done" }).click();
     await page.keyboard.press("F8");
@@ -783,6 +786,47 @@ test.describe("Mirror Browser E2E (WebCodecs + WSS)", () => {
     await ensureHudExpanded(page);
     await button.click();
     await expect(menu.getByRole("button", { name: "Unpin Redo" })).toBeVisible();
+  });
+
+  test("exports, restores and temporarily bypasses custom modifier settings", async ({ page }) => {
+    await prepareSyntheticViewer(page);
+    await login(page);
+    await ensureHudExpanded(page);
+    const button = page.getByRole("button", { name: "Keyboard", exact: true });
+    const menu = page.getByRole("dialog", { name: "Keyboard", exact: true });
+    const settings = page.getByRole("dialog", { name: "Keyboard settings" });
+    await button.click();
+    await menu.getByRole("button", { name: "Test & customize" }).click();
+    await settings.getByRole("button", { name: "Custom", exact: true }).click();
+    await settings.getByText("Modifier keys", { exact: true }).click();
+    const ctrl = settings.getByRole("combobox", { name: "Map Left Ctrl" });
+    await ctrl.selectOption("AltRight");
+    const downloading = page.waitForEvent("download");
+    await settings.getByRole("button", { name: "Export" }).click();
+    const download = await downloading;
+    expect(download.suggestedFilename()).toBe("mirror-keyboard.json");
+    await settings.getByRole("button", { name: "Reset profile" }).click();
+    await settings.getByRole("button", { name: "Reset", exact: true }).click();
+    await expect(ctrl).toHaveValue("ControlLeft");
+    const upload = settings.locator('input[type="file"]');
+    await upload.setInputFiles({ name: "invalid.json", mimeType: "application/json", buffer: Buffer.from("{}") });
+    await expect(settings.getByRole("alert")).toContainText("Invalid keyboard file");
+    await upload.setInputFiles(await download.path());
+    await settings.getByRole("button", { name: "Replace all" }).click();
+    await expect(ctrl).toHaveValue("AltRight");
+    await settings.getByRole("button", { name: "Done" }).click();
+
+    const start = (await fetchSyntheticTelemetry(page)).input_events.length;
+    await page.keyboard.press("ControlLeft+KeyJ");
+    await button.click();
+    await menu.getByLabel("Bypass mappings").check();
+    await menu.getByRole("button", { name: "Close keyboard menu" }).click();
+    await expect(page.locator("canvas")).toBeFocused();
+    await page.keyboard.press("ControlLeft+KeyJ");
+    await expect.poll(async () => (await fetchSyntheticTelemetry(page)).input_events
+      .slice(start).filter((e) => e.type === "key" && e.pressed).map((e) => e.code)).toEqual([
+      "AltRight", "KeyJ", "ControlLeft", "KeyJ",
+    ]);
   });
 
   test("retries Keyboard Lock, clears held keys on fullscreen exit and guards unlocked sessions", async ({ page }) => {

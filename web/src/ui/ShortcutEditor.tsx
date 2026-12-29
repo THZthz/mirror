@@ -89,7 +89,9 @@ function Recorder({ onChange }: { onChange: (chord: Chord) => void }) {
   return (
     <>
       <button type="button" className={recording ? primary : link} data-recording={recording}
-        aria-pressed={recording} onKeyDown={record} onKeyUp={(e) => held.current.delete(e.code)}
+        aria-pressed={recording} onKeyDown={record} onKeyUp={(e) => {
+          if (held.current.delete(e.code)) setMessage([...held.current].map((code) => keyLabel(code)).join(" + "));
+        }}
         onClick={() => recording ? stop() : setRecording(true)} onBlur={stop}>
         <Keyboard size={15} aria-hidden="true" /> {recording ? "Listening… Esc cancels" : "Record shortcut"}
       </button>
@@ -102,9 +104,9 @@ function Recorder({ onChange }: { onChange: (chord: Chord) => void }) {
 
 function Keycaps({ chord, remote = false }: { chord: Chord; remote?: boolean }) {
   return (
-    <div className="flex flex-wrap items-center justify-center gap-1.5">
+    <div className="flex min-w-0 flex-wrap items-center justify-center gap-1.5">
       {[...chord.modifiers, chord.key].map((code) =>
-        <kbd key={code} className={`inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg border-b-[3px] px-2 py-1 font-sans text-sm font-medium ${remote
+        <kbd key={code} className={`inline-flex min-h-8 min-w-0 max-w-full items-center justify-center rounded-lg border-b-[3px] px-2.5 py-1 font-sans text-sm font-medium wrap-anywhere ${remote
           ? "border-[#28618B] bg-[#004A77] text-[#C2E7FF]" : "border-[#54585E] bg-[#393C40]"}`}>
           {keyLabel(code, remote, !remote || code.endsWith("Right") && !!modifierCode(code))}
         </kbd>,
@@ -125,20 +127,21 @@ interface ShortcutEditorProps {
   target: ShortcutTarget;
   origin: string;
   override?: ShortcutTarget;
+  editOnOpen?: boolean;
   locked: boolean;
   onSave: (target: ShortcutTarget) => void;
   onRemove: () => void;
 }
 
 export function ShortcutEditor({
-  source, onChange, target, origin, override, locked, onSave, onRemove,
+  source, onChange, target, origin, override, editOnOpen, locked, onSave, onRemove,
 }: ShortcutEditorProps) {
   const [choosing, setChoosing] = useState(false);
-  const [draft, setDraft] = useState<ShortcutTarget | null>(null);
-  const [custom, setCustom] = useState(false);
+  const [draft, setDraft] = useState<ShortcutTarget | null>(editOnOpen && override ? override : null);
+  const [custom, setCustom] = useState(() => draft?.kind === "mac" && !MAC_ACTIONS.some((a) => sameChord(a, draft)));
   const preview = draft ?? target;
   const reserved = isMenuChord(source);
-  const warning = captureWarning(source, locked);
+  const warning = preview.kind !== "local" && captureWarning(source, locked);
   const editRef = useRef<HTMLButtonElement>(null);
   const selectRef = useRef<HTMLSelectElement>(null);
   const option = preview.kind === "mirror" ? preview.action
@@ -174,7 +177,7 @@ export function ShortcutEditor({
         <h3 className="text-[13px] font-medium">Try a shortcut</h3>
         <span className="text-[11px] text-[#C4C7C5]">Preview only · Nothing sent to the Mac</span>
       </div>
-      <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-1 py-1 text-center" aria-live="polite">
+      <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-1 py-1 text-center" aria-live="polite">
         <div className="space-y-2">
           <div className="text-[#C4C7C5]">You press</div>
           <Keycaps chord={source} />
@@ -193,7 +196,7 @@ export function ShortcutEditor({
         <div className="space-y-3 rounded-xl bg-[#1E1F20] p-3">
           <label className="block space-y-1.5">
             <span>Send {chordLabel(source)} to</span>
-            <select ref={selectRef} aria-label="Shortcut destination" className={field + " block w-full"}
+            <select ref={selectRef} autoFocus={editOnOpen} aria-label="Shortcut destination" className={field + " block w-full"}
               value={option} onChange={(e) => changeTarget(e.target.value)}>
               <option value="custom">Custom Mac shortcut…</option>
               <option value="local">Keep on this computer</option>

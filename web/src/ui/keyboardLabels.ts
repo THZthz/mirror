@@ -12,9 +12,9 @@ export function keyLabel(code: string, mac = false, side = true): string {
   const match = /^(Control|Meta|Shift|Alt)(Left|Right)$/.exec(code);
   if (!match) return labels[code] ?? code.replace(/^(Key|Digit)/, "").replace("Numpad", "Num ");
   const symbols: Record<string, string> = { Control: "⌃", Alt: "⌥", Shift: "⇧", Meta: "⌘" };
-  const local: Record<string, string> = { Control: "Ctrl", Alt: "Alt", Shift: "Shift", Meta: "Win" };
-  const names = mac || detectDefaultModifierMode() === "passthrough" ? symbols : local;
-  return (side ? match[2] + " " : "") + names[match[1]];
+  const apple = detectDefaultModifierMode() === "passthrough";
+  const local: Record<string, string> = { Control: "Ctrl", Alt: apple ? "Option" : "Alt", Shift: "Shift", Meta: apple ? "Cmd" : "Win" };
+  return (side ? match[2] + " " : "") + (mac ? symbols : local)[match[1]];
 }
 
 export function chordLabel(chord: Chord, mac = false): string {

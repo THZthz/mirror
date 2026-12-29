@@ -87,9 +87,12 @@ export function KeyboardMenu({
         aria-label="Keyboard"
         aria-keyshortcuts="Control+Alt+Shift+K"
         title={`Keyboard (Ctrl+Alt+Shift+K) · ${bypassed ? "Native keys" : PROFILE_NAMES[profile]} · ${capture.label}`}
-        className={`${triggerClassName} relative disabled:opacity-50 data-[state=open]:bg-[#004A77] data-[state=open]:text-[#C2E7FF]`}
+        className={`${triggerClassName} relative gap-1.5 disabled:opacity-50 data-[state=open]:bg-[#004A77] data-[state=open]:text-[#C2E7FF] md:w-auto md:px-2.5`}
       >
         <Keyboard className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+        <span className="hidden whitespace-nowrap md:inline" aria-live="polite">
+          {bypassed ? "Native keys" : PROFILE_NAMES[profile]}
+        </span>
         <span
           aria-hidden="true"
           className={`absolute top-0.5 right-0.5 h-1.5 w-1.5 rounded-full ring-1 ring-[#1E1F20] ${

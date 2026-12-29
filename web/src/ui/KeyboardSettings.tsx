@@ -135,20 +135,27 @@ export function KeyboardSettings() {
         <div className="grid grid-cols-2 gap-1 rounded-2xl bg-[#282A2C] p-1 sm:grid-cols-4 sm:rounded-full"
           role="group" aria-label="Keyboard profile">
           {KEYBOARD_PROFILES.map((id) => (
-            <button type="button" key={id} aria-pressed={id === active} onClick={() => setProfile(id)}
+            <button type="button" key={id} aria-pressed={id === active} onClick={() => {
+              setSelection(0);
+              setProfile(id);
+            }}
               className="flex items-center justify-center gap-1 rounded-full py-2.5 font-medium text-[#C4C7C5] hover:bg-[#333537] aria-pressed:bg-[#004A77] aria-pressed:text-[#C2E7FF]">
               {id === active && <Check size={14} aria-hidden="true" />}{PROFILE_NAMES[id]}
             </button>
           ))}
         </div>
-        <p className="px-1 leading-4 text-[#C4C7C5]">{descriptions[active]}</p>
+        <p className="px-1 leading-4 text-[#C4C7C5]">
+          {Object.keys(profiles[active].modifiers).length || rules.length
+            ? "Your custom settings are active. Test a shortcut below to check its mapping."
+            : descriptions[active]}
+        </p>
         {bypassed && <div role="status" className="rounded-xl bg-[#3A2E14] px-3 text-[#FDD663]">
           Mappings paused. Previewing {PROFILE_NAMES[active]}.
           <button type="button" className={link} onClick={() => setBypassed(false)}>Resume mappings</button>
         </div>}
       </section>
 
-      <ShortcutEditor key={active + selection} source={source} onChange={setSource}
+      <ShortcutEditor key={active + selection} editOnOpen={selection > 0} source={source} onChange={setSource}
         target={target} locked={locked} override={current?.target}
         origin={origin === "Reserved" ? "Reserved by Mirror" : origin === "Override" ? "Custom mapping"
           : current ? "Mapping disabled" : PROFILE_NAMES[active] + (origin === "Base" ? " · Base keys" : " default")}
