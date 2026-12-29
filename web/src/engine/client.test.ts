@@ -543,6 +543,20 @@ describe("MirrorClient remote shortcuts", () => {
     client.disconnect();
   });
 
+  it("orders a HUD paste with clipboard transfer and typing after dismissal", async () => {
+    const read = deferred<string>();
+    const { client, win, packets } = clipboardSession({ readText: () => read.promise });
+    client["inputCapture"].attach();
+    client.sendRemoteShortcut(["MetaLeft"], "KeyV");
+    win.dispatchEvent(Object.assign(new Event("keydown"), { code: "KeyJ" }));
+    expect(packets).toEqual([down("MetaLeft")]);
+    read.resolve("example");
+    await vi.waitFor(() => expect(packets).toEqual([
+      down("MetaLeft"), encodeClipboardText("example"), down("KeyV"), up("KeyV"), up("MetaLeft"), down("KeyJ"),
+    ]));
+    client.disconnect();
+  });
+
   it("resets held input before a shortcut and ignores the late physical release", () => {
     vi.useFakeTimers();
     const { client, win, packets } = clipboardSession({});

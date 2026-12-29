@@ -1207,6 +1207,16 @@ describe("profile shortcut delivery", () => {
     ]);
   });
 
+  it("does not add a stray Command tap when Ctrl+Space switches input source", () => {
+    const keyboard = defaultKeyboard("Win32");
+    const { down, up, events } = capture({ getKeyboard: () => keyboard });
+    down("ControlLeft", ctrl);
+    down("Space", ctrl);
+    up("Space", ctrl);
+    up("ControlLeft");
+    expect(events).toEqual([press("ControlLeft"), press("Space"), release("Space"), release("ControlLeft")]);
+  });
+
   it("matches observed sides and the exact set of modifiers", () => {
     const { down, up, events } = mapped(mac("KeyZ", "MetaLeft"));
     down("ControlRight", ctrl);

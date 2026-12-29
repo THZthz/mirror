@@ -1,6 +1,6 @@
 import { MirrorVideoDecoder, type ProbedVideoCapabilities } from "./decoder";
 import { InputCaptureController } from "./input";
-import type { EffectiveModifierMode } from "./keymap";
+import { isRemoteCommandCode, type EffectiveModifierMode } from "./keymap";
 import type { KeyboardPreferences, MirrorAction } from "./shortcuts";
 import {
   COMMON_HEADER_LEN,
@@ -962,6 +962,10 @@ export class MirrorClient {
   /** Send macOS codes directly, independent of the viewer's physical keyboard layout. */
   sendRemoteShortcut(modifiers: readonly string[], key: string): void {
     if (!this.transport?.isOpen) return;
+    if (key === "KeyV" && modifiers.some(isRemoteCommandCode)) {
+      this.inputCapture.pasteFromMenu(modifiers);
+      return;
+    }
     this.inputCapture.releaseIfActive();
     const chord = [...modifiers, key];
     for (const pressed of [true, false]) {

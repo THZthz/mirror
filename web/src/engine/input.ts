@@ -110,7 +110,7 @@ export class InputCaptureController {
   private readonly activeKeys = new Map<string, HeldKey>();
   private readonly localKeys = new Set<string>();
   private binding?: { key: HeldKey; suspended: HeldKey[]; added: HeldKey[] };
-  private pendingControl: { key: HeldKey; timer: ReturnType<typeof setTimeout> } | null = null;
+  private pendingControl: { key: HeldKey; timer: ReturnType<typeof setTimeout> | null } | null = null;
   // Several physical keys can hold the same remote key, including Right Ctrl and Right Win.
   private readonly transmittedKeys = new Map<string, Set<string>>();
   private readonly commandChordKeys = new Set<HeldKey>();
@@ -237,6 +237,14 @@ export class InputCaptureController {
     }
   }
 
+  /** Keep HUD paste ordered with the first keystrokes after the menu closes. */
+  pasteFromMenu(modifiers: readonly string[]): void {
+    this.releaseIfActive();
+    const source = "menu:paste";
+    this.beginBinding(source, { modifiers, key: "KeyV" });
+    this.endBinding(source);
+  }
+
   private paused(): boolean {
     if (!this.isPaused()) return false;
     this.releaseIfActive();
@@ -292,7 +300,7 @@ export class InputCaptureController {
 
   private cancelControlPrefix(): void {
     if (!this.pendingControl) return;
-    clearTimeout(this.pendingControl.timer);
+    if (this.pendingControl.timer !== null) clearTimeout(this.pendingControl.timer);
     this.pendingControl = null;
   }
 
@@ -387,12 +395,12 @@ export class InputCaptureController {
 
   // A shortcut temporarily owns the remote modifiers. Keep physical ownership intact,
   // and order all changes with the same clipboard barrier as ordinary keystrokes.
-  private beginBinding(physical: string, target: Chord): void {
+  private beginBinding(physical: string, target: { modifiers: readonly string[]; key: string }): void {
     const suspended: HeldKey[] = [];
     const held = new Set<string>();
     for (const key of this.activeKeys.values()) {
       if (!modifierGroup(key.physical)) continue;
-      if (target.modifiers.some((code) => code === key.mapped)) {
+      if (target.modifiers.includes(key.mapped)) {
         held.add(key.mapped);
       } else {
         suspended.push(key);
@@ -420,7 +428,14 @@ export class InputCaptureController {
     this.enqueue({ type: "key", key, action: "release" });
     for (const extra of added.reverse()) this.enqueue({ type: "key", key: extra, action: "release" });
     for (const held of suspended) {
-      if (held.physical !== releasing) this.enqueue({ type: "key", key: held, action: "press" });
+      if (held.physical === releasing) continue;
+      // A quick Ctrl shortcut can consume the entire AltGr prefix. Restore its
+      // Command only if another input needs it, avoiding a lone Command tap.
+      if (held.physical === "ControlLeft" && held.mapped === "MetaLeft") {
+        this.pendingControl = { key: held, timer: null };
+      } else {
+        this.enqueue({ type: "key", key: held, action: "press" });
+      }
     }
   }
 
@@ -457,6 +472,9 @@ export class InputCaptureController {
     if (modifierGroup(physical)) this.endBinding(physical);
     this.activeKeys.delete(physical);
     this.commandChordKeys.delete(key);
+    if (this.pendingControl?.key === key && this.pendingControl.timer === null) {
+      this.cancelControlPrefix();
+    }
     if (synthetic) {
       this.suppressedKeyUps.add(physical);
       if (this.pendingControl?.key === key) {
